@@ -1,8 +1,8 @@
 # Read transcripts from the command line
 
-The macOS release binary can read retained dictations and recorded meetings
-while Hex runs. Use `/Applications/Hex.app/Contents/MacOS/hex` if `hex` is not
-on your PATH.
+`hex` reads retained dictations and recorded meetings directly from disk on
+macOS, Windows, and Linux without starting or contacting a running app. On macOS,
+use `/Applications/Hex.app/Contents/MacOS/hex` if `hex` is not on your PATH.
 
 ```sh
 hex history --since 3d --app 'OpenCode Beta' --grep problems --json
@@ -17,6 +17,12 @@ hex meetings chapters latest --json
 hex meetings show 1790003000000-1005 --chapter 2
 hex meetings show latest --srt > call.srt
 hex meetings search 'release schedule'
+hex meetings search --meeting latest 'release schedule'
+hex meetings search pricing --tag Acme --json     # Labs › Meeting tags
+hex meetings list --tag Acme --since 7d --json
+hex meetings tags list --prefix ac --json
+hex meetings tags add 1790000500000-1002 Kickoff
+hex meetings tags remove 1790000500000-1002 Kickoff
 ```
 
 ## History filters apply before the limit
@@ -102,8 +108,8 @@ now fails with "so far". The MCP `get_transcript` tool takes the same range as
 `start`/`end` or, as separate schema fields, `from`/`to`; giving both names for
 one bound is an error.
 
-`meetings chapters` lists the chapters a meeting recorded with the
-`live-chapters` experiment: number, `mm:ss–mm:ss` span, model-written name, and
+`meetings chapters` lists the chapters a meeting recorded with
+Live chapters (`meetings.live_chapters`): number, `mm:ss–mm:ss` span, model-written name, and
 one line, and whether the boundaries were corrected after Stop. It takes the
 same IDs as `show`. A meeting without chapters says so (text) or returns an empty
 `chapters` list (JSON); nothing is generated. `show --chapter N` returns only
@@ -119,14 +125,42 @@ speaker turn) becomes one cue timed by its offsets from the meeting's start,
 not by word timings: SRT numbers its cues, uses `HH:MM:SS,mmm` times, and
 prefixes the text `You:` or `Them:`; VTT starts with `WEBVTT`, uses
 `HH:MM:SS.mmm` times and `<v You>`/`<v Them>` voice tags, and escapes `&`, `<`,
-and `>`. An end before its start is clamped to the start, entries with no text
+and `>`. A remote entry whose speaker the meeting has named carries that name
+in place of `Them` (macOS and Windows, `meetings.speaker_names`, Slack huddles). An end before its start is clamped to the start, entries with no text
 are skipped, and blank lines and `-->` are removed from the text so a cue
 can't break.
 
 `meetings search QUERY` uses the MCP query's stemmed, fuzzy BM25 ranking over
-transcripts and stored notes. Quoted phrases constrain the search. `--since`,
-`--until`, and `--limit` (default 10, maximum 50) are supported; output is text.
-Search for a timestamp, then read around it with `show --from/--to`.
+transcripts and stored notes. Quoted phrases constrain the search. `--meeting ID`
+(exact ID, unique prefix, or `latest`) limits the search to one meeting.
+`--since`, `--until`, and `--limit` (default 10, maximum 50) are supported;
+output is text, or `MeetingSearch` with `--json`. Search for a timestamp, then
+read around it with `show --from/--to`.
+
+## Meeting tags (Labs)
+
+With Labs › Meeting tags on (`hex labs on meeting-tags`), the commands read and
+write the same tags as the Meetings pane:
+
+- `meetings list --tag NAME` lists only meetings with that tag, and
+  `meetings search QUERY --tag NAME` searches only them; matches are still
+  words in their transcripts and notes, so a meeting tagged `Acme` is searched
+  even if nobody said "Acme". Tags match ignoring case. `--tag` conflicts with
+  `--meeting`.
+- `meetings tags list [--prefix P] [--json]` lists every tag on any meeting,
+  once regardless of case, sorted, with how many meetings carry it; `--prefix`
+  keeps those starting with `P` (ignoring case).
+- `meetings tags add ID TAG` and `meetings tags remove ID TAG` (same IDs as
+  `show`; `--json` prints `{version, id, tags}`) behave like the picker: a tag
+  another meeting has in any case is reused with its spelling, adding a tag the
+  meeting has or removing one it lacks changes nothing, other tags stay, and
+  the exported Markdown's `tags:` frontmatter follows. A recording in progress
+  can't be tagged, and a meeting holds at most 20 tags.
+- Meeting JSON rows (`list`, `show`, `chapters`, `search`) carry `tags`, `[]`
+  for an untagged meeting.
+
+While the lab is off, `--tag` and `meetings tags` refuse with an error and rows
+carry no `tags` field.
 
 Exact stems clearly outrank fuzzy matches. Passages matching every unquoted
 term exactly come first, whatever their scores. Within each tier a prefix
@@ -144,8 +178,8 @@ runs. `hex history --search` uses the same ranking, with an entry's raw and
 final text counted as one document (so a word in both counts once) and its
 better text as the hit.
 
-With the `vocabulary` experiment on, both searches (and MCP
-`search_transcripts`) also read the saved [vocabulary](features/vocabulary.md)
+With Labs › Vocabulary help on, both searches (and MCP
+`search_transcripts`) also read the saved vocabulary
 from `settings.json` without loading or migrating it. A query word that is a
 one-word vocabulary term also finds its "sounds like" spellings and the term
 split into two adjacent words (0.5, like a prefix), and words that sound like
@@ -154,6 +188,13 @@ it (0.3) unless they are common. Neither ever counts as an exact match.
 Debug builds retain `meeting record`, `watch`, `probe`, `transcribe`, and other
 developer commands. Their `meeting list/show` commands use the read-only query
 path too. The plural `meetings` commands are available in release builds.
+Everything above only reads, except `meetings tags add`/`remove`, which
+rewrite that meeting's `manifest.json` (and its exported Markdown) on disk
+without contacting the app, which shows the change on its next rescan.
+`meetings delete <id>`, `meetings retranscribe <id>`, and
+`meetings restore-transcript <id>` go through the running Hex over `/control`
+([`cli.md`](cli.md#commands)). A meeting transcribed again in another language
+carries `transcript_language` in its manifest.
 
 ## JSON version 1
 
@@ -165,7 +206,10 @@ present as `null`, except `raw_text`, which is omitted without `--raw`,
 is omitted unless Labs › Keep recordings still holds the entry's audio file,
 `range`, which
 is omitted without `--from` or `--to`, `chapters`, which is omitted when a
-meeting has none, `chapter`, which is omitted without `--chapter`. `yearly`
+meeting has none, `chapter`, which is omitted without `--chapter`, and a
+meeting's `speakers` and an entry's `speaker`, which are omitted unless the
+meeting has named speakers (macOS and Windows, `meetings.speaker_names`), and a
+meeting's `tags`, which is omitted while Labs › Meeting tags is off. `yearly`
 is always present in `hex history stats` output, which refuses while Labs ›
 Dictation stats is off.
 JSON goes to stdout; errors go to stderr with a nonzero exit status. Empty
@@ -227,6 +271,13 @@ type Meeting = {
   in_progress: boolean
   transcript_source: "final" | "rolling" | "missing" // older builds also reported "draft"
   warnings: string[]
+  speakers?: { // only when the meeting has named or voice-clustered speakers (meetings.speaker_names or Labs › Speaker diarization)
+    id: string // per meeting, short and opaque ("s1"); never a call app's user id
+    name: string // cleaned participant name, or "Speaker 1", "Speaker 2", … when separated by voice
+    voice?: number // 1-based anonymous voice cluster number when separated by voice
+    from: "call_app" | "calendar" | "user" | "voice"
+  }[]
+  tags?: string[] // only while Labs › Meeting tags is on; [] when untagged
 }
 type MeetingList = {
   version: 1
@@ -242,10 +293,11 @@ type MeetingShow = {
   chapters?: Chapter[] // only when the meeting has chapters
   chapter?: Chapter // only with --chapter
   entries: { // with a range or chapter, only the entries in it
-    source: "microphone" | "system" // You / Them; remote speakers aren't separated
+    source: "microphone" | "system" // You / Them
     start_ms: number // relative to the meeting start
     end_ms: number
     text: string
+    speaker?: string // a speakers[].id on a remote entry; omitted when Hex is not sure who spoke
   }[]
 }
 type Chapter = {
@@ -254,6 +306,25 @@ type Chapter = {
   summary: string // one line; may be empty
   start_ms: number // relative to the meeting start
   end_ms: number // the next chapter's start, or the meeting's end (now while recording)
+}
+type MeetingSearch = { // hex meetings search --json
+  version: 1
+  query: string
+  meetings_searched: number
+  hits: { // best first, at most --limit
+    meeting: Meeting
+    offset_ms: number | null // relative to the meeting start; null for stored notes
+    speaker: string // "Notes" for stored notes
+    score: number
+    snippet: string // matches wrapped in **
+    matched: string[] // the query terms or phrases the passage matched
+  }[]
+  skipped: { id: string; reason: string }[]
+  truncated: boolean
+}
+type MeetingTags = { // hex meetings tags list --json
+  version: 1
+  tags: { name: string; meetings: number }[]
 }
 type MeetingChapters = {
   version: 1

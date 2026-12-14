@@ -1,6 +1,6 @@
 //! Jev routing (`"experiments": {"jevRouting": true}`, on top of smart routing): instead of
 //! weighing words, Scrawl asks Jev, TypeSafe's System One model behind OpenCode's gateway, which
-//! of the recent open root sessions a capture is about (`docs/routing.md`).
+//! of the recent open root sessions a capture is about.
 //!
 //! Deterministic sources still decide first: an address, a `routing.sites` rule, a page's
 //! `/sdk.js` session, a publisher marker and a localhost port ([`settled`]). Jev replaces only the
@@ -8,7 +8,6 @@
 //! sentences in `hints`. Every question, the pinned model and the thresholds live here.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -26,11 +25,12 @@ use crate::model::{InteractionEvent, ScrawlBundle};
 /// The experiment that asks Jev (only read when `smartRouting` is on too).
 pub const JEV_ROUTING: &str = "jevRouting";
 
-/// Pinned: thresholds tuned on one version can shift on the next.
+/// Pinned: `jev-1.13` beat `jev-1.14` significantly across our 60-capture / 1,080-trial
+/// routing eval; re-evaluate before changing.
 pub const MODEL: &str = "jev-1.13";
 const ENDPOINT: &str = "https://opencode.ai/inference/systemone/v1/systemone";
 /// Cloudflare answers 403 (error 1010) to requests without a user agent.
-const USER_AGENT: &str = concat!("scrawl/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("hex/", env!("CARGO_PKG_VERSION"));
 /// Dollars per million input tokens (`jev-1.13`).
 const PRICE_PER_M: f64 = 0.042;
 /// The whole HTTPS round trip, connecting included.
@@ -38,11 +38,12 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 /// Not worth asking with less time than this left before a deadline.
 const MIN_ASK: Duration = Duration::from_millis(400);
 
-/// Send when the target's confidence and its lead over the runner-up both clear these. Jev's
-/// target choice is well calibrated; its yes/no answers aren't (real positives land between
-/// 0.3 and 0.65), so `any_fits` never blocks a confident choice.
-pub const SEND_AT: f64 = 0.85;
+/// Send when the chosen target's probability, its lead over the runner-up, and `any_fits` all
+/// clear these. Inline criteria shift probabilities higher, so `SEND_AT` is 0.88 and
+/// `SEND_FITS_AT` blocks out-of-distribution confident mispicks.
+pub const SEND_AT: f64 = 0.88;
 pub const MARGIN_AT: f64 = 0.3;
+pub const SEND_FITS_AT: f64 = 0.3;
 /// Below this confidence Jev doesn't know: the item goes to HOME (or stays on the clipboard).
 /// Between it and a send it's offered, unless `any_fits` is under [`NO_FIT_AT`], which picks
 /// HOME over the weak choice.
@@ -85,6 +86,7 @@ pub enum Low {
 pub struct Thresholds {
     pub send: f64,
     pub margin: f64,
+    pub send_fits: f64,
     pub offer: f64,
     pub no_fit: f64,
     pub low: Low,
@@ -98,6 +100,7 @@ impl Default for Thresholds {
         Self {
             send: SEND_AT,
             margin: MARGIN_AT,
+            send_fits: SEND_FITS_AT,
             offer: OFFER_AT,
             no_fit: NO_FIT_AT,
             low: Low::Home,
@@ -107,8 +110,9 @@ impl Default for Thresholds {
 }
 
 impl Thresholds {
-    /// `"jevRouting": {"send": 0.85, "margin": 0.3, "offer": 0.5, "noFit": 0.2, "low": "home",
-    /// "lines": false}` in `config.json`; anything missing or out of range keeps its default.
+    /// `"jevRouting": {"send": 0.88, "margin": 0.3, "sendFits": 0.3, "offer": 0.5, "noFit": 0.2,
+    /// "low": "home", "lines": false}` in `config.json`; anything missing or out of range keeps
+    /// its default.
     pub fn from_config(value: Option<&Value>) -> Self {
         let mut t = Self::default();
         let Some(value) = value else {
@@ -122,6 +126,7 @@ impl Thresholds {
         };
         t.send = num("send").unwrap_or(t.send);
         t.margin = num("margin").unwrap_or(t.margin);
+        t.send_fits = num("sendFits").unwrap_or(t.send_fits);
         t.offer = num("offer").unwrap_or(t.offer);
         t.no_fit = num("noFit").unwrap_or(t.no_fit);
         if value.get("low").and_then(Value::as_str) == Some("keep") {
@@ -139,12 +144,24 @@ impl Thresholds {
     }
 
     pub fn band(&self, answer: &Answer) -> Band {
-        self.band_of(answer.confidence, answer.margin(), answer.fits)
+        if answer.choice_probability() >= self.send
+            && answer.margin() >= self.margin
+            && answer.fits >= self.send_fits
+        {
+            Band::Send
+        } else if answer.confidence < self.offer || answer.fits < self.no_fit {
+            match self.low {
+                Low::Home => Band::Fallback,
+                Low::Keep => Band::Keep,
+            }
+        } else {
+            Band::Ask
+        }
     }
 
     /// The band for a confidence, its margin over the runner-up and `any_fits`.
     pub fn band_of(&self, confidence: f64, margin: f64, fits: f64) -> Band {
-        if confidence >= self.send && margin >= self.margin {
+        if confidence >= self.send && margin >= self.margin && fits >= self.send_fits {
             Band::Send
         } else if confidence < self.offer || fits < self.no_fit {
             match self.low {
@@ -379,8 +396,8 @@ pub struct Asking {
 /// goes to Jev and the saved decision only, never to scrawl.log.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Screen {
-    /// Front to back.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// Front to back (serialized as up to [`NEARBY_WINDOWS`] deduplicated nearby windows).
+    #[serde(rename = "nearby_windows", skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<ScreenWindow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focused: Option<Focused>,
@@ -427,6 +444,8 @@ pub struct Earlier {
 
 /// Caps on what a caller sends, applied again here whatever it capped.
 pub const SCREEN_WINDOWS: usize = 12;
+/// Nearby foreground windows sent to Jev after dropping the exact captured window.
+pub const NEARBY_WINDOWS: usize = 3;
 const WINDOW_CHARS: usize = 160;
 const LABEL_CHARS: usize = 200;
 const VALUE_CHARS: usize = 500;
@@ -505,6 +524,21 @@ impl Screen {
 
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Drops any window echoing `capture`'s own app and title and keeps at most
+    /// [`NEARBY_WINDOWS`] foreground windows so `screen` carries only non-redundant context.
+    fn prepared(&self, capture: &Value) -> Self {
+        let cap_app = capture.get("app").and_then(Value::as_str);
+        let cap_title = capture.get("window_title").and_then(Value::as_str);
+        let mut screen = self.clone();
+        if cap_app.is_some() || cap_title.is_some() {
+            screen
+                .windows
+                .retain(|w| !(w.app.as_deref() == cap_app && w.title.as_deref() == cap_title));
+        }
+        screen.windows.truncate(NEARBY_WINDOWS);
+        screen
     }
 
     /// The state's `screen` for `targets`: an earlier item's session named as its target.
@@ -782,6 +816,7 @@ pub fn pick_targets(evidence: &Evidence, smart: &Judgement, asking: &Asking) -> 
     if let Some(home) = home_session(&evidence.candidates) {
         add(&home);
     }
+    smart::dev_build_named(evidence).iter().for_each(&mut add);
     let mut newest: Vec<&Candidate> = evidence.candidates.iter().collect();
     newest.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
     for c in newest {
@@ -791,11 +826,15 @@ pub fn pick_targets(evidence: &Evidence, smart: &Judgement, asking: &Asking) -> 
     picked
 }
 
+fn is_home(candidate: &Candidate) -> bool {
+    candidate.title.trim().eq_ignore_ascii_case(HOME_TITLE)
+}
+
 /// The open root session titled HOME, the newest if there are several.
 pub fn home_session(candidates: &[Candidate]) -> Option<Candidate> {
     candidates
         .iter()
-        .filter(|c| c.title.trim().eq_ignore_ascii_case(HOME_TITLE))
+        .filter(|c| is_home(c))
         .max_by_key(|c| c.updated_ms)
         .cloned()
 }
@@ -997,11 +1036,10 @@ pub fn capture_state(bundle: &ScrawlBundle, url: Option<&str>) -> Value {
     notes.sort_by_key(|(t, _)| *t);
     let notes: Vec<String> = notes.into_iter().take(NOTES).map(|(_, n)| n).collect();
     let mut capture = serde_json::Map::new();
-    capture.insert("kind".into(), json!("capture"));
-    capture.insert(
-        "transcript".into(),
-        json!(trim_middle(&bundle.transcript.text, TRANSCRIPT_CHARS)),
-    );
+    let transcript = trim_middle(&bundle.transcript.text, TRANSCRIPT_CHARS);
+    if !transcript.is_empty() {
+        capture.insert("transcript".into(), json!(transcript));
+    }
     if let Some(note) = bundle.note.as_deref().filter(|n| !n.trim().is_empty()) {
         capture.insert("note".into(), json!(note));
     }
@@ -1017,8 +1055,6 @@ pub fn capture_state(bundle: &ScrawlBundle, url: Option<&str>) -> Value {
     if let Some(url) = url {
         capture.insert("url".into(), json!(url));
     }
-    capture.insert("mode".into(), json!(target.mode));
-    capture.insert("duration".into(), json!(clock(bundle.duration_ms)));
     Value::Object(capture)
 }
 
@@ -1055,18 +1091,23 @@ pub fn hints(evidence: &Evidence, targets: &[Candidate]) -> Vec<String> {
         targets
             .iter()
             .position(|c| c.id == id)
-            .map(|i| format!("targets.t{}", i + 1))
+            .map(|i| format!("t{}", i + 1))
     };
     let mut hints = Vec::new();
     for clue in &evidence.clues {
         if clue.source == Source::Speech {
             continue;
         }
+        if matches!(clue.source, Source::App | Source::Title)
+            && matches!(clue.pointer, Pointer::Words { .. })
+        {
+            continue;
+        }
         let mut hint = sentence(&tilde(&clue.note));
         match &clue.pointer {
             Pointer::Session { id, .. } => {
                 if let Some(t) = t_of(id) {
-                    hint = format!("{hint} That session is `{t}`.");
+                    hint = format!("{hint} Matches {t}.");
                 }
             }
             Pointer::Folder(folder) => {
@@ -1079,10 +1120,12 @@ pub fn hints(evidence: &Evidence, targets: &[Candidate]) -> Vec<String> {
                         dir.is_some_and(|d| d.starts_with(&folder.root))
                             || (folder.repo.is_some() && repo == folder.repo.as_deref())
                     })
-                    .map(|(i, _)| format!("`targets.t{}`", i + 1))
+                    .map(|(i, _)| format!("t{}", i + 1))
                     .collect();
-                if !inside.is_empty() && !smart::is_home_or_root(&folder.root) {
-                    hint = format!("{hint} Sessions in that project: {}.", inside.join(", "));
+                if let Some(said) = smart::folder_hint(folder, &inside) {
+                    hint = format!("{hint} {said}");
+                } else {
+                    continue;
                 }
             }
             Pointer::Words { .. } => {}
@@ -1154,23 +1197,56 @@ impl Serialize for Ordered<'_> {
     }
 }
 
-const TARGET_INSTRUCTIONS: &str = "Kit recorded `capture` (his screen, voice and pointer) and it goes \
-to the OpenCode session it is about. `targets` are his open sessions, most recently active first: each \
-has a title, its project folder and when it was last active{lines}. `hints` are facts Scrawl observed \
-while recording. Which target is `capture` about?";
-const LINES_INSTRUCTIONS: &str = ", and its latest exchange (`recent`)";
-const HISTORY_INSTRUCTIONS: &str = " `history` lists Kit's earlier items, latest last, and where they \
-went; `corrected_to` is where he moved one by hand.";
+const TARGET_INSTRUCTIONS: &str = "The user recorded `capture` (screen, voice, and pointer) to route \
+to one OpenCode coding session. Pick the session that `capture` is about based on topic, what is said \
+in `capture.transcript`, the shown app/window/URL, and project matches in `hints`.{lines} Ignore option \
+order; recency is only a tie-breaker when two sessions match the same topic. Prefer a specific project \
+or task session over HOME whenever one clearly matches; pick HOME only for general, personal, or \
+cross-project work where no specific session applies.";
+const LINES_INSTRUCTIONS: &str = " Each option may also include its latest exchange (`recent`).";
+const HISTORY_INSTRUCTIONS: &str = " `history` lists earlier items, latest last, and where they \
+went; `corrected_to` is where one was moved by hand.";
 
-const SCREEN_INSTRUCTIONS: &str = " Use `screen` (visible windows, focused text, the OpenCode tab){lines} \
+const SCREEN_INSTRUCTIONS: &str = " Use `screen` (nearby windows, focused text, the OpenCode tab){lines} \
 to judge; an OpenCode tab is a strong hint, not proof.";
 const SCREEN_LINES: &str = " and each target's recent lines";
 
-const FITS_INSTRUCTIONS: &str = "Is `capture` clearly about the work in one of `targets`?";
-const FITS_TRUE: &str = "What Kit says or shows clearly matches one target's title, project folder or \
-recent exchange (when it has one): the same app, feature, page, bug or conversation.";
-const FITS_FALSE: &str = "It is about something new or general, or none of the targets in particular, \
-or it fits several targets equally.";
+const FITS_INSTRUCTIONS: &str =
+    "Does `capture` clearly belong to one specific task or project session in `targets`?";
+const FITS_TRUE: &str = "What the user says or shows clearly identifies one specific project, app, \
+feature, page, or bug matching one non-HOME session in `targets`.";
+const FITS_FALSE: &str = "The capture is about a brand-new topic not in `targets`, is a \
+general/personal inbox note for HOME, is too vague or short to identify a session, or could \
+equally belong to multiple different sessions with no distinguishing clue.";
+
+fn short_dir_str(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    if let Some(rest) = normalized.strip_prefix("~/code/") {
+        rest.to_owned()
+    } else if let Some(rest) = normalized.strip_prefix("~/Documents/") {
+        format!("Documents/{rest}")
+    } else if let Some(rest) = normalized.strip_prefix("~/Desktop/") {
+        format!("Desktop/{rest}")
+    } else {
+        normalized
+    }
+}
+
+fn target_project(candidate: &Candidate) -> Option<String> {
+    let path = candidate.directory.as_ref().or(candidate.repo.as_ref())?;
+    let short = short_dir_str(&tilde(&path.display().to_string()));
+    (!short.is_empty()).then_some(short)
+}
+
+fn recent_topic(recent: Option<&Recent>) -> Option<String> {
+    let r = recent?;
+    match (&r.user, &r.assistant) {
+        (Some(u), Some(a)) => Some(format!("user: {u} / assistant: {a}")),
+        (Some(u), None) => Some(format!("user: {u}")),
+        (None, Some(a)) => Some(format!("assistant: {a}")),
+        (None, None) => None,
+    }
+}
 
 /// [`request_body`] with as much of `screen` as fits in [`STATE_BYTES`].
 #[allow(clippy::too_many_arguments)]
@@ -1183,7 +1259,7 @@ fn fitted_body(
     screen: &Screen,
     now_ms: u64,
 ) -> Vec<u8> {
-    let mut screen = screen.clone();
+    let mut screen = screen.prepared(capture);
     loop {
         let state = screen.state(targets);
         let body = request_body(
@@ -1201,9 +1277,9 @@ fn fitted_body(
     }
 }
 
-/// The request for `targets`. They are listed most recently active first, in the state and as
-/// the choice's options; Jev's answer shouldn't depend on that order (the skill warns option order
-/// can sway a choice), and recency order only means a true tie leans to the newest.
+/// The request for `targets`. Each choice criterion inlines the session's title, project folder,
+/// recency, and optional recent exchange directly (avoiding `targets.tN` indirection), while
+/// `state.targets` keeps a compact summary for `any_fits`.
 pub fn request_body(
     capture: &Value,
     hints: &[String],
@@ -1213,40 +1289,39 @@ pub fn request_body(
     screen: Option<&Value>,
     now_ms: u64,
 ) -> Vec<u8> {
-    let entries: Vec<(String, Value)> = targets
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let mut t = serde_json::Map::new();
-            t.insert("title".into(), json!(c.label()));
-            if let Some(dir) = &c.directory {
-                t.insert("directory".into(), json!(tilde(&dir.display().to_string())));
-            }
-            t.insert(
-                "last_active".into(),
-                json!(last_active(c.updated_ms, now_ms)),
-            );
-            if let Some(r) = recent.get(i) {
-                let mut last = serde_json::Map::new();
-                if let Some(user) = &r.user {
-                    last.insert("user".into(), json!(user));
-                }
-                if let Some(assistant) = &r.assistant {
-                    last.insert("assistant".into(), json!(assistant));
-                }
-                if !last.is_empty() {
-                    t.insert("recent".into(), Value::Object(last));
-                }
-            }
-            (format!("t{}", i + 1), Value::Object(t))
-        })
-        .collect();
-    let has_lines = entries.iter().any(|(_, t)| t.get("recent").is_some());
-    let criteria: Vec<(String, Value)> = entries
-        .iter()
-        .zip(targets)
-        .map(|((t, _), c)| (t.clone(), json!(format!("`targets.{t}` ({})", c.label()))))
-        .collect();
+    let mut entries: Vec<(String, Value)> = Vec::with_capacity(targets.len());
+    let mut criteria: Vec<(String, Value)> = Vec::with_capacity(targets.len());
+    let mut has_lines = false;
+    for (i, c) in targets.iter().enumerate() {
+        let key = format!("t{}", i + 1);
+        let project = target_project(c);
+        let ago = last_active(c.updated_ms, now_ms);
+        let topic = recent_topic(recent.get(i));
+        if topic.is_some() {
+            has_lines = true;
+        }
+        let mut summary = if is_home(c) {
+            "HOME (general personal/inbox fallback session)".to_owned()
+        } else if let Some(dir) = &project {
+            format!("{} [{dir}] (active {ago})", c.label())
+        } else {
+            format!("{} (active {ago})", c.label())
+        };
+        let mut criterion = if is_home(c) {
+            "HOME \u{2014} general personal/cross-project inbox when no specific project or task session fits"
+                .to_owned()
+        } else if let Some(dir) = &project {
+            format!("{} \u{2014} project: {dir} (active {ago})", c.label())
+        } else {
+            format!("{} (active {ago})", c.label())
+        };
+        if let Some(topic) = topic {
+            summary.push_str(&format!(" \u{2014} recent: {topic}"));
+            criterion.push_str(&format!(" \u{2014} recent: {topic}"));
+        }
+        entries.push((key.clone(), Value::String(summary)));
+        criteria.push((key, Value::String(criterion)));
+    }
     #[derive(Serialize)]
     struct State<'a> {
         capture: &'a Value,
@@ -1345,7 +1420,15 @@ impl Answer {
         self.probabilities.get(t).copied().unwrap_or(0.0)
     }
 
-    /// The choice's confidence less the likeliest other target's probability.
+    /// The chosen target's probability, falling back to `confidence` when absent.
+    pub fn choice_probability(&self) -> f64 {
+        self.probabilities
+            .get(&self.target)
+            .copied()
+            .unwrap_or(self.confidence)
+    }
+
+    /// The chosen target's probability less the likeliest other target's probability.
     pub fn margin(&self) -> f64 {
         let second = self
             .probabilities
@@ -1353,7 +1436,7 @@ impl Answer {
             .filter(|(t, _)| **t != self.target)
             .map(|(_, p)| *p)
             .fold(0.0, f64::max);
-        self.confidence - second
+        self.choice_probability() - second
     }
 
     /// Targets by probability, the chosen one first.
@@ -1418,8 +1501,7 @@ pub fn parse_answer(body: &[u8]) -> Result<Answer> {
 
 // MARK: The gateway
 
-/// POSTs `body` to Jev with `/usr/bin/curl`. The key reaches curl through a config on stdin, so
-/// it's never in an argument list or a log.
+/// POSTs `body` to Jev through the host's HTTPS client (`Router::with_https`).
 pub fn gateway(body: &[u8], timeout: Duration) -> Result<Vec<u8>> {
     let deadline = Instant::now() + timeout;
     let key = api_key(deadline)?;
@@ -1474,56 +1556,21 @@ fn with_retry(
 }
 
 fn post(key: &str, body: &str, timeout: Duration) -> Result<Reply> {
-    let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let config = format!(
-        "header = \"Authorization: Bearer {}\"\ndata-binary = \"{}\"\n",
-        quote(key),
-        quote(body)
-    );
-    let mut command = Command::new("/usr/bin/curl");
-    command.args([
-        "-sS",
-        "-K",
-        "-",
-        "--max-time",
-        &format!("{:.2}", timeout.as_secs_f64()),
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "-H",
-        &format!("User-Agent: {USER_AGENT}"),
-        "-w",
-        "\n%{http_code} %header{retry-after}",
-        ENDPOINT,
-    ]);
-    let output =
-        crate::opencode::remote::bounded_input(&mut command, Some(config.into_bytes()), timeout)
-            .context("routing model request timed out or failed")?;
-    // 28: curl's "operation timed out".
-    if output.status.code() == Some(28) {
-        bail!("{TIMED_OUT}: no answer within {} ms", timeout.as_millis());
-    }
-    if !output.status.success() {
-        bail!(
-            "curl failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let (body, trailer) = text.rsplit_once('\n').unwrap_or(("", &text));
-    let mut trailer = trailer.split_whitespace();
-    let status = trailer.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let retry_after = trailer
-        .next()
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|s| s.is_finite() && *s >= 0.0)
-        .map(Duration::from_secs_f64);
+    let https = crate::env::get()
+        .https
+        .context("no HTTPS client configured on Router")?;
+    let reply = https(ENDPOINT, key, USER_AGENT, body.as_bytes(), timeout)?;
     Ok(Reply {
-        status,
-        retry_after,
-        body: body.to_owned(),
+        status: reply.status,
+        retry_after: reply.retry_after,
+        body: reply.body,
     })
+}
+
+/// Whether a Jev credential is available (`jev_api_key`, `$OPENCODE_API_KEY`, or an active,
+/// unexpired `opencode` credential in OpenCode's database) within `budget`. Never logs the key.
+pub fn available(budget: Duration) -> bool {
+    api_key(Instant::now() + budget).is_ok()
 }
 
 /// The OpenCode key: the host's `jev_api_key`, `$OPENCODE_API_KEY`, or the active `opencode`
@@ -1542,6 +1589,9 @@ fn api_key(deadline: Instant) -> Result<String> {
     {
         return Ok(key.trim().to_owned());
     }
+    if let Some(key) = read_opencode_auth_file() {
+        return Ok(key);
+    }
     let db = opencode_db().context("no OpenCode database found for a key")?;
     let rows = sqlite_json_within(
         &db,
@@ -1556,6 +1606,10 @@ fn api_key(deadline: Instant) -> Result<String> {
         .context("no active opencode credential")?;
     let credential: Value =
         serde_json::from_str(value).context("the opencode credential isn't JSON")?;
+    extract_credential_key(&credential)
+}
+
+fn extract_credential_key(credential: &Value) -> Result<String> {
     if let Some(expires) = credential.get("expires").and_then(Value::as_u64)
         && expires <= now_ms()
     {
@@ -1565,8 +1619,37 @@ fn api_key(deadline: Instant) -> Result<String> {
         .get("access")
         .or_else(|| credential.get("key"))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .context("the opencode credential has no key")
+}
+
+fn read_opencode_auth_file() -> Option<String> {
+    let mut dirs = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        dirs.push(xdg.join("opencode/auth.json"));
+    }
+    if let Some(home) = crate::user_dirs::home_dir() {
+        dirs.push(home.join(".local/share/opencode/auth.json"));
+    }
+    for path in dirs {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(cred) = parsed.get("opencode")
+            && let Ok(key) = extract_credential_key(cred)
+        {
+            return Some(key);
+        }
+    }
+    None
 }
 
 pub fn now_ms() -> u64 {
@@ -1593,24 +1676,52 @@ fn sqlite_json(db: &Path, sql: &str) -> Option<Vec<Value>> {
     sqlite_json_within(db, sql, TIMEOUT)
 }
 
-fn sqlite_json_within(db: &Path, sql: &str, timeout: Duration) -> Option<Vec<Value>> {
-    if timeout.is_zero() {
+pub(crate) fn sqlite_json_within(db: &Path, sql: &str, timeout: Duration) -> Option<Vec<Value>> {
+    if timeout.is_zero() || !db.is_file() {
         return None;
     }
-    let output = crate::opencode::remote::bounded_input(
-        Command::new("/usr/bin/sqlite3")
-            .args(["-readonly", "-json"])
-            .arg(db)
-            .arg(sql),
-        None,
-        timeout,
-    )
-    .ok()?;
+    let sqlite_bin = Path::new("/usr/bin/sqlite3")
+        .is_file()
+        .then(|| PathBuf::from("/usr/bin/sqlite3"))
+        .or_else(|| crate::opencode::on_path("sqlite3"));
+    if let Some(bin) = sqlite_bin {
+        let mut cmd = Command::new(bin);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.args(["-readonly", "-json"]).arg(db).arg(sql);
+        if let Ok(output) = crate::opencode::remote::bounded_input(&mut cmd, None, timeout)
+            && output.status.success()
+        {
+            if output.stdout.trim_ascii().is_empty() {
+                return Some(Vec::new());
+            }
+            if let Ok(rows) = serde_json::from_slice(&output.stdout) {
+                return Some(rows);
+            }
+        }
+    }
+    let python =
+        crate::opencode::on_path("python3").or_else(|| crate::opencode::on_path("python"))?;
+    let script = "import json,pathlib,sqlite3,sys
+                  uri=pathlib.Path(sys.argv[1]).resolve().as_uri()+'?mode=ro'
+                  con=sqlite3.connect(uri,uri=True,timeout=1.0)
+                  con.row_factory=sqlite3.Row
+                  rows=[dict(r) for r in con.execute(sys.argv[2])]
+                  con.close()
+                  print(json.dumps(rows))";
+    let mut cmd = Command::new(python);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.arg("-c").arg(script).arg(db).arg(sql);
+    let output = crate::opencode::remote::bounded_input(&mut cmd, None, timeout).ok()?;
     if !output.status.success() {
         return None;
-    }
-    if output.stdout.trim_ascii().is_empty() {
-        return Some(Vec::new());
     }
     serde_json::from_slice(&output.stdout).ok()
 }
@@ -1748,373 +1859,36 @@ pub fn recent_from_history(ids: &[String], before_ms: u64) -> Vec<Recent> {
         .collect()
 }
 
-/// The root session a bundle was actually delivered to or pasted into: the first user message
-/// within six hours that names the bundle's folder, followed up to its root.
-pub fn delivered_to(bundle: &Path, created_ms: u64) -> Option<String> {
-    let name = bundle.file_name()?.to_string_lossy().into_owned();
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return None;
-    }
-    let db = opencode_db()?;
-    let until = created_ms + 6 * 3_600_000;
-    let sql = format!(
-        "with first as (select session_id from session_message where type='user' \
-         and time_created between {created_ms} and {until} and instr(data, '{name}') > 0 \
-         order by time_created limit 1), \
-         up(id, parent) as (select s.id, s.parent_id from session_v2 s join first f on s.id = f.session_id \
-         union all select s.id, s.parent_id from session_v2 s join up on s.id = up.parent) \
-         select id from up where parent is null limit 1"
-    );
-    sqlite_json(&db, &sql)?
-        .first()?
-        .get("id")?
-        .as_str()
-        .map(str::to_owned)
-}
-
-// MARK: The decisions log
-
-/// One line per decision and per correction, across captures: the host's log
-/// ([`RouterDirs::log`](crate::RouterDirs)).
-pub fn log_path() -> Option<PathBuf> {
-    crate::env::get().dirs.log.clone()
-}
-
-fn append(line: &Value) {
-    if let Err(err) = try_append(line) {
-        scrawl_log(format!("routing (jev): couldn't log a decision: {err:#}"));
-    }
-}
-
-fn try_append(line: &Value) -> Result<()> {
-    let Some(path) = log_path() else {
-        return Ok(());
-    };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut file = super::undo::private(std::fs::OpenOptions::new().create(true).append(true))
-        .open(&path)
-        .with_context(|| format!("couldn't open {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    writeln!(file, "{line}")?;
-    Ok(())
-}
-
-fn bundle_name(dir: &Path) -> String {
-    dir.file_name()
-        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-}
-
-fn session_json(c: &Candidate) -> Value {
-    json!({"id": c.id, "title": c.label()})
-}
-
-/// What a log line is about: a capture's bundle, or a `scrawl router decide` decision.
-#[derive(Clone, Copy, Debug)]
-pub enum Subject<'a> {
-    Bundle(&'a str),
-    Decision(&'a str),
-}
-
-impl Subject<'_> {
-    fn stamp(self, line: &mut Value) {
-        match self {
-            Self::Bundle(name) => line["bundle"] = json!(name),
-            Self::Decision(id) => line["decision_id"] = json!(id),
-        }
-    }
-}
-
-/// The line logging a decision (schema in `docs/routing.md`).
-pub fn decision_line(
-    kind: &str,
-    subject: Subject,
-    decision: &Decision,
-    record: &Record,
-    app: Option<&str>,
-    time_ms: u64,
-) -> Value {
-    let to = match decision {
-        Decision::Send { to, .. } => Some(session_json(&to.candidate)),
-        Decision::Offer { choices } => choices.first().map(|c| session_json(&c.candidate)),
-        Decision::Keep { .. } => None,
-    };
-    let band = match record.by.as_str() {
-        "jev" => record.band,
-        _ => Band::of(decision),
-    };
-    let mut line = json!({
-        "time": time_ms,
-        "kind": kind,
-        "event": "decision",
-        "decision": band.label(),
-        "by": record.by,
-        "to": to,
-        "confidence": record.confidence,
-        "any_fits": record.fits,
-        "model": record.model,
-        "ms": record.ms,
-        "app": app,
-    });
-    if record.suggested {
-        line["suggested"] = json!(true);
-        line["would"] = json!(record.would.map(Band::label));
-    }
-    subject.stamp(&mut line);
-    line
-}
-
-pub fn log_decision(dir: &Path, decision: &Decision, record: &Record, app: Option<&str>) {
-    let name = bundle_name(dir);
-    append(&decision_line(
-        "capture",
-        Subject::Bundle(&name),
-        decision,
-        record,
-        app,
-        now_ms(),
-    ));
-}
-
-/// Appends a line to the decisions log (`scrawl router decide`'s own lines).
-pub fn log_line(line: &Value) {
-    append(line);
-}
-
-/// How Kit corrected a route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
-    /// Not sent after all (Esc or ✕ during the countdown; Hex's cancel).
-    Cancel,
-    /// Sent somewhere else (a chip, `scrawl send --reroute`, Hex's picker).
-    Redirect,
-    /// Pasted instead.
-    Paste,
-    /// Edited before it went.
-    Edit,
-}
-
-impl Action {
-    pub const ALL: [Self; 4] = [Self::Cancel, Self::Redirect, Self::Paste, Self::Edit];
-
-    /// `cancel`, `redirect`, `paste` or `edit`.
-    pub fn parse(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|a| a.label() == text)
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Cancel => "cancel",
-            Self::Redirect => "redirect",
-            Self::Paste => "paste",
-            Self::Edit => "edit",
-        }
-    }
-}
-
-/// A correction to a route. The app's captures and `scrawl router correct` both log through
-/// [`Correction::log`] (schema in `docs/routing.md`).
-#[derive(Clone, Copy, Debug)]
-pub struct Correction<'a> {
-    pub kind: &'a str,
-    pub subject: Subject<'a>,
-    pub action: Action,
-    /// How, in the app: `escape`, `dismiss`, `paste`, `chip`, `reroute`.
-    pub detail: Option<&'a str>,
-    /// What routing chose: `(id, title)`.
-    pub from: Option<(&'a str, &'a str)>,
-    /// Where Kit put it instead.
-    pub to: Option<(&'a str, &'a str)>,
-    pub app: Option<&'a str>,
-}
-
-impl Correction<'_> {
-    pub fn line(&self, time_ms: u64) -> Value {
-        let session =
-            |s: Option<(&str, &str)>| s.map(|(id, title)| json!({"id": id, "title": title}));
-        let mut line = json!({
-            "time": time_ms,
-            "kind": self.kind,
-            "event": "correction",
-            "action": self.action.label(),
-            "from": session(self.from),
-            "to": session(self.to),
-            "app": self.app,
-        });
-        if let Some(detail) = self.detail {
-            line["detail"] = json!(detail);
-        }
-        self.subject.stamp(&mut line);
-        line
-    }
-
-    pub fn log(&self) {
-        if let Err(err) = write_correction(&self.line(now_ms())) {
-            scrawl_log(format!("routing (jev): correction not logged: {err:#}"));
-        }
-    }
-}
-
-/// Checks a correction line against the schema in `docs/routing.md` and appends it. Every
-/// correction comes through here: the app's, `scrawl router correct` and `scrawl router log`.
-pub fn write_correction(line: &Value) -> Result<()> {
-    check(line)?;
-    append(line);
-    Ok(())
-}
-
-/// The schema check [`write_correction`] makes.
-pub fn check(line: &Value) -> Result<()> {
-    let text = |key: &str| line.get(key).and_then(Value::as_str);
-    if !line.is_object() {
-        bail!("a correction is a JSON object");
-    }
-    if !matches!(text("kind"), Some("capture" | "dictation")) {
-        bail!("kind must be capture or dictation");
-    }
-    // An undo (`scrawl router undo`) is a correction made after the send.
-    if !matches!(text("event"), Some("correction" | "undo")) {
-        bail!("event must be correction or undo");
-    }
-    let action = text("action").unwrap_or_default();
-    if Action::parse(action).is_none() {
-        bail!("action must be cancel, redirect, paste or edit, not {action:?}");
-    }
-    if ["decision_id", "item_id", "bundle"]
-        .iter()
-        .all(|key| text(key).is_none_or(str::is_empty))
-    {
-        bail!("a correction needs a decision_id, an item_id or a bundle");
-    }
-    if !line.get("time").is_some_and(Value::is_u64) {
-        bail!("time must be epoch milliseconds");
-    }
-    for key in ["from", "to"] {
-        match line.get(key) {
-            None | Some(Value::Null) => {}
-            Some(session) if session.get("id").and_then(Value::as_str).is_some() => {}
-            Some(_) => bail!("{key} must be null or {{\"id\", \"title\"}}"),
-        }
-    }
-    if action == "redirect" && line.get("to").is_none_or(Value::is_null) {
-        bail!("a redirect needs to");
-    }
-    Ok(())
-}
-
-/// What routing suggested for a bundle: the session a send went or an offer pointed to.
-fn suggested(dir: &Path) -> Option<(String, String)> {
-    let value: Value =
-        serde_json::from_slice(&std::fs::read(dir.join(super::RECORD)).ok()?).ok()?;
-    let decision = value.get("decision")?;
-    let candidate = match decision.get("kind")?.as_str()? {
-        "send" => decision.pointer("/to/candidate")?,
-        "offer" => decision.pointer("/choices/0/candidate")?,
-        _ => return None,
-    };
-    Some((
-        candidate.get("id")?.as_str()?.to_owned(),
-        candidate
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-    ))
-}
-
-/// Logs Kit undoing or overriding a capture's route (with Jev routing on): `detail` is how
-/// (`escape`, `dismiss`, `paste`, `chip`, `reroute`). A chip that matches the suggestion is a
-/// redirect whose `from` and `to` match: a confirmation.
-pub fn correct_capture(dir: &Path, action: Action, detail: &str, to: Option<(&str, &str)>) {
-    if !enabled() {
-        return;
-    }
-    let from = suggested(dir);
-    let app = crate::bundle::load_bundle(dir)
-        .ok()
-        .and_then(|(_, bundle)| bundle.target.app);
-    Correction {
-        kind: "capture",
-        subject: Subject::Bundle(&bundle_name(dir)),
-        action,
-        detail: Some(detail),
-        from: from
-            .as_ref()
-            .map(|(id, title)| (id.as_str(), title.as_str())),
-        to,
-        app: app.as_deref(),
-    }
-    .log();
-}
-
-// MARK: Explaining
-
-pub fn explain(record: &Record) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let _ = write!(out, "Jev       {} · {}", record.band.label(), record.reason);
-    if let Some(model) = &record.model {
-        let _ = write!(out, " · {model}");
-    }
-    if let Some(ms) = record.ms {
-        let _ = write!(out, " · {ms} ms");
-    }
-    if let Some(tokens) = record.input_tokens {
-        let _ = write!(
-            out,
-            " · {tokens} tokens (${:.5})",
-            tokens as f64 * PRICE_PER_M / 1e6
-        );
-    }
-    out.push('\n');
-    if let Some(error) = &record.error {
-        let _ = writeln!(out, "          error: {error}");
-    }
-    if let (Some(c), Some(f)) = (record.confidence, record.fits) {
-        let _ = writeln!(out, "          confidence {c:.2} · fits {f:.2}");
-    }
-    for pick in record.probabilities.iter().take(5) {
-        let _ = writeln!(
-            out,
-            "          {:>5.2}  {:<4} {} ({})",
-            pick.p, pick.t, pick.title, pick.session
-        );
-    }
-    if !record.chips.is_empty() {
-        let chips: Vec<String> = record
-            .chips
-            .iter()
-            .map(|c| format!("{} ({})", c.title, c.from))
-            .collect();
-        let _ = writeln!(out, "          chips: {}", chips.join(" · "));
-    }
-    out
-}
-
-/// The `jev` section of a bundle's `routing.json`, when it has one.
-pub fn read_record(dir: &Path) -> Option<Record> {
-    let value: Value =
-        serde_json::from_slice(&std::fs::read(dir.join(super::RECORD)).ok()?).ok()?;
-    serde_json::from_value(value.get("jev")?.clone()).ok()
-}
-
-pub fn cost(tokens: u64) -> f64 {
-    tokens as f64 * PRICE_PER_M / 1e6
-}
+mod log;
+pub use log::*;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::routing::smart::{Clue, Policy};
     use std::cell::RefCell;
+
+    #[test]
+    fn decision_log_caps_size_on_newline_boundary() {
+        let dir = std::env::temp_dir().join(format!(
+            "scrawl-jev-log-cap-{}",
+            crate::util::make_bundle_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("routing-decisions.jsonl");
+        for i in 0..40 {
+            append_capped(&path, &json!({"seq": i, "pad": "x".repeat(80)}), 1_024).unwrap();
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.len() <= 1_024, "trimmed below cap: {} bytes", raw.len());
+        let lines: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        assert_eq!(lines.last().unwrap()["seq"], 39);
+        assert!(lines.first().unwrap()["seq"].as_u64().unwrap() > 15);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn candidate(id: &str, title: &str, dir: &str, updated: u64) -> Candidate {
         Candidate {
@@ -2132,9 +1906,9 @@ mod tests {
             address: None,
             clues,
             candidates: vec![
-                candidate("ses_home", "HOME", "/Users/k", 9_000),
-                candidate("ses_hex", "HEX", "/Users/k/code/hex", 10_000),
-                candidate("ses_board", "PROBLEMS", "/Users/k/code/board", 8_000),
+                candidate("ses_home", "HOME", "/Users/example", 9_000),
+                candidate("ses_hex", "HEX", "/Users/example/code/hex", 10_000),
+                candidate("ses_board", "PROBLEMS", "/Users/example/code/board", 8_000),
             ],
             now_ms: 100_000,
             url: None,
@@ -2244,12 +2018,12 @@ mod tests {
         let terminal = Clue::new(
             Source::Terminal,
             Pointer::Folder(smart::Folder {
-                path: "/Users/k/code/board".into(),
-                root: "/Users/k/code/board".into(),
+                path: "/Users/example/code/board".into(),
+                root: "/Users/example/code/board".into(),
                 tree: true,
                 repo: None,
             }),
-            "the terminal's focused pane is in /Users/k/code/board",
+            "the terminal's focused pane is in /Users/example/code/board",
         );
         let (judgement, record) = run(&evidence(vec![terminal]), &Thresholds::default());
         let Decision::Offer { choices } = &judgement.decision else {
@@ -2343,12 +2117,55 @@ mod tests {
     }
 
     #[test]
-    fn any_fits_only_sends_a_weak_choice_home() {
-        // any_fits never blocks a confident choice...
-        reply("t1", 0.95, 0.1, json!({"t1": 0.97, "t2": 0.02, "t3": 0.01}));
-        let (_, record) = run(&evidence(vec![]), &Thresholds::default());
+    fn send_gate_requires_send_at_088_and_any_fits_030() {
+        assert_eq!(SEND_AT, 0.88);
+        assert_eq!(SEND_FITS_AT, 0.3);
+
+        // Low any_fits blocks auto-send even when choice probability is very high:
+        // under NO_FIT_AT (0.20) falls back to HOME; between 0.20 and 0.30 demotes to Ask.
+        reply(
+            "t1",
+            0.95,
+            0.15,
+            json!({"t1": 0.97, "t2": 0.02, "t3": 0.01}),
+        );
+        let (judgement, record) = run(&evidence(vec![]), &Thresholds::default());
+        assert_eq!(record.band, Band::Fallback);
+        assert_eq!(sent_to(&judgement).unwrap().session, "ses_home");
+
+        reply(
+            "t1",
+            0.95,
+            0.25,
+            json!({"t1": 0.97, "t2": 0.02, "t3": 0.01}),
+        );
+        let (judgement, record) = run(&evidence(vec![]), &Thresholds::default());
+        assert_eq!(record.band, Band::Ask);
+        assert!(matches!(judgement.decision, Decision::Offer { .. }));
+
+        // Clearing SEND_AT (via chosen option's probability), margin, and any_fits >= 0.30 sends.
+        reply(
+            "t1",
+            0.86,
+            0.30,
+            json!({"t1": 0.88, "t2": 0.08, "t3": 0.04}),
+        );
+        let (judgement, record) = run(&evidence(vec![]), &Thresholds::default());
         assert_eq!(record.band, Band::Send);
-        // ...but picks HOME over a weak one.
+        assert_eq!(sent_to(&judgement).unwrap().session, "ses_hex");
+
+        // Borderline probability below 0.88 does not auto-send.
+        reply(
+            "t1",
+            0.85,
+            0.80,
+            json!({"t1": 0.86, "t2": 0.08, "t3": 0.06}),
+        );
+        let (judgement, record) = run(&evidence(vec![]), &Thresholds::default());
+        assert_eq!(record.band, Band::Ask);
+        assert!(matches!(judgement.decision, Decision::Offer { .. }));
+
+        // Weak choice with low fits still picks HOME over offering.
         reply("t1", 0.7, 0.35, json!({"t1": 0.7, "t2": 0.2, "t3": 0.1}));
         let (judgement, _) = run(&evidence(vec![]), &Thresholds::default());
         assert!(matches!(judgement.decision, Decision::Offer { .. }));
@@ -2402,17 +2219,17 @@ mod tests {
     }
 
     #[test]
-    fn the_request_lists_targets_newest_first_with_hints_and_recent_lines() {
+    fn the_request_inlines_criteria_with_hints_and_optional_recent_lines() {
         reply("t1", 0.9, 0.9, json!({"t1": 0.9}));
         let terminal = Clue::new(
             Source::Terminal,
             Pointer::Folder(smart::Folder {
-                path: "/Users/k/code/hex/src".into(),
-                root: "/Users/k/code/hex".into(),
+                path: "/Users/example/code/hex/src".into(),
+                root: "/Users/example/code/hex".into(),
                 tree: true,
                 repo: None,
             }),
-            "the terminal's focused pane is in /Users/k/code/hex/src",
+            "the terminal's focused pane is in /Users/example/code/hex/src",
         );
         let said = Clue::new(
             Source::Speech,
@@ -2429,21 +2246,43 @@ mod tests {
         let sent = SENT.with(|s| s.borrow().clone()).unwrap();
         assert_eq!(sent["model"], MODEL);
         let targets = sent["state"]["targets"].as_object().unwrap();
-        assert_eq!(targets["t1"]["title"], "HEX");
-        assert_eq!(targets["t1"]["last_active"], "1 min ago");
-        assert_eq!(targets["t1"]["recent"]["user"], "last words in ses_hex");
-        assert_eq!(targets["t2"]["title"], "HOME");
         assert_eq!(
-            sent["questions"]["target"]["criteria"]["t3"],
-            "`targets.t3` (PROBLEMS)"
+            targets["t1"],
+            "HEX [/Users/example/code/hex] (active 1 min ago) \u{2014} recent: user: last words in ses_hex"
         );
+        assert_eq!(
+            targets["t2"],
+            "HOME (general personal/inbox fallback session) \u{2014} recent: user: last words in ses_home"
+        );
+        let criteria = &sent["questions"]["target"]["criteria"];
+        assert_eq!(
+            criteria["t1"],
+            "HEX \u{2014} project: /Users/example/code/hex (active 1 min ago) \u{2014} recent: user: last words in ses_hex"
+        );
+        assert!(
+            criteria["t2"]
+                .as_str()
+                .unwrap()
+                .starts_with("HOME \u{2014} general personal/cross-project inbox")
+        );
+        assert_eq!(
+            criteria["t3"],
+            "PROBLEMS \u{2014} project: /Users/example/code/board (active 1 min ago) \u{2014} recent: user: last words in ses_board"
+        );
+        for key in ["t1", "t2", "t3"] {
+            assert!(
+                !criteria[key].as_str().unwrap().contains("targets."),
+                "inline criteria should not use targets.tN indirection: {}",
+                criteria[key]
+            );
+        }
         let hints = sent["state"]["hints"].as_array().unwrap();
         assert_eq!(hints.len(), 1, "speech is in the transcript, not a hint");
         assert!(
             hints[0]
                 .as_str()
                 .unwrap()
-                .ends_with("Sessions in that project: `targets.t1`."),
+                .ends_with("Sessions in that project: t1."),
             "{hints:?}"
         );
         assert_eq!(sent["questions"]["any_fits"]["type"], "noul");
@@ -2451,10 +2290,25 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(instructions.contains("latest exchange"), "{instructions}");
+        assert!(
+            !instructions.contains("most recently active first"),
+            "order bias must be removed: {instructions}"
+        );
+        assert!(
+            instructions.contains("Ignore option order"),
+            "{instructions}"
+        );
         // By default the targets go without their lines, and the question doesn't mention them.
         run(&evidence(vec![terminal, said]), &Thresholds::default());
         let sent = SENT.with(|s| s.borrow().clone()).unwrap();
-        assert!(sent["state"]["targets"]["t1"].get("recent").is_none());
+        assert_eq!(
+            sent["state"]["targets"]["t1"],
+            "HEX [/Users/example/code/hex] (active 1 min ago)"
+        );
+        assert_eq!(
+            sent["questions"]["target"]["criteria"]["t1"],
+            "HEX \u{2014} project: /Users/example/code/hex (active 1 min ago)"
+        );
         let instructions = sent["questions"]["target"]["instructions"]
             .as_str()
             .unwrap();
@@ -2555,7 +2409,7 @@ mod tests {
         // Targets newest first: t1 HEX, t2 HOME, t3 PROBLEMS.
         let sent = run_with(&evidence(vec![]), &asking, &json!({"kind": "dictation"}));
         let screen = &sent["state"]["screen"];
-        assert_eq!(screen["windows"][0]["title"], "notes.txt");
+        assert_eq!(screen["nearby_windows"][0]["title"], "notes.txt");
         assert_eq!(screen["recent"][0]["routed_to"], "targets.t1");
         let hints = sent["state"]["hints"].as_array().unwrap();
         assert!(
@@ -2608,7 +2462,7 @@ mod tests {
                 .len(),
             VISIBLE_CHARS
         );
-        // A capture that leaves room for about half the windows: the visible text goes first.
+        // A capture that leaves room for only part of nearby_windows: visible_text goes first.
         let base = serde_json::to_vec(&run_with(
             &evidence(vec![]),
             &Asking::default(),
@@ -2616,14 +2470,14 @@ mod tests {
         ))
         .unwrap()
         .len();
-        let filler = "c".repeat(STATE_BYTES - base - 1_400);
+        let filler = "c".repeat(STATE_BYTES - base - 450);
         let (tight, bytes) = size(&json!({"text": filler}));
         assert!(bytes <= STATE_BYTES, "{bytes}");
-        let windows = tight["state"]["screen"]["windows"]
+        let windows = tight["state"]["screen"]["nearby_windows"]
             .as_array()
             .map_or(0, Vec::len);
         assert!(tight["state"]["screen"].get("visible_text").is_none());
-        assert!(windows > 0 && windows < 12, "{windows}");
+        assert!(windows > 0 && windows < NEARBY_WINDOWS, "{windows}");
         assert_eq!(tight["state"]["targets"].as_object().unwrap().len(), 3);
         // No room at all: the screen goes, the targets stay.
         let (full, _) = size(&json!({"text": "c".repeat(STATE_BYTES)}));
@@ -2704,13 +2558,245 @@ mod tests {
     #[test]
     fn thresholds_read_from_config_with_defaults() {
         let t = Thresholds::from_config(Some(
-            &json!({"send": 0.9, "margin": 0.2, "offer": 2, "low": "keep"}),
+            &json!({"send": 0.9, "margin": 0.2, "sendFits": 0.4, "offer": 2, "low": "keep"}),
         ));
         assert_eq!(t.send, 0.9);
         assert_eq!(t.margin, 0.2);
+        assert_eq!(t.send_fits, 0.4);
         assert_eq!(t.offer, OFFER_AT, "out of range keeps the default");
         assert_eq!(t.low, Low::Keep);
         assert_eq!(Thresholds::from_config(None), Thresholds::default());
+    }
+
+    #[test]
+    fn inline_criteria_shorten_directories_and_fall_back_to_repo() {
+        assert_eq!(short_dir_str("~/code/acme/web"), "acme/web");
+        assert_eq!(short_dir_str("~/Documents/specs"), "Documents/specs");
+        assert_eq!(short_dir_str("~/Desktop/mockups"), "Desktop/mockups");
+        assert_eq!(short_dir_str("~\\code\\acme\\cli"), "acme/cli");
+        assert_eq!(short_dir_str("/opt/work/app"), "/opt/work/app");
+
+        let mut repo_only = candidate("ses_repo", "API cleanup", "", 50_000);
+        repo_only.directory = None;
+        repo_only.repo = Some(PathBuf::from("acme/api"));
+        let body = request_body(
+            &json!({"transcript": "fix the retry header"}),
+            &[],
+            &[],
+            &[repo_only],
+            &[],
+            None,
+            110_000,
+        );
+        let sent: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            sent["questions"]["target"]["criteria"]["t1"],
+            "API cleanup \u{2014} project: acme/api (active 1 min ago)"
+        );
+        assert_eq!(
+            sent["state"]["targets"]["t1"],
+            "API cleanup [acme/api] (active 1 min ago)"
+        );
+    }
+
+    #[test]
+    fn capture_state_screen_and_hints_trim_redundant_noise() {
+        let bundle: ScrawlBundle = serde_json::from_value(json!({
+            "version": 1, "id": "cap-1", "createdAtMs": 0, "durationMs": 4200,
+            "target": {
+                "mode": "window", "displayId": 0, "app": "Browser", "windowTitle": "Acme Docs",
+                "frame": {"x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0, "scale": 1.0}
+            },
+            "transcript": {"source": "test", "text": "fix the nav padding", "segments": []},
+            "note": "header",
+            "strokes": [], "marks": [], "events": [], "keyframes": [], "contactSheet": "c.png"
+        }))
+        .unwrap();
+        let capture = capture_state(&bundle, Some("https://example.com/docs"));
+        assert!(capture.get("kind").is_none());
+        assert!(capture.get("mode").is_none());
+        assert!(capture.get("duration").is_none());
+        assert_eq!(capture["transcript"], "fix the nav padding");
+        assert_eq!(capture["note"], "header");
+        assert_eq!(capture["app"], "Browser");
+        assert_eq!(capture["window_title"], "Acme Docs");
+        assert_eq!(capture["url"], "https://example.com/docs");
+
+        // Screen deduplicates the exact captured window and caps nearby_windows to 3.
+        let screen = Screen {
+            windows: vec![
+                ScreenWindow {
+                    app: Some("Browser".into()),
+                    title: Some("Acme Docs".into()),
+                },
+                ScreenWindow {
+                    app: Some("Editor".into()),
+                    title: Some("nav.css".into()),
+                },
+                ScreenWindow {
+                    app: Some("Terminal".into()),
+                    title: Some("shell".into()),
+                },
+                ScreenWindow {
+                    app: Some("Notes".into()),
+                    title: Some("todo".into()),
+                },
+                ScreenWindow {
+                    app: Some("Music".into()),
+                    title: Some("playlist".into()),
+                },
+            ],
+            ..Screen::default()
+        };
+        reply("t1", 0.9, 0.9, json!({"t1": 0.9}));
+        let ev = evidence(vec![
+            Clue::new(
+                Source::App,
+                Pointer::Words {
+                    words: vec!["browser".into()],
+                },
+                "the recorded app is Browser",
+            ),
+            Clue::new(
+                Source::Title,
+                Pointer::Words {
+                    words: vec!["acme".into()],
+                },
+                "the window title is Acme Docs",
+            ),
+            Clue::new(
+                Source::Terminal,
+                Pointer::Folder(smart::Folder {
+                    path: "/Users/example/code/unmatched".into(),
+                    root: "/Users/example/code/unmatched".into(),
+                    tree: true,
+                    repo: None,
+                }),
+                "terminal in /Users/example/code/unmatched",
+            ),
+            Clue::new(
+                Source::Viewed,
+                Pointer::Session {
+                    id: "ses_hex".into(),
+                    directory: None,
+                },
+                "OpenCode showed HEX",
+            ),
+        ]);
+        let sent = run_with(
+            &ev,
+            &Asking {
+                screen,
+                ..Asking::default()
+            },
+            &capture,
+        );
+        let nearby = sent["state"]["screen"]["nearby_windows"]
+            .as_array()
+            .unwrap();
+        let apps: Vec<&str> = nearby.iter().map(|w| w["app"].as_str().unwrap()).collect();
+        assert_eq!(apps, ["Editor", "Terminal", "Notes"]);
+        let hints = sent["state"]["hints"].as_array().unwrap();
+        assert_eq!(
+            hints.len(),
+            2,
+            "redundant app/title clues dropped; a folder with no session still says where it was: {hints:?}"
+        );
+        assert_eq!(
+            hints[0],
+            "Terminal in /Users/example/code/unmatched. (no open session directly in that folder.)"
+        );
+        assert_eq!(hints[1], "OpenCode showed HEX. Matches t1.");
+    }
+
+    #[test]
+    fn a_dev_builds_checkout_names_a_session_and_stays_in_the_shortlist() {
+        // `anomaly-rune-ui` as a dev build's checkout: no session sits in it, but its repository's
+        // words name one that would otherwise fall outside the newest 20.
+        let root = PathBuf::from("/Users/example/code/open-source/anomaly-rune-ui");
+        let dev = Clue::new(
+            Source::DevBuild,
+            Pointer::Folder(smart::Folder {
+                path: root.clone(),
+                root: root.clone(),
+                tree: true,
+                repo: None,
+            }),
+            format!("the app rune runs from {}", root.display()),
+        );
+        let mut candidates: Vec<Candidate> = (0..25)
+            .map(|i| {
+                candidate(
+                    &format!("ses_{i}"),
+                    &format!("Recent {i}"),
+                    &format!("/Users/example/code/r{i}"),
+                    10_000 - i,
+                )
+            })
+            .collect();
+        candidates.push(candidate(
+            "ses_rune",
+            "Rune UI polish",
+            "/Users/example/code/somewhere-else",
+            1,
+        ));
+        let ev = Evidence {
+            clues: vec![dev.clone()],
+            candidates: candidates.clone(),
+            now_ms: 100_000,
+            ..Evidence::default()
+        };
+        // The hint keeps the checkout's path for Jev to read.
+        let targets = pick_targets(
+            &ev,
+            &Judgement {
+                decision: Decision::Keep {
+                    reason: String::new(),
+                },
+                ranking: Vec::new(),
+            },
+            &Asking::default(),
+        );
+        assert!(
+            targets.iter().any(|c| c.id == "ses_rune"),
+            "the repository's words kept its session in the shortlist: {:?}",
+            targets.iter().map(|c| &c.id).collect::<Vec<_>>()
+        );
+        let hints = hints(&ev, &targets);
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.contains("anomaly-rune-ui") && h.contains("no open session")),
+            "{hints:?}"
+        );
+        // The words also weigh the session in smart routing, without a folder match.
+        let judgement = smart::decide(&ev, smart::Policy::Weigh);
+        assert!(
+            judgement
+                .ranking
+                .iter()
+                .any(|s| s.candidate.id == "ses_rune" && s.clues() > 0),
+            "the checkout's name points at the session"
+        );
+    }
+
+    #[test]
+    fn any_fits_criteria_name_positive_and_negative_boundaries() {
+        reply("t1", 0.9, 0.9, json!({"t1": 0.9}));
+        let sent = run_with(
+            &evidence(vec![]),
+            &Asking::default(),
+            &json!({"transcript": "something vague"}),
+        );
+        let any_fits = &sent["questions"]["any_fits"];
+        assert_eq!(any_fits["type"], "noul");
+        let true_c = any_fits["criteria"]["true"].as_str().unwrap();
+        let false_c = any_fits["criteria"]["false"].as_str().unwrap();
+        assert!(true_c.contains("non-HOME"), "{true_c}");
+        assert!(false_c.contains("brand-new topic"), "{false_c}");
+        assert!(false_c.contains("HOME"), "{false_c}");
+        assert!(false_c.contains("too vague"), "{false_c}");
+        assert!(false_c.contains("multiple different sessions"), "{false_c}");
     }
 
     #[test]
@@ -2720,11 +2806,18 @@ mod tests {
                 bail!("timed out");
             }
             Ok(if path.contains("type=user") {
-                br#"{"data":[{"type":"user","text":"From HOME:\n please   look"}]}"#.to_vec()
+                serde_json::to_vec(&json!({
+                    "data": [{"type": "user", "text": "From HOME:\n please   look"}]
+                }))
+                .unwrap()
             } else {
-                br#"{"data":[{"type":"assistant","content":[{"type":"reasoning","text":"x"}]},
-                    {"type":"assistant","content":[{"type":"text","text":"Done."}]}]}"#
-                    .to_vec()
+                serde_json::to_vec(&json!({
+                    "data": [
+                        {"type": "assistant", "content": [{"type": "reasoning", "text": "x"}]},
+                        {"type": "assistant", "content": [{"type": "text", "text": "Done."}]}
+                    ]
+                }))
+                .unwrap()
             })
         }
         let recent = recent_from_api(

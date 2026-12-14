@@ -25,29 +25,6 @@ const ALLOW: &[AllowRow] = &[
         "",
         "the story plays on past each window",
     ),
-    // Shared-element hand-offs: the element taking over sits in the one
-    // leaving's place on the same frame.
-    AllowRow::new(
-        "pop-out",
-        "download-progress-pill",
-        "entrance|parks",
-        "flies up as the top bar's pill",
-    )
-    .max(6),
-    AllowRow::new(
-        "pop-out",
-        "download-bar",
-        "sketch",
-        "flies up as the top bar's pill",
-    )
-    .max(3),
-    AllowRow::new(
-        "pop-out",
-        "download-pill-shell",
-        "almost-ready",
-        "flies down as the bar",
-    )
-    .max(3),
     AllowRow::new(
         "overshoot",
         "track/fill",
@@ -62,13 +39,119 @@ const ALLOW: &[AllowRow] = &[
         "a sent line arrives whole and the thread makes room",
     )
     .max(3),
+    // The score arriving in the finished thread: the field's caret keeps
+    // blinking, and the last sent line's text re-lays out as the thread makes
+    // room for the score.
     AllowRow::new(
-        "appear-then-jump",
-        "thread/sent-bubble",
+        "stop-start",
+        "typed/caret",
         "handoff",
-        "a sent line arrives whole and the thread makes room",
+        "the field's caret keeps blinking while the thread shows the score",
     )
     .max(3),
+    AllowRow::new(
+        "flash",
+        "typed/line0",
+        "handoff",
+        "the last sent line's text re-lays out as the thread makes room for the score",
+    )
+    .max(3),
+    // Cross-step hand-offs: outgoing demo fades out while permissions roll in,
+    // the allowed card floats upward off screen, and the download pill flies
+    // up from Almost ready into the top bar.
+    AllowRow::new(
+        "ink-overlap",
+        "who/app",
+        "almost-ready",
+        "outgoing demo fades out as permissions roll in",
+    )
+    .max(3),
+    AllowRow::new(
+        "ink-overlap",
+        "bubble/msg",
+        "almost-ready",
+        "outgoing demo fades out as permissions roll in",
+    )
+    .max(8),
+    AllowRow::new(
+        "ink-overlap",
+        "named/from",
+        "almost-ready",
+        "outgoing demo fades out as permissions roll in",
+    )
+    .max(5),
+    AllowRow::new(
+        "ink-overlap",
+        "skip/",
+        "almost-ready",
+        "outgoing skip fades out as privacy note arrives",
+    )
+    .max(3),
+    AllowRow::new(
+        "ink-overlap",
+        "microphone-head/title",
+        "almost-ready",
+        "allowed permission card floats up past the heading as it fades",
+    )
+    .max(3),
+    AllowRow::new(
+        "ink-overlap",
+        "download-pill-shell/",
+        "almost-ready",
+        "allowed permission card floats up past the top pill as it fades",
+    )
+    .max(6),
+    AllowRow::new(
+        "ink-overlap",
+        "lead-row/lead",
+        "sketch",
+        "download pill flies up to the top bar as Almost ready fades out",
+    )
+    .max(6),
+    AllowRow::new(
+        "ink-overlap",
+        "waiting-head/title",
+        "sketch",
+        "download pill flies up to the top bar as Almost ready fades out",
+    )
+    .max(6),
+    // Reduce Motion (set_system_reduced_motion(true)) intentionally snaps
+    // layout springs and presence transitions without sliding or fading.
+    AllowRow::new(
+        "jump",
+        "",
+        "/reduced",
+        "Reduce Motion snaps layout positions in one frame instead of springing",
+    )
+    .max(44),
+    AllowRow::new(
+        "flash",
+        "",
+        "/reduced",
+        "Reduce Motion snaps rows and controls in one frame instead of gliding",
+    )
+    .max(20),
+    AllowRow::new(
+        "pop-in",
+        "",
+        "/reduced",
+        "Reduce Motion mounts game cards and HUD without entrance transitions",
+    )
+    .max(56),
+    AllowRow::new(
+        "pop-out",
+        "",
+        "/reduced",
+        "Reduce Motion unmounts game elements without exit transitions",
+    )
+    .max(8),
+    AllowRow::new(
+        "ink-overlap",
+        "download-bar/bytes",
+        "sketch/reduced",
+        "Reduce Motion fades the download bar in place as the sketch card enters",
+    )
+    .max(2),
 ];
 
 /// The story as the playground opens it, before Play.
@@ -99,7 +182,7 @@ fn runtime_at(s: Onboard, dark: bool, reduced: bool) -> Run<Onboard> {
     let mut rt: Runtime<Onboard> =
         crate::rune_ui::offscreen::runtime(s, view, crate::rune_ui::WINDOW_SIZE, env, text);
     rt.clock = now;
-    rt.reduced_motion = reduced;
+    rt.set_system_reduced_motion(reduced);
     rt.poll = Some(poll);
     Run::new(rt, HZ)
 }
@@ -174,7 +257,7 @@ fn entrance(dark: bool, reduced: bool) -> Recording {
 }
 
 fn parked(s: &Onboard) -> bool {
-    s.step == Step::Parked
+    s.step() == Step::Parked
 }
 
 fn beat(beat: fn(&Onboard) -> bool, before: f64, length: f64) -> Window {
@@ -194,40 +277,24 @@ fn windows() -> Vec<(&'static str, Window)> {
         (
             "opens",
             Window {
-                beat: |s| s.parked_from.is_some_and(|at| s.now >= at + 1.0),
+                beat: |s| s.parked_from().is_some_and(|at| s.now >= at + 1.0),
                 before: 0.0,
                 length: 3.0,
                 act: None,
             },
         ),
-        // Autocorrect's hit: the camera pushes in, shakes and pulls out.
-        (
-            "autocorrect",
-            beat(
-                |s| {
-                    s.typing_from.is_some_and(|from| {
-                        s.scene
-                            .slams()
-                            .next()
-                            .is_some_and(|hit| s.now - from >= hit)
-                    })
-                },
-                1.0,
-                2.5,
-            ),
-        ),
-        ("with-hex", beat(|s| s.step == Step::YourTurn, 0.5, 3.0)),
-        ("words", beat(|s| s.step == Step::Hearing, 0.2, 4.0)),
+        ("with-hex", beat(|s| s.step() == Step::YourTurn, 0.5, 3.0)),
+        ("words", beat(|s| s.step() == Step::Hearing, 0.2, 4.0)),
         (
             "almost-ready",
-            beat(|s| s.step == Step::Microphone, 0.5, 5.0),
+            beat(|s| s.step() == Step::Microphone, 0.5, 5.0),
         ),
         ("sketch", beat(super::super::sketches::playing, 1.5, 3.5)),
         (
             "handoff",
             beat(|s| s.download.is_some_and(|d| d.done()), 0.5, 9.0),
         ),
-        ("game", beat(|s| s.step == Step::Try, 0.5, 8.0)),
+        ("game", beat(|s| s.step() == Step::Try, 0.5, 8.0)),
     ]
 }
 

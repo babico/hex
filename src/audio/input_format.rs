@@ -12,7 +12,8 @@ use cpal::{
     SupportedStreamConfig, SupportedStreamConfigRange,
 };
 
-use super::{CaptureInstant, StreamErrorReporter, build_stream};
+use super::CaptureInstant;
+use super::stream::{StreamError, StreamErrorReporter, build_stream};
 
 /// A running microphone stream; dropping it stops capture.
 pub(super) enum InputStream {
@@ -23,15 +24,69 @@ pub(super) enum InputStream {
     Wasapi {
         _capture: super::wasapi_capture::WasapiCapture,
     },
+    #[cfg(target_os = "macos")]
+    VoiceProcessing {
+        _stream: super::voice_processing::VoiceProcessingStream,
+    },
+    #[cfg(target_os = "linux")]
+    Doap {
+        _stream: crate::linux::airpods::AirPodsDoapStream,
+    },
+}
+
+impl InputStream {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) const fn has_hardware_pre_roll(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self, Self::Doap { .. })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
 }
 
 /// A started microphone stream and the channels its callback feeds.
 pub(super) struct StartedStream {
     pub stream: InputStream,
     pub chunks: Receiver<(Vec<f32>, CaptureInstant)>,
-    pub stream_errors: Receiver<String>,
+    pub stream_errors: Receiver<StreamError>,
     pub hex_microphone: crate::audio::hex_microphone::CaptureFeedSwitch,
     pub sample_rate: u32,
+}
+
+/// The default-format failure last warned about, by device and error.
+static FORMAT_WARNING: RepeatWarning = RepeatWarning::new();
+
+/// Remembers the failure last warned about, so a device that keeps failing
+/// the same way warns once; a different device or error warns again.
+struct RepeatWarning(std::sync::Mutex<Option<(String, String)>>);
+
+impl RepeatWarning {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    /// Whether this failure is new, remembering it.
+    fn first(&self, device: &str, error: &str) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let key = (device.to_owned(), error.to_owned());
+        if last.as_ref() == Some(&key) {
+            return false;
+        }
+        *last = Some(key);
+        true
+    }
+
+    /// Forgets the failure once the device reports its format again.
+    fn clear(&self, device: &str) {
+        let mut last = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if last.as_ref().is_some_and(|(warned, _)| warned == device) {
+            *last = None;
+        }
+    }
 }
 
 /// The most formats tried after a device refuses its default one.
@@ -60,14 +115,28 @@ pub(super) fn start_stream_with_fallback(
 ) -> Result<StartedStream> {
     let mut configuration_error: Option<Report> = None;
     let supported = match device.default_input_config() {
-        Ok(supported) => Some(supported),
+        Ok(supported) => {
+            FORMAT_WARNING.clear(device_name);
+            Some(supported)
+        }
         Err(error) => {
-            tracing::warn!(
-                error = format!("{error:#}"),
-                kind = ?error.kind(),
-                device = %device_name,
-                "could not read the microphone's default format; trying the others it lists"
-            );
+            let message = format!("{error:#}");
+            // A saved microphone something else holds is looked at again and
+            // again; the same failure warns once, then logs at debug (#3559).
+            if FORMAT_WARNING.first(device_name, &message) {
+                tracing::warn!(
+                    error = %message,
+                    kind = ?error.kind(),
+                    device = %device_name,
+                    "could not read the microphone's default format; trying the others it lists"
+                );
+            } else {
+                tracing::debug!(
+                    error = %message,
+                    device = %device_name,
+                    "could not read the microphone's default format again"
+                );
+            }
             configuration_error = Some(eyre!(
                 "could not read the input device configuration: {error:#}"
             ));
@@ -84,6 +153,33 @@ pub(super) fn start_stream_with_fallback(
     }
     #[cfg(not(target_os = "macos"))]
     let _ = renegotiate_rate;
+    // A Windows device can open cpal's stream in its default format and
+    // deliver only zeros while its mix format captures (#3228). One whose
+    // dictation came back silent through cpal opens through Hex's direct
+    // WASAPI path first, since reopening cpal's stream as it was would only
+    // bring the zeros back.
+    #[cfg(target_os = "windows")]
+    let mut wasapi_error = None;
+    #[cfg(target_os = "windows")]
+    if super::direct_capture::prefers_direct(device_name) {
+        match super::wasapi_capture::start(device, device_name) {
+            Ok(started) => {
+                tracing::info!(
+                    device = %device_name,
+                    "opened the microphone through direct wasapi after digital silence"
+                );
+                return Ok(started);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    device = %device_name,
+                    "the silent microphone refused every direct wasapi path; using its formats"
+                );
+                wasapi_error = Some(error);
+            }
+        }
+    }
     // ALSA's default period, PipeWire's included, can be large: about a
     // second of audio per chunk put speech from before the press into the
     // pre-roll (#1309). Ask for about 20 ms first.
@@ -119,14 +215,19 @@ pub(super) fn start_stream_with_fallback(
     // Intel Smart Sound refused every stream cpal built, at any format and
     // buffer, so Hex tries its own WASAPI paths next (#988).
     #[cfg(target_os = "windows")]
-    match super::wasapi_capture::start(device, device_name) {
-        Ok(started) => return Ok(started),
-        Err(wasapi_error) => tracing::warn!(
-            error = format!("{wasapi_error:#}"),
-            device = %device_name,
-            cpal_thread_apartment = %super::wasapi_capture::apartment(),
-            "the microphone refused every direct wasapi path; trying the formats it lists"
-        ),
+    if wasapi_error.is_none() {
+        match super::wasapi_capture::start(device, device_name) {
+            Ok(started) => return Ok(started),
+            Err(error) => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    device = %device_name,
+                    cpal_thread_apartment = %super::wasapi_capture::apartment(),
+                    "the microphone refused every direct wasapi path; trying the formats it lists"
+                );
+                wasapi_error = Some(error);
+            }
+        }
     }
     // Some drivers refuse every format with the backend's default buffer
     // (Intel Smart Sound answered E_INVALIDARG for each, #988) yet accept
@@ -165,9 +266,42 @@ pub(super) fn start_stream_with_fallback(
             ),
         }
     }
-    Err(error
+    let error = error
         .or(configuration_error)
-        .unwrap_or_else(|| eyre!("the microphone lists no format it will open")))
+        .unwrap_or_else(|| eyre!("the microphone lists no format it will open"));
+    // The direct WASAPI attempt is the most specific path Hex tries, so name
+    // its failure in the surfaced error instead of leaving it in the log alone.
+    #[cfg(target_os = "windows")]
+    if let Some(wasapi_error) = wasapi_error {
+        return Err(error.wrap_err(format!(
+            "the microphone's direct wasapi path also refused it: {wasapi_error:#}"
+        )));
+    }
+    Err(error)
+}
+
+/// Starts a stream through Apple's voice processing on the device with
+/// `uid` (Labs › Voice isolation). The engine sets the device itself from
+/// that UID, so cpal's handle only supplies it; `device_name` names the open
+/// in the log.
+#[cfg(target_os = "macos")]
+pub(super) fn start_voice_processing(uid: &str, device_name: &str) -> Result<StartedStream> {
+    let started = super::voice_processing::start(uid)?;
+    tracing::info!(
+        device = %device_name,
+        sample_rate = started.sample_rate,
+        channels = started.channels,
+        "opened the microphone through voice processing"
+    );
+    Ok(StartedStream {
+        stream: InputStream::VoiceProcessing {
+            _stream: started.stream,
+        },
+        chunks: started.chunks,
+        stream_errors: started.stream_errors,
+        hex_microphone: started.hex_microphone,
+        sample_rate: started.sample_rate,
+    })
 }
 
 /// Explicit buffers to try at `rate`: about 20 ms within the range the
@@ -425,6 +559,17 @@ fn other_sample_rate(device: &Device, current: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeated_format_failure_warns_once() {
+        let warning = RepeatWarning::new();
+        assert!(warning.first("USB Mic", "busy"));
+        assert!(!warning.first("USB Mic", "busy"));
+        assert!(warning.first("USB Mic", "gone"));
+        assert!(warning.first("Other Mic", "gone"));
+        warning.clear("Other Mic");
+        assert!(warning.first("Other Mic", "gone"));
+    }
 
     #[test]
     fn fixed_buffers_go_past_a_short_reported_range() {

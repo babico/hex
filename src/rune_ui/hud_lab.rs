@@ -6,13 +6,14 @@
 //! same JSON; Reset restores the prototype's values. Developer copy is
 //! English.
 
-use rune::{El, Tx, col, row, text};
+use rune::{El, Tx, row, text};
 
 use super::Ui;
 use super::controls::{
-    ButtonKind, DESCRIPTION, Paint, bare_page, button, card, segmented, setting_row, toggle_row,
+    ButtonKind, DESCRIPTION, Paint, bare_page, button, card, section, segmented, setting_row,
+    toggle_row,
 };
-use super::lists::{group_label, slider};
+use super::lists::inline_slider;
 use super::platform::{HudDemo, HudLab, PlatformRequest};
 use crate::desktop::i18n::tr;
 use crate::rune_hud::dot_scope::{self, KNOBS, Placement, Processing, Tuning};
@@ -33,16 +34,15 @@ fn configure(ui: &mut Ui, change: impl FnOnce(&mut HudLab)) {
     ui.hud_saved = false;
     ui.platform.hud = lab;
     dot_scope::set_lab(lab.tuning);
-    ui.ask(if lab.demo == old.demo {
+    ui.ask(if lab.demo == old.demo && lab.hold == old.hold {
         PlatformRequest::TuneHud(lab)
     } else {
         PlatformRequest::ConfigureHud(lab)
     });
 }
 
-/// Dot scope's sliders, grouped by `KNOBS` key (shared with the HUD
-/// stories in Playground).
-pub(super) const DOT_SCOPE_GROUPS: [(&str, &[&str]); 5] = [
+/// Dot scope's sliders, grouped by `KNOBS` key.
+const DOT_SCOPE_GROUPS: [(&str, &[&str]); 6] = [
     (
         "Field",
         &[
@@ -78,6 +78,10 @@ pub(super) const DOT_SCOPE_GROUPS: [(&str, &[&str]); 5] = [
         ],
     ),
     ("Transition", &["dot-transition", "dot-bounce"]),
+    (
+        "Glass",
+        &["glass-tint", "glass-rim", "glass-glint", "glass-shadow"],
+    ),
 ];
 
 fn dot_scope_actions(p: Paint, ui: &Ui) -> Vec<El> {
@@ -123,7 +127,8 @@ fn tune(ui: &mut Ui, change: impl FnOnce(&mut Tuning)) {
 
 /// Dot scope's choices: how processing looks, where the HUD sits, and how
 /// the voice is levelled.
-fn dot_scope_choices(p: Paint, tuning: &Tuning) -> El {
+fn dot_scope_choices(p: Paint, ui: &Ui, tuning: &Tuning) -> El {
+    let hold = ui.platform.hud.hold;
     let processing = Processing::ALL
         .iter()
         .position(|look| *look == tuning.processing)
@@ -133,6 +138,14 @@ fn dot_scope_choices(p: Paint, tuning: &Tuning) -> El {
         .position(|place| *place == tuning.placement)
         .unwrap_or(0);
     let rows = vec![
+        toggle_row(
+            p,
+            "hud-live-pill",
+            "Show live pill (holding)",
+            "The Recording demo acts as if the shortcut is held, so hovering the HUD shows Lock",
+            hold,
+            |ui: &mut Ui| configure(ui, |lab| lab.hold = !lab.hold),
+        ),
         setting_row(
             p,
             "dot-processing",
@@ -179,20 +192,15 @@ fn dot_scope_choices(p: Paint, tuning: &Tuning) -> El {
     card(p, "dot-scope-choices", rows)
 }
 
-fn dot_scope_sliders(p: Paint, tuning: &Tuning) -> El {
-    let mut sliders = col().key("dot-scope-sliders").gap(16.0);
+fn dot_scope_sliders(p: Paint, tuning: &Tuning) -> Vec<El> {
+    let mut sections = Vec::new();
     for (index, (group, keys)) in DOT_SCOPE_GROUPS.into_iter().enumerate() {
-        sliders = sliders.child(group_label(
-            p,
-            &format!("dot-scope-group{index}"),
-            group,
-            index == 0,
-        ));
+        let mut rows = Vec::new();
         for key in keys {
             let Some(knob) = KNOBS.iter().find(|knob| knob.key == *key).copied() else {
                 continue;
             };
-            sliders = sliders.child(slider(
+            let control = inline_slider(
                 p,
                 knob.key,
                 knob.label,
@@ -200,10 +208,18 @@ fn dot_scope_sliders(p: Paint, tuning: &Tuning) -> El {
                 knob.display(tuning),
                 SLIDER_WIDTH,
                 move |ui, value, _| tune(ui, |tuning| knob.set_fraction(tuning, value)),
+            );
+            rows.push(setting_row(
+                p,
+                &format!("{}-row", knob.key),
+                knob.label,
+                None,
+                control,
             ));
         }
+        sections.push(section(p, &format!("dot-scope-group{index}"), group, rows));
     }
-    sliders
+    sections
 }
 
 pub(super) fn pane(ui: &Ui, p: Paint) -> (Vec<El>, El) {
@@ -242,8 +258,8 @@ pub(super) fn pane(ui: &Ui, p: Paint) -> (Vec<El>, El) {
     let content = bare_page("content")
         .child(demo)
         .child(note)
-        .child(dot_scope_choices(p, &lab.tuning))
-        .child(dot_scope_sliders(p, &lab.tuning));
+        .child(dot_scope_choices(p, ui, &lab.tuning))
+        .children(dot_scope_sliders(p, &lab.tuning));
     (
         dot_scope_actions(p, ui),
         super::scroll_body(p.k, "hud-lab-scroll", content),

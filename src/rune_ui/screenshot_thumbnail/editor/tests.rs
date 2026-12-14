@@ -79,7 +79,79 @@ fn a_trim_keeps_the_words_inside_it_and_shows_the_frame_at_its_handle() {
     assert_eq!(recording.trim, [8_500, 9_000]);
     recording.drag(clip::Handle::End, 99_000);
     assert_eq!(recording.trim[1], 12_400);
-    assert_eq!(recording.nearer(12_000), clip::Handle::End);
+    assert_eq!(
+        recording.grip(12_000, 500),
+        clip::Grip::Handle(clip::Handle::End)
+    );
+    assert_eq!(recording.grip(4_000, 500), clip::Grip::Playhead);
+}
+
+#[test]
+fn playing_moves_the_playhead_through_the_span_and_stops_at_its_end() {
+    let mut recording = clip();
+    recording.drag(clip::Handle::Start, 2_000);
+    recording.drag(clip::Handle::End, 4_000);
+    recording.scrub(3_000);
+    assert_eq!(clip::position_label(recording.at_ms), "0:03");
+    recording.toggle_play();
+    assert!(
+        !recording.tick(10.0),
+        "the first tick only starts the clock"
+    );
+    assert!(recording.tick(10.5));
+    assert_eq!(recording.at_ms, 3_500);
+    assert_eq!(recording.shown, recording.frame_at(3_500));
+    recording.tick(12.0);
+    assert_eq!(recording.at_ms, 4_000);
+    assert!(!recording.playing);
+    // Played again at the end, it starts over from the span's start.
+    recording.toggle_play();
+    assert_eq!(recording.at_ms, 2_000);
+    recording.toggle_play();
+    assert!(!recording.playing);
+    // A scrub stays inside the span kept.
+    recording.scrub(100);
+    assert_eq!(recording.at_ms, 2_000);
+}
+
+#[test]
+fn a_recording_opens_on_its_poster_and_keeps_its_size_once_its_frames_are_read() {
+    // Opened from its card: one sharp frame of a 400 × 300 point area.
+    let mut recording = Clip::new(
+        "/tmp/recording.mp4".into(),
+        12_000,
+        vec![(0, shot([800, 600], 2.0))],
+        Vec::new(),
+    );
+    recording.poster = Some(shot([800, 600], 2.0));
+    recording.live = true;
+    assert!(!recording.moved, "the poster shows until it plays");
+    recording.scrub(6_000);
+    assert!(recording.moved, "the movie shows from the first scrub");
+
+    // The movie's own frames come at one pixel a point, and it is too small
+    // for a poster of its own: it stays 400 points wide, not 800 and soft.
+    let mut loaded = clip();
+    loaded.frames = (0..4).map(|i| (i * 4_000, shot([800, 600], 1.0))).collect();
+    loaded.duration_ms = 12_400;
+    recording.upgrade(loaded);
+    let picture = recording.picture().expect("a picture");
+    assert_eq!((picture.size, picture.scale), ([800, 600], 2.0));
+    assert!(recording.live && recording.moved);
+    assert_eq!(recording.at_ms, 6_000);
+    assert_eq!(recording.shown, recording.frame_at(6_000));
+    assert_eq!(recording.frames.len(), 4);
+
+    // A larger movie's poster is as many pixels as the card's was points.
+    let mut large = clip();
+    large.poster = Some(shot([1280, 720], 2.0));
+    recording.poster = Some(shot([1280, 720], 1.0));
+    recording.upgrade(large);
+    assert_eq!(recording.picture().expect("a picture").scale, 1.0);
+
+    let mut untouched = clip();
+    untouched.toggle_play();
+    assert!(untouched.moved, "and from the first play");
 }
 
 #[test]
@@ -97,7 +169,7 @@ fn a_recording_sends_a_sheet_of_the_frames_it_keeps() {
 }
 
 #[test]
-fn a_recording_has_no_marks_and_no_copy() {
+fn a_recording_has_no_marks_and_copies_its_movie() {
     let mut editor = Editor {
         clip: Some(clip()),
         screen: [960.0, 640.0],
@@ -112,11 +184,116 @@ fn a_recording_has_no_marks_and_no_copy() {
         editor.draft.is_none(),
         "nothing draws on a recording's frame"
     );
+    // An export already under way, so the test's ⌘C reaches no clipboard.
+    editor.exporting = Some((Pressed::Save, 0.4));
     let mut tx = Tx::default();
     assert!(
-        !on_key(&mut editor, &key(Key::Command('c')), &mut tx),
-        "⌘C copies nothing"
+        on_key(&mut editor, &key(Key::Command('c')), &mut tx),
+        "⌘C copies the movie"
     );
+    assert_eq!(
+        editor.exporting,
+        Some((Pressed::Save, 0.4)),
+        "one export at a time"
+    );
+}
+
+#[test]
+fn save_offers_the_recordings_own_name_and_a_cancel_changes_nothing() {
+    let mut editor = Editor {
+        clip: Some(clip()),
+        screen: [960.0, 640.0],
+        on: true,
+        ..Editor::default()
+    };
+    let dialog = editor.save_dialog();
+    let file_dialog::Target::Save { filters, file_name } = &dialog.target else {
+        panic!("a save panel");
+    };
+    assert_eq!(file_name, "recording.mp4");
+    assert_eq!(filters[0].extensions, ["mp4"]);
+    assert_eq!(
+        dialog.directory,
+        Some(crate::app_settings::screenshot_settings().export_folder())
+    );
+    let mut tx = Tx::default();
+    editor.save_to(Ok(None), &mut tx);
+    assert!(editor.on, "the editor stays open");
+    assert_eq!(editor.exporting, None, "nothing exports");
+    assert!(editor.note.is_none() && editor.failed.is_none());
+}
+
+#[test]
+fn a_shot_without_a_file_is_offered_a_new_screenshot_name() {
+    let editor = Editor::still(shot([64, 40], 2.0), [960.0, 640.0]);
+    let file_dialog::Target::Save { filters, file_name } = editor.save_dialog().target else {
+        panic!("a save panel");
+    };
+    assert!(file_name.starts_with("Hex Screenshot"), "{file_name}");
+    #[cfg(target_os = "macos")]
+    assert!(
+        file_name.starts_with("Hex Screenshot "),
+        "dated: {file_name}"
+    );
+    assert!(file_name.ends_with(".png"), "{file_name}");
+    assert_eq!(filters[0].extensions, ["png"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_path_chosen_gets_the_recording() {
+    let folder = std::env::temp_dir().join(format!("hex-editor-save-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let movie = folder.join("Hex Recording.mp4");
+    std::fs::write(&movie, b"movie").unwrap();
+    let mut recording = clip();
+    recording.movie = movie;
+    let mut editor = Editor {
+        clip: Some(recording),
+        screen: [960.0, 640.0],
+        on: true,
+        ..Editor::default()
+    };
+    let chosen = folder.join("Elsewhere").join("Kept.mp4");
+    let mut tx = Tx::default();
+    editor.save_to(Ok(Some(chosen.clone())), &mut tx);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !chosen.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read(&chosen).unwrap(), b"movie");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn an_export_estimate_follows_the_span_kept_and_the_size() {
+    use crate::app_settings::{ExportSize, RecordingQuality};
+    let mut recording = clip();
+    recording.duration_ms = 60_000;
+    recording.trim = [0, 60_000];
+    recording.bytes = 100_000_000;
+    recording.pixels = [2560, 1440];
+    let high = RecordingQuality::High;
+    assert_eq!(
+        recording.estimate(ExportSize::Original, high, 30),
+        100_000_000
+    );
+    // A 1080p shrink keeps (1920 / 2560)² of the pixels.
+    assert_eq!(recording.estimate(ExportSize::P1080, high, 30), 56_250_000);
+    // Low never takes more than it was measured to: 1.9 bits a pixel a second.
+    let low = recording.estimate(ExportSize::P1080, RecordingQuality::Low, 30);
+    assert_eq!(low, (1.9 * 1920.0 * 1080.0 * 60.0 / 8.0_f64).round() as u64);
+    recording.trim = [0, 30_000];
+    assert_eq!(
+        recording.estimate(ExportSize::Original, high, 30),
+        50_000_000
+    );
+    // A movie already 720p keeps its pixels, but no more than High takes.
+    recording.pixels = [1280, 720];
+    assert_eq!(recording.estimate(ExportSize::P720, high, 30), 28_408_320);
+    assert_eq!(clip::size_label(56_250_000), "56 MB");
+    assert_eq!(clip::size_label(1_340_000_000), "1.3 GB");
+    assert_eq!(clip::size_label(820_000), "820 KB");
 }
 
 #[test]
@@ -129,7 +306,8 @@ fn the_shot_fits_the_display_and_never_grows_past_its_points() {
     assert_eq!(w, 736.0);
     assert_eq!(
         h,
-        PAD + CHIP_H + GAP + 450.0 + GAP + words_height("", w - 2.0 * PAD) + PAD
+        PAD + CHIP_H + GAP + 450.0 + GAP + PAD,
+        "no words row to show"
     );
     assert_eq!(
         [x, y],
@@ -151,9 +329,127 @@ fn the_shot_fits_the_display_and_never_grows_past_its_points() {
     assert_eq!(layout.panel[2], MIN_W, "the toolbar always fits");
     assert_eq!(
         layout.image[0],
-        ((MIN_W - 100.0) / 2.0).round(),
-        "the shot centres"
+        ((MIN_W - 200.0) / 2.0).round(),
+        "the shot centres, grown to twice its 100 points"
     );
+}
+
+/// A small crop grows to twice its native points so it's readable and
+/// annotatable, and still never spills out of the room a big shot is
+/// shrunk into.
+#[test]
+fn a_small_shot_grows_to_twice_its_points_and_no_more() {
+    // 60 × 30 pixels at 2× is 30 × 15 points: an unreadable sliver today.
+    let small = Editor::still(shot([60, 30], 2.0), [1470.0, 956.0]).layout();
+    assert_eq!(small.fit, 1.0, "2× the native points");
+    assert_eq!(small.image[2..], [60.0, 30.0]);
+
+    // The same pixels at 1× are twice as large again.
+    let plain = Editor::still(shot([60, 30], 1.0), [1470.0, 956.0]).layout();
+    assert_eq!(plain.fit, 2.0);
+    assert_eq!(plain.image[2..], [120.0, 60.0]);
+
+    // A shot too big for the room still only shrinks.
+    let big = Editor::still(shot([4000, 3000], 2.0), [1470.0, 956.0]).layout();
+    assert!(big.fit < 1.0);
+    assert!(big.image[2] <= 1470.0 - 2.0 * MARGIN && big.image[3] <= 956.0 - 2.0 * MARGIN);
+}
+
+/// The decoded full-resolution shot is held while the card's preview flies
+/// and swaps in only once the flight lands, so its upload never stalls a
+/// moving frame.
+#[test]
+fn a_decoded_shot_waits_for_the_flight_to_land() {
+    let mut editor = Editor::still(shot([400, 300], 2.0), [1470.0, 956.0]);
+    let full = shot([400, 300], 2.0);
+    let full_rgba = full.rgba.clone();
+    editor.zoom = Some(zoom::Zoom::new(From {
+        card: 7,
+        rect: [100.0, 100.0, 200.0, 150.0],
+        reduced: false,
+    }));
+    editor.zoom.as_ref().unwrap().see();
+    let mut tx = Tx::default();
+    // Frame 0 hands the flight its first moving step.
+    assert!(!editor.step_zoom(0.0, &mut tx));
+    editor.stage_shot(full);
+    assert!(
+        !Arc::ptr_eq(&editor.shot.as_ref().unwrap().rgba, &full_rgba),
+        "the full shot is held during the flight"
+    );
+    assert!(!editor.settle_shot(), "still flying");
+    let mut now = 0.0;
+    let mut landed = false;
+    for _ in 0..240 {
+        now += 1.0 / 60.0;
+        editor.now = now;
+        editor.step_zoom(now, &mut tx);
+        landed |= editor.settle_shot();
+    }
+    assert!(landed, "the flight ended within four seconds");
+    assert!(
+        Arc::ptr_eq(&editor.shot.as_ref().unwrap().rgba, &full_rgba),
+        "the full shot swapped in once it landed"
+    );
+}
+
+/// Every accessibility node keyed `key` under `node`.
+fn a11y_node(node: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+    if node["key"].as_str() == Some(key) {
+        return Some(node.clone());
+    }
+    node["children"]
+        .as_array()?
+        .iter()
+        .find_map(|child| a11y_node(child, key))
+}
+
+/// Undo and Redo are visible buttons, disabled until their stack has a
+/// step, and each names itself to assistive technology.
+#[test]
+fn the_toolbar_offers_undo_and_redo_once_they_can_act() {
+    let mut rt = crate::rune_ui::offscreen::runtime(
+        Editor::still(shot([800, 600], 2.0), [960.0, 640.0]),
+        view::view,
+        (960.0, 640.0),
+        rune::Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+        rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
+    );
+    rt.frame(0.0);
+    let find = |rt: &rune::Runtime<Editor>, key: &str| {
+        let tree = rt.accessibility_json();
+        a11y_node(&tree, key).unwrap_or_else(|| panic!("no {key}; {:?}", rt.find(key)))
+    };
+    let disabled = |node: &serde_json::Value| {
+        node["states"]
+            .as_array()
+            .is_some_and(|states| states.iter().any(|state| state == "disabled"))
+    };
+    let undo = find(&rt, "undo");
+    let redo = find(&rt, "redo");
+    assert_eq!(undo["name"], tr("Undo"));
+    assert_eq!(redo["name"], tr("Redo"));
+    assert!(
+        disabled(&undo) && disabled(&redo),
+        "nothing to take back yet"
+    );
+
+    rt.update(|s: &mut Editor, _| {
+        let before = s.snapshot();
+        s.marks.push(Mark::Box {
+            from: [10.0, 10.0],
+            to: [40.0, 40.0],
+        });
+        s.push_undo(before);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(!disabled(&find(&rt, "undo")), "one step to take back");
+    assert!(disabled(&find(&rt, "redo")), "nothing to redo yet");
 }
 
 #[test]
@@ -527,9 +823,11 @@ fn key(key: Key) -> KeyEvent {
 
 /// The editor over a 960 × 640 display: a 1440 × 900 shot at 2× with an
 /// arrow, a box, text, and a crop, then with the Send to… list open, then
-/// with words said over it while a dictation still records, against `tests/golden/screenshot-editor-*.png`. `HEX_UPDATE_GOLDENS=1`
-/// rewrites them and `HEX_GOLDEN_RENDERS` also writes them there. Without a
-/// GPU adapter it skips. Checked on Linux only, like every golden.
+/// with words said over it while a dictation still records, then a tiny
+/// 60 × 30 crop grown to twice its points, against
+/// `tests/golden/screenshot-editor-*.png`. `HEX_UPDATE_GOLDENS=1` rewrites
+/// them and `HEX_GOLDEN_RENDERS` also writes them there. Without a GPU
+/// adapter it skips. Checked on Linux only, like every golden.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "goldens are checked on Linux")]
 fn editor_goldens() {
@@ -546,6 +844,7 @@ fn editor_goldens() {
         ("words", false, true, false),
         ("trim", false, false, true),
         ("failed", false, false, false),
+        ("small", false, false, false),
     ] {
         for dark in [false, true] {
             let theme = if dark { "dark" } else { "light" };
@@ -578,6 +877,19 @@ fn editor_goldens() {
             if name.starts_with("screenshot-editor-failed") {
                 editor.note = Some((tr("Couldn't draw your marks").into(), 0.0));
                 editor.failed = Some(Out::Copy);
+            }
+            // A 60 × 30 crop at 2× shows upscaled to 60 × 30 points, with a
+            // crop, so a tiny shot still reads and takes marks.
+            if name.starts_with("screenshot-editor-small") {
+                editor = Editor::still(shot([60, 30], 2.0), SCREEN);
+                editor.tool = Tool::Crop;
+                editor.crop = Some([6.0, 3.0, 48.0, 24.0]);
+            }
+            if !trim {
+                // One step of history, as drawing the marks leaves it: Undo
+                // lights and Redo stays grey.
+                let before = editor.snapshot();
+                editor.push_undo(before);
             }
             if words {
                 editor.words = WORDS.into();
@@ -616,36 +928,11 @@ fn editor_goldens() {
             );
             let (w, h) = ((SCREEN[0] * 2.0) as u32, (SCREEN[1] * 2.0) as u32);
             let pixels = crate::rune_ui::offscreen::draw(&gpu, &mut rt, w, h);
-            if let Some(renders) = std::env::var_os("HEX_GOLDEN_RENDERS") {
-                let renders = PathBuf::from(renders);
-                std::fs::create_dir_all(&renders).unwrap();
-                rune::render::write_png(&renders.join(format!("{name}.png")), w, h, &pixels)
-                    .unwrap();
-            }
             let path = folder.join(format!("{name}.png"));
-            if std::env::var_os("HEX_UPDATE_GOLDENS").is_some() {
-                rune::render::write_png(&path, w, h, &pixels).unwrap();
-                continue;
-            }
-            let golden = path.exists().then(|| {
-                let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
-                let mut reader = png::Decoder::new(file).read_info().unwrap();
-                let mut golden = vec![0; reader.output_buffer_size().unwrap()];
-                let info = reader.next_frame(&mut golden).unwrap();
-                ((info.width, info.height), golden)
-            });
-            let differing = match &golden {
-                Some((size, golden)) if *size == (w, h) => pixels
-                    .chunks(4)
-                    .zip(golden.chunks(4))
-                    .filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 12))
-                    .count(),
-                _ => usize::MAX,
-            };
-            if differing > (w * h) as usize / 500 {
-                let actual = std::env::temp_dir().join(format!("rune-settings-{name}-actual.png"));
-                rune::render::write_png(&actual, w, h, &pixels).unwrap();
-                misses.push(format!("{name}: differs; actual at {}", actual.display()));
+            if let Err(miss) =
+                crate::rune_ui::offscreen::compare_golden(&name, &path, w, h, &pixels)
+            {
+                misses.push(miss);
             }
         }
     }
@@ -731,5 +1018,79 @@ fn editor_frames() {
         rt.frame(1.0 / 60.0);
         let pixels = crate::rune_ui::offscreen::paint(&gpu, &mut renderer, &target, &mut rt);
         rune::render::write_png(&out.join(format!("{index:04}.png")), w, h, &pixels).unwrap();
+    }
+}
+
+/// `HEX_SCREENSHOT_SNAPS=<folder>` writes the editor open on a recording,
+/// light and dark: its bar's export size and estimate, the same bar while
+/// a 1080p copy is 42% done, while a save to the path the save panel chose
+/// is, and once it's saved.
+#[test]
+fn recording_editor_snapshots() {
+    use crate::app_settings::ExportSize;
+    use crate::rune_ui::offscreen;
+    let Some(folder) = std::env::var_os("HEX_SCREENSHOT_SNAPS") else {
+        return;
+    };
+    let folder = std::path::PathBuf::from(folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let Ok(gpu) = rune::render::Gpu::try_new(rune::render::Gpu::instance(), None) else {
+        eprintln!("skipping editor snapshots: no GPU adapter");
+        return;
+    };
+    let size = (1280.0, 800.0);
+    for (slug, export_size, exporting, note) in [
+        ("editor-recording", ExportSize::Original, None, None),
+        ("editor-recording-1080p", ExportSize::P1080, None, None),
+        (
+            "editor-recording-exporting",
+            ExportSize::P1080,
+            Some((Pressed::Copy, 0.42)),
+            None,
+        ),
+        (
+            "editor-recording-saving",
+            ExportSize::P1080,
+            Some((Pressed::Save, 0.42)),
+            None,
+        ),
+        (
+            "editor-recording-saved",
+            ExportSize::P1080,
+            None,
+            Some("Saved"),
+        ),
+    ] {
+        for dark in [false, true] {
+            let mut recording = clip();
+            recording.bytes = 93_000_000;
+            recording.pixels = [2560, 1600];
+            recording.drag(clip::Handle::Start, 1_200);
+            recording.drag(clip::Handle::End, 9_800);
+            recording.scrub(4_300);
+            let editor = Editor {
+                clip: Some(recording),
+                screen: [size.0, size.1],
+                on: true,
+                export_size,
+                exporting,
+                note: note.map(|note| (tr(note).into(), 0.0)),
+                ..Editor::default()
+            };
+            let env = rune::Env {
+                system_dark: dark,
+                scale: 2.0,
+            };
+            let text = rune::text::TextSystem::new(
+                rune_theme_opencode::FONTS,
+                rune_theme_opencode::FAMILIES,
+            );
+            let mut rt = offscreen::runtime(editor, view::view, size, env, text);
+            let (w, h) = ((size.0 * 2.0) as u32, (size.1 * 2.0) as u32);
+            let pixels = offscreen::draw(&gpu, &mut rt, w, h);
+            let theme = if dark { "dark" } else { "light" };
+            rune::render::write_png(&folder.join(format!("{slug}-{theme}.png")), w, h, &pixels)
+                .unwrap();
+        }
     }
 }

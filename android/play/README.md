@@ -23,26 +23,30 @@ Default language: English (United States). Store category: **Tools**. No account
 
 ## Release candidate
 
-`ly.anoma.hex` · 0.1.0 (version code 1) · Android 12+ · arm64-v8a. These are the existing package ID and version; this is the first local upload candidate. No store registration or rating is assumed.
+`ly.anoma.hex` · 0.2.3 (version code 6) · Android 12+ · arm64-v8a. The table below records the initial 0.2.0 open-testing bundle sizing baseline against 0.1.0.
 
-| Size | Bytes |
-| --- | ---: |
-| Upload-signed AAB | 41,192,298 |
-| Estimated initial device download, bundletool 1.18.3 | 38,337,704 |
-| Separate one-time Whisper small download | 190,085,487 |
+| Size | 0.2.0 bytes | 0.1.0 bytes |
+| --- | ---: | ---: |
+| Upload-signed AAB | 47,950,821 | 41,192,298 |
+| Estimated initial device download, bundletool 1.18.3 | 44,440,314 | 38,337,704 |
+| Separate one-time Whisper small download | 190,085,487 | 190,085,487 |
 
-Bundletool reported the same minimum and maximum for the actual API 36 arm64-v8a, en-US, 440 dpi device spec and for the API 31 emulator. The model downloaded by Get started is not part of the initial store estimate. A smaller multilingual model is included in the app. AAB SHA-256: `904d5e2b045e003e5be9beacb71839b174101c247677624530a448d9d6a5d171`.
+Bundletool reported the same minimum and maximum for an API 36 arm64-v8a, en-US, 440 dpi device spec and for an API 31, 420 dpi one. The model downloaded by Get started is not part of the initial store estimate. A smaller multilingual model is included in the app. AAB SHA-256: `465d077ad7dde0a2cf625de9f1219fea478176377792d0069d66c150849184c1`.
 
 **Policy checks on the signed bundle:**
 
-- Targets API 36, the [new phone-app requirement](https://developer.android.com/google/play/requirements/target-sdk) effective August 31, 2026. R8 and the resource shrinker ran. The release DEX has no Android log calls; the native Hex diagnostic, coroutine debug-probe resource and benchmark receiver are absent.
-- The merged manifest requests only `RECORD_AUDIO` (user-started dictation) and `INTERNET` (the one model download). `BIND_INPUT_METHOD` protects the bound IME; it is not a requested permission. The system resolves its settings to `ly.anoma.hex.MainActivity`. No foreground service is declared or started.
-- The external editor’s input connection received **zero context reads** during typing, deletion and a dictation attempt in text, visible, web and numeric password fields. Two literal writes and one deletion reached each field; none offered a suggestion or started the microphone. The same trace detected ten context reads and three suggestions in an ordinary field.
-- All seven ELF load segments in `libhexspeech.so` and `libandroidx.graphics.path.so` are 16 KB aligned. BundleConfig requests 16 KB packaging, both stored split-APK entries are on 16 KB boundaries, and the arm64 split passed `zipalign -c -P 16 4`. The release ran dictation on a guest with 16,384-byte pages.
+- Targets API 36, the [new phone-app requirement](https://developer.android.com/google/play/requirements/target-sdk) effective August 31, 2026. R8 and the resource shrinker ran, and the bundle is signed with the upload key. The release DEX has no reference to `android.util.Log`; typing and dictating a sentence on both emulators left none of its words in logcat.
+- The merged manifest requests `RECORD_AUDIO` (user-started dictation), `INTERNET` (the model downloads and feedback you send), `VIBRATE` (key haptics) and `ACCESS_NETWORK_STATE` (whether the network is metered, so the 190 MB model waits for Wi-Fi unless the person chooses mobile data). Only `RECORD_AUDIO` asks the person; the others are granted at install. `BIND_INPUT_METHOD` protects the bound IME; it is not a requested permission.
+- The external editor’s input connection received **zero context reads** while typing, deleting and pressing the Hex key in text, visible, web and numeric password fields on API 36 and API 31. Only literal writes reached each field, the strip said “Dictation off in password fields” and the microphone stayed off. The same trace counted twelve context reads, and the microphone started, in an ordinary field.
+- All seven ELF load segments in `libhexspeech.so` and `libandroidx.graphics.path.so` are 16 KB aligned. BundleConfig requests 16 KB page alignment, and the arm64 and master splits passed `zipalign -c -P 16 4`. The release ran dictation on a guest with 16,384-byte pages.
+
+**Emulator checks of this bundle** (installed from the AAB with bundletool, no phone): on API 36 and API 31 the first run downloaded and verified the model, then in airplane mode “teh” became “the” in another app, an emoji came from the emoji panel, the number pad typed, the phone pad opened, French turned “jai” into “J’ai”, all six typing models offered suggestions, words and shortcuts from Android’s personal dictionary were used, TalkBack’s explore-by-touch typed letters (API 31’s image has no TalkBack, so it was copied from the API 36 image), the licences and privacy pages opened, and one sentence was dictated through the emulator microphone. No crash or ANR. On API 36, installing 0.2.0 over a signed 0.1.1 kept the speech model, the style, the dictation language, the keyboard settings and the selected keyboard.
+
+**Known issue:** on Android 16 (API 36) the model download stops 5 to 6 seconds after Hex goes to the background, for example while you turn on the keyboard in Settings, and the partial file is deleted; a trip of 1 to 3 seconds survives. Setup then offers Retry. It does not happen on API 31.
 
 ## Device matrix
 
-Both Studio emulators started with no installed model. Each downloaded the pinned Whisper small file from setup, verified its hash, then completed the rest in airplane mode with Wi-Fi disabled. In the practice field, tapping “library” completed “Meet me at the library”. In a separate Android Settings editor, the release inserted **“Meet me at the library tomorrow.”** from the emulator microphone.
+Both test emulators started with no installed model. Each downloaded the pinned Whisper small file from setup, verified its hash, then completed the rest in airplane mode with Wi-Fi disabled. In the practice field, tapping “library” completed “Meet me at the library”. In a separate Android Settings editor, the release inserted **“Meet me at the library tomorrow.”** from the emulator microphone.
 
 | Emulator | Guest page | First-run ready¹ | Typing PSS | Peak dictation PSS / RSS² | Home PSS after |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -55,11 +59,10 @@ Both Studio emulators started with no installed model. Each downloaded the pinne
 
 ## Real-device checklist
 
-The [upload-key-signed APK set](../build/phase5-proof/Hex-0.1.0-device.apks) can be installed on a connected arm64 Android 12+ handset with `bundletool install-apks --apks=<file>` without using Play.
+Build an APK set from `app-release.aab` with `bundletool build-apks` and install it on a connected arm64 Android 12+ handset with `bundletool install-apks --apks=<file>` without using Play.
 
 1. **Microphones and audio routes:** dictate with the handset mic and with Bluetooth earbuds while music is playing. Check input quality, playback continuity and that cancel or loss of focus releases the mic.
 2. **Low-memory hardware:** on a 2–3 GB phone, time a cold dictation and several long ones. Check insertion latency, heat, battery use and whether Android evicts the IME or the app you’re typing in.
 3. **Physical typing:** try rapid taps, accents, corrections and undo with one hand. Check haptics, edge keys and the language switch on an OEM keyboard picker and in a password-manager field.
 4. **Mobile network handoff:** interrupt the model download between cellular and Wi-Fi, then retry. Confirm the smaller model remains usable and the completed model works offline.
 
-The [Studio verification and cleanup log](../build/phase5-proof/studio-verification.txt) and [checksums](../build/phase5-proof/SHA256SUMS) accompany the local build.

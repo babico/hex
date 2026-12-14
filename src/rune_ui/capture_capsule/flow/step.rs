@@ -4,12 +4,28 @@ use super::*;
 impl Flow {
     pub(super) fn step(&mut self, input: Input, now: f64) -> Vec<Action> {
         let mut actions = Vec::new();
+        self.undo.expire(now);
         if input == Input::NothingHeard {
             self.silent = true;
             return actions;
         }
         if input == Input::CopyFailed {
             self.uncopied = true;
+            return actions;
+        }
+        if input == Input::Copied {
+            self.uncopied = false;
+            return actions;
+        }
+        if let Input::RuleMatch(rule_match) = input {
+            self.rule_match = rule_match;
+            // A pick already showing learns its scope too, so `Always…`
+            // opens on it, unless it already saved a rule.
+            if let Phase::Sent(sent) = &mut self.phase
+                && sent.always.is_none()
+            {
+                sent.rule_match = self.rule_match.clone();
+            }
             return actions;
         }
         if let Input::Drawing(on) = input {
@@ -19,46 +35,44 @@ impl Flow {
         if input == Input::Stage(Stage::Recording) {
             self.silent = false;
             self.uncopied = false;
+            self.rule_match = None;
             if !matches!(self.phase, Phase::Recording { .. }) {
                 self.drawing = false;
             }
         }
         if matches!(input, Input::Stage(_)) {
-            self.closed = false;
-            self.undoing = false;
-            self.superseded = false;
+            self.undo = Undo::Idle;
         }
-        if matches!(input, Input::Undone(_)) {
-            // The earlier send's, taken back before the pick went.
-            if std::mem::take(&mut self.superseded) {
+        match (self.undo, &input) {
+            // The earlier send's Undone, taken back before the pick went.
+            (Undo::Superseded { .. }, Input::Undone(_)) => {
+                self.undo = Undo::Idle;
                 return actions;
             }
-            self.undoing = false;
-        }
-        // The send an Undo takes back, arriving late (it went, queued, or
-        // failed), changes nothing: the list it reopened stays.
-        if self.undoing
-            && matches!(
-                input,
-                Input::Settled | Input::Delivered(_) | Input::Failed(Failure::Send(_), _)
-            )
-        {
-            return actions;
-        }
-        // News of the earlier send under the pick shown says nothing of it.
-        if self.superseded
-            && let Phase::Sent(sent) = &self.phase
-            && match &input {
-                Input::Delivered(Delivered::Sent { to } | Delivered::Queued { to, .. })
-                | Input::Failed(Failure::Send(to), _) => *to != sent.to,
-                _ => false,
+            (Undo::InFlight { .. }, Input::Undone(_)) => {
+                self.undo = Undo::Idle;
             }
-        {
-            return actions;
+            // The send an Undo takes back, arriving late (posting, went,
+            // queued, or failed), changes nothing: the list it reopened stays.
+            (
+                Undo::InFlight { .. },
+                Input::Sending
+                | Input::Settled
+                | Input::Delivered(_)
+                | Input::Failed(Failure::Send(_), _),
+            ) => return actions,
+            // News of the earlier send under the pick shown says nothing of it.
+            (
+                Undo::Superseded { .. },
+                Input::Delivered(Delivered::Sent { to } | Delivered::Queued { to, .. })
+                | Input::Failed(Failure::Send(to), _),
+            ) if matches!(&self.phase, Phase::Sent(sent) if *to != sent.to) => {
+                return actions;
+            }
+            _ => {}
         }
         if input == Input::Sending {
-            if !self.undoing
-                && let Phase::Routed(routed) = &mut self.phase
+            if let Phase::Routed(routed) = &mut self.phase
                 && !routed.taken_back
             {
                 routed.sending = true;
@@ -67,12 +81,22 @@ impl Flow {
         }
         if input == Input::Settled {
             self.hold_floor = self.hold_floor.max(now + tuning::get().brief_hold_s);
-            // A rule's send went: it sounds Sent, once.
-            if let Phase::Routed(routed) = &mut self.phase
-                && !std::mem::replace(&mut routed.delivered, true)
-                && matches!(routed.route, Route::Rule { .. })
-            {
-                self.cues.push(Cue::Sent);
+            // A rule's send went: it sounds Sent, once, and its Undo window
+            // starts now, a full undo_s() the router will honour.
+            if let Phase::Routed(routed) = &mut self.phase {
+                match &routed.route {
+                    Route::Rule { .. } if !routed.taken_back => {
+                        if !std::mem::replace(&mut routed.delivered, true) {
+                            routed.at = now;
+                            self.cues.push(Cue::Sent);
+                        }
+                        routed.sending = false;
+                    }
+                    _ => {
+                        routed.delivered = true;
+                        routed.sending = false;
+                    }
+                }
             }
             return actions;
         }
@@ -135,6 +159,10 @@ impl Flow {
             }
             _ => {}
         }
+        if let Input::Clip(clip) = input {
+            self.clip = clip;
+            return actions;
+        }
         if let Input::Phone(phone) = input {
             self.phone = phone;
             if !phone && self.phase == Phase::Selecting(Mode::Iphone) {
@@ -153,7 +181,10 @@ impl Flow {
                     Phase::Processing
                 }
                 Stage::Done => Phase::Saved { at: now },
-                Stage::Cancelled => Phase::Hidden,
+                Stage::Cancelled => {
+                    self.clip = false;
+                    Phase::Hidden
+                }
                 Stage::Failed => Phase::Failed {
                     at: now,
                     what: Failure::Save,
@@ -164,10 +195,6 @@ impl Flow {
                 at: now,
                 what,
                 why: why.as_deref().and_then(plain_reason),
-            },
-            (Phase::Recording { discard_until, .. }, Input::Chips) => Phase::Recording {
-                chips_until: Some(now + tuning::get().chips_open_s),
-                discard_until,
             },
             (
                 Phase::Recording {
@@ -183,7 +210,10 @@ impl Flow {
                 }),
                 discard_until,
             },
-            (Phase::Recording { .. }, Input::Gone) => Phase::Hidden,
+            (Phase::Recording { .. } | Phase::Processing, Input::Gone) => {
+                self.clip = false;
+                Phase::Hidden
+            }
             (Phase::Selecting(mode), Input::Record) => {
                 actions.push(Action::Record(mode));
                 Phase::Selecting(mode)
@@ -191,36 +221,78 @@ impl Flow {
             // Closed before the router answered (dismissed, or the answer
             // came after the hold): it stays closed, and `hex capture list`
             // and `hex capture send` still offer the capture.
-            (Phase::Hidden, Input::Routed(_) | Input::Delivered(_)) if self.closed => Phase::Hidden,
+            (Phase::Dismissed, Input::Routed(_) | Input::Delivered(_)) => Phase::Dismissed,
             // A queued send went on a retry: Hex can't take it back.
-            (_, Input::Delivered(delivered)) => match delivered {
+            (prev, Input::Delivered(delivered)) => match delivered {
                 Delivered::Sent { to } => Phase::Sent(Sent {
                     undoable: false,
-                    ..Sent::picked(&Dest::new(to, ""), false, now, None)
+                    ..Sent::picked(
+                        &Dest::new(to, ""),
+                        false,
+                        now,
+                        None,
+                        self.rule_match.clone(),
+                    )
                 }),
-                Delivered::Queued { why, .. } => Phase::Queued { why, at: now },
+                Delivered::Queued { to, why } => {
+                    let (session, back) = match prev {
+                        Phase::Sent(sent) => (Some(sent.session), sent.back),
+                        Phase::Routed(routed) => (
+                            rule_to(&routed.route).map(|d| d.session.clone()),
+                            Some(routed.route),
+                        ),
+                        Phase::Queued { session, back, .. } => (session, back),
+                        _ => (None, None),
+                    };
+                    Phase::Queued {
+                        to,
+                        session,
+                        why,
+                        at: now,
+                        back,
+                    }
+                }
+            },
+            (
+                Phase::Routed(Routed {
+                    route: Route::ResolvingRule { name },
+                    taken_back: false,
+                    ..
+                }),
+                Input::Refined(Route::Unreachable { why }),
+            ) => Phase::Failed {
+                at: now,
+                what: Failure::Send(name),
+                why: plain_reason(&why),
             },
             (Phase::Routed(routed), Input::Refined(route)) if !routed.taken_back => {
-                Phase::Routed(routes::refine(routed, route, now, self.suggest_on_route))
+                let arrows = self.arrows_for(&route);
+                Phase::Routed(routes::refine(
+                    routed,
+                    route,
+                    now,
+                    self.suggest_on_route,
+                    arrows,
+                ))
             }
             (_, Input::Routed(route)) => {
-                let suggests = self.suggest_on_route
-                    && !matches!(
-                        route,
-                        Route::Rule { .. }
-                            | Route::ResolvingRule { .. }
-                            | Route::Unreachable { .. }
-                    )
-                    && sections(&route) != (&[][..], &[][..]);
+                // Finished capsules stay compact (`Copied [→ ACME ⌄] ✕` with a
+                // suggestion, or `Annotation copied [Paste] ✕` without one)
+                // until `⌄` or `Send to…` is clicked. Labs › Arrow keys pick a
+                // session opens the top sessions instead.
+                let open = self.arrows_for(&route);
                 Phase::Routed(Routed {
                     route,
                     at: now,
-                    open: suggests.then(Open::suggesting),
+                    open,
                     taken_back: false,
                     already_with: None,
                     taken_from: None,
                     delivered: false,
                     sending: false,
+                    queued: false,
+                    always: None,
+                    rule_saved: false,
                 })
             }
             (Phase::Routed(routed), Input::OpenList)
@@ -228,14 +300,54 @@ impl Flow {
             {
                 Phase::Routed(routed)
             }
-            // The capture shortcut over the suggestions searches every
-            // session; in the search it records anew, which the listener
-            // does itself.
+            // The capture shortcut over a compact finished capsule or open
+            // suggestions opens session search; once search is already open it
+            // records anew, which the listener does itself.
             (Phase::Routed(routed), Input::Record)
-                if routed.open.as_ref().is_some_and(|open| !open.typing) =>
+                if routed.open.as_ref().is_some_and(|open| !open.typing)
+                    || routed.compact_searchable() =>
             {
                 self.phase = Phase::Routed(routed);
                 return self.step(Input::OpenList, now);
+            }
+            (phase @ Phase::Queued { .. }, Input::Record) => {
+                self.phase = phase;
+                return self.step(Input::OpenList, now);
+            }
+            (
+                Phase::Queued {
+                    to, session, back, ..
+                },
+                Input::OpenList,
+            ) => {
+                // Where the queued send waits, so Cancel send can list it
+                // again as taken back.
+                let queued_to = Dest::new(to.clone(), tr("queued"))
+                    .session(session.clone().unwrap_or_else(|| to.clone()));
+                let route = back.unwrap_or_else(|| Route::Nothing {
+                    recent: vec![queued_to.clone()],
+                });
+                let mut open = Open {
+                    typing: true,
+                    ..Open::suggesting()
+                };
+                open.query.set_single_line(true);
+                open.query.focused = true;
+                let mut routed = Routed {
+                    route,
+                    at: now,
+                    open: Some(open),
+                    taken_back: false,
+                    already_with: None,
+                    taken_from: Some(queued_to),
+                    delivered: false,
+                    sending: false,
+                    queued: true,
+                    always: None,
+                    rule_saved: false,
+                };
+                clamp(&mut routed);
+                Phase::Routed(routed)
             }
             (Phase::Routed(mut routed), Input::OpenList) => {
                 match &mut routed.open {
@@ -245,22 +357,30 @@ impl Flow {
                         open.typing = true;
                         open.back = true;
                         open.selected = open.pointed.unwrap_or(0);
+                        open.query.set_single_line(true);
+                        open.query.focused = true;
                     }
-                    Some(_) => {}
+                    Some(open) => {
+                        open.query.set_single_line(true);
+                        open.query.focused = true;
+                    }
                     None => {
                         // A guess opens on itself; a rule on the next best place.
                         let selected = usize::from(matches!(routed.route, Route::Rule { .. }));
-                        routed.open = Some(Open {
+                        let mut open = Open {
                             selected,
                             typing: true,
                             ..Open::suggesting()
-                        });
+                        };
+                        open.query.set_single_line(true);
+                        open.query.focused = true;
+                        routed.open = Some(open);
                     }
                 }
                 clamp(&mut routed);
                 Phase::Routed(routed)
             }
-            (Phase::Routed(mut routed), input @ (Input::Type(_) | Input::Backspace)) => {
+            (Phase::Routed(mut routed), input @ (Input::Type(_) | Input::Edit(_))) => {
                 // Typed over the suggestions: the search opens with it, and
                 // Escape goes back to them.
                 if let (Input::Type(_), Some(open)) = (&input, routed.open.as_mut())
@@ -270,13 +390,23 @@ impl Flow {
                     open.back = true;
                 }
                 if let Some(open) = routed.open.as_mut().filter(|open| open.typing) {
-                    match input {
-                        Input::Type(typed) => open.query.insert(&typed),
-                        _ => backspace(&mut open.query),
+                    open.query.set_single_line(true);
+                    open.query.focused = true;
+                    let changed = match input {
+                        Input::Type(typed) => {
+                            let before = open.query.text.clone();
+                            open.query.insert(&typed);
+                            open.query.text != before
+                        }
+                        Input::Edit(edit) => apply_edit(&mut open.query, edit),
+                        _ => false,
+                    };
+                    if changed {
+                        open.selected = 0;
+                        open.pointed = None;
                     }
-                    open.selected = 0;
-                    open.pointed = None;
                 }
+                clamp(&mut routed);
                 Phase::Routed(routed)
             }
             (Phase::Routed(mut routed), Input::Move(by)) => {
@@ -290,11 +420,23 @@ impl Flow {
             }
             (Phase::Routed(routed), Input::Send { always }) => {
                 let selected = routed.open.as_ref().map(|open| open.selected);
-                send(routed, selected, always, now, &mut actions)
+                send(
+                    routed,
+                    selected,
+                    always,
+                    now,
+                    self.rule_match.clone(),
+                    &mut actions,
+                )
             }
-            (Phase::Routed(routed), Input::SendRow(row)) => {
-                send(routed, Some(row), false, now, &mut actions)
-            }
+            (Phase::Routed(routed), Input::SendRow(row)) => send(
+                routed,
+                Some(row),
+                false,
+                now,
+                self.rule_match.clone(),
+                &mut actions,
+            ),
             (Phase::Routed(mut routed), Input::Cycle(by)) => {
                 let rows = routed
                     .open
@@ -327,21 +469,36 @@ impl Flow {
                 if let Some(open) = &mut routed.open {
                     *open = Open {
                         shift: open.shift,
+                        arrows: open.arrows,
                         ..Open::suggesting()
                     };
                 }
                 Phase::Routed(routed)
             }
+            // A click away from the `Always…` configurator closes it, as a
+            // pick's does, and its send goes on.
+            (Phase::Routed(mut routed), Input::ClickAway)
+                if !self.hovered && routed.always.is_some() =>
+            {
+                routed.always = None;
+                self.fold_hold(now);
+                Phase::Routed(routed)
+            }
             // Taken back, folding it starts its hold: it leaves like any
             // finished capsule, and Send to… brings it back.
             (Phase::Routed(mut routed), Input::ClickAway) if !self.hovered => {
-                if routed.taken_back {
-                    routed.at = now;
-                }
                 if routed.open.take().is_some() {
+                    if routed.taken_back {
+                        routed.at = now;
+                    }
                     self.fold_hold(now);
                 }
                 Phase::Routed(routed)
+            }
+            (Phase::Sent(mut sent), Input::ClickAway) if !self.hovered && sent.always.is_some() => {
+                sent.always = None;
+                self.fold_hold(now);
+                Phase::Sent(sent)
             }
             (phase, Input::ClickAway) => phase,
             // Taken back, ✕ (or Escape in its open list) is the dismissal:
@@ -359,14 +516,31 @@ impl Flow {
             {
                 match already_with {
                     None => Phase::Kept { at: now },
-                    Some(_) => Phase::Hidden,
+                    Some(_) => Phase::Dismissed,
                 }
+            }
+            // Escape closes the `Always…` configurator first, as a pick's.
+            (Phase::Routed(mut routed), Input::Escape) if routed.always.is_some() => {
+                routed.always = None;
+                self.fold_hold(now);
+                Phase::Routed(routed)
             }
             // Escape only reaches an open list; it folds it. It never takes
             // a send back: that is the Undo button's.
             (Phase::Routed(mut routed), Input::Escape)
-                if routed.open.as_ref().is_some_and(|open| open.typing) =>
+                if routed
+                    .open
+                    .as_ref()
+                    .is_some_and(|open| open.typing || open.arrows) =>
             {
+                if routed.open.take().is_some() {
+                    self.fold_hold(now);
+                }
+                Phase::Routed(routed)
+            }
+            // Escape folds the list an Undo reopened, back to the capsule
+            // that says it was taken back.
+            (Phase::Routed(mut routed), Input::Escape) if routed.taken_back => {
                 if routed.open.take().is_some() {
                     self.fold_hold(now);
                 }
@@ -380,12 +554,30 @@ impl Flow {
                         actions
                     };
                 }
-                // The chip is there until the router posts the send; a click
-                // that lands as it goes says nothing, since Undo stops a
-                // send and never chases one that went.
-                let going = routed.delivered || routed.sending;
+                if routed.queued {
+                    actions.push(Action::Undo { to: String::new() });
+                    // The list it was opened from comes back, so the send
+                    // can still go somewhere else.
+                    let from = routed
+                        .taken_from
+                        .clone()
+                        .or_else(|| sections(&routed.route).0.first().cloned())
+                        .or_else(|| sections(&routed.route).1.first().cloned());
+                    return {
+                        self.phase = match from {
+                            Some(from) => taking_back(Some(routed.route), &from, now),
+                            None => Phase::TakenBack { at: now },
+                        };
+                        actions
+                    };
+                }
+                // Undo stops a send before it goes, while the router is
+                // posting it, and for undo_s() once it went (an open
+                // `Always…` holds its own). Past that it never chases one.
+                let undoable =
+                    !routed.delivered || routed.always.is_some() || now - routed.at < undo_s();
                 match (rule_to(&routed.route).cloned(), !routed.taken_back) {
-                    (Some(to), true) if !going => {
+                    (Some(to), true) if undoable => {
                         actions.push(Action::Undo {
                             to: to.name.clone(),
                         });
@@ -401,6 +593,11 @@ impl Flow {
                 let from = sent.from();
                 taking_back(sent.back, &from, now)
             }
+            (Phase::Sent(mut sent), Input::Escape) if sent.always.is_some() => {
+                sent.always = None;
+                self.fold_hold(now);
+                Phase::Sent(sent)
+            }
             // Nothing to list: dismissing says where the bundle is.
             (Phase::TakenBack { .. }, Input::Dismiss) => Phase::Kept { at: now },
             // Escape closes the picker, but never ends a recording: it may be
@@ -410,7 +607,7 @@ impl Flow {
                 Phase::Hidden
             }
             // Pasted or dismissed: the take-back it asked for says nothing.
-            (Phase::Hidden, Input::Undone(_)) => Phase::Hidden,
+            (phase @ (Phase::Hidden | Phase::Dismissed), Input::Undone(_)) => phase,
             // The list opened as the Undo was asked for. Taken back, it
             // stays as it is; too late, the session it went to has it.
             (Phase::Routed(mut routed), Input::Undone(undone)) if routed.taken_back => {
@@ -474,6 +671,16 @@ impl Flow {
             // Escape is the app's everywhere else: it is never claimed, so
             // one that arrives is ignored.
             (phase, Input::Escape | Input::Undo) => phase,
+            (
+                Phase::Saved { .. }
+                | Phase::Routed(_)
+                | Phase::Sent(_)
+                | Phase::Queued { .. }
+                | Phase::Kept { .. }
+                | Phase::TooLate { .. }
+                | Phase::Failed { .. },
+                Input::Dismiss,
+            ) => Phase::Dismissed,
             (_, Input::Dismiss) => Phase::Hidden,
             (phase, _) => phase,
         };

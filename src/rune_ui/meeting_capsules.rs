@@ -1,5 +1,5 @@
 //! The meeting capsules on Rune: the calendar meeting reminder, the
-//! recording offer, "left the call", the ready transcript, and the recording
+//! recording offer, "call ended" (`call_ended`), the ready transcript, and the recording
 //! capsule. Each is an
 //! interactive Rune overlay, which on macOS is a non-activating `NSPanel`:
 //! its buttons take clicks while the call app keeps focus and Hex never
@@ -10,13 +10,11 @@
 //! `macos_rune` and `meeting_runtime` forward controller events; buttons
 //! send `ControllerCommand`s back to the controller.
 //!
-//! The recording capsule's "Copy new" and "Copy all" copy the in-call
-//! transcript (Parakeet, `meeting::TranscriptReader`); "Copy new" shares
-//! Option-Control-V's cursor and first transcribes the call up to the click
-//! (`meeting::entries_for_copy`), saying "Transcribing…" meanwhile. "Copy
-//! agent prompt" copies instructions that tell a coding agent which `hex
-//! meetings` commands read the meeting. The ready panel offers the same three
-//! under the finished meeting's title and summary.
+//! The recording capsule's "Copy agent prompt" copies instructions that
+//! tell a coding agent which `hex meetings` commands read the meeting, and
+//! "Copy all" copies the in-call transcript (Parakeet,
+//! `meeting::TranscriptReader`). The ready panel offers the same two under
+//! the finished meeting's title and summary.
 //!
 //! The recording capsule rests as a small pill in its corner, with a recording
 //! dot, the dictation HUD's listening field and a timer. It opens into Stop and its
@@ -48,7 +46,8 @@ use rune::{
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant};
 
-use super::controls::{Paint, PushSize, status_dot};
+use super::controls::{CAPSULE, Paint, PushSize, status_dot};
+use super::glass;
 use crate::app_settings::{MeetingIndicatorCorner, MeetingPolicy, MeetingProviderChoice};
 use crate::calendar::CalendarMeeting;
 use crate::desktop::i18n::{tr, tr_fill};
@@ -56,106 +55,39 @@ use crate::meeting::detection::{MeetingCandidate, OfferId};
 use crate::meeting::watcher::{ControllerCommand, ControllerEvent};
 use crate::meeting::{self, MeetingManifest, TranscriptEntry};
 
+mod auto_started;
+mod call_ended;
+mod deadlines;
+mod dock;
 mod handoff;
+#[cfg(all(test, target_os = "macos"))]
+mod lifetime_tests;
 mod offer;
 #[path = "meeting_capsules/offer/surface.rs"]
 mod offer_surface;
 mod panel;
+mod placement;
 mod presence;
+mod radar;
 mod screen;
 mod stage;
+mod state;
+mod stay;
 mod throw;
 mod waveform;
 
+use auto_started::dismiss_button;
+pub(super) use panel::meeting_agent_prompt;
 use panel::{
     agent_prompt, finalizing_window_size, hex_command, ready, ready_window_size, recording,
     recording_window_size,
 };
-use screen::primary_screen_size;
+use placement::{place_capsule, place_on};
+use screen::{Anchor, primary_screen_size};
+use state::{OfferChoices, ReadyHover, State};
 
-/// The offer, call ended, and ready capsules.
-const MEETING_PANEL_WIDTH: f32 = 420.0;
-/// The offer's "…" choices need room for three buttons beside the name.
-#[cfg(test)]
-const MEETING_MENU_WIDTH: f32 = 560.0;
-const MEETING_PANEL_HEIGHT: f32 = 64.0;
-/// Between a capsule's buttons and its right edge.
-const ACTIONS_INSET: f32 = 8.0;
-/// The reminder: the meeting's title beside up to three buttons.
-const REMINDER_PANEL_WIDTH: f32 = 520.0;
-/// "Microsoft Teams left the call" beside Keep recording and Stop &
-/// transcribe (#835).
-const CALL_ENDED_PANEL_WIDTH: f32 = 520.0;
-/// How often an open reminder recounts "Starts in N min".
-const REMINDER_TICK: Duration = Duration::from_secs(5);
-/// Between a capsule's window edges and what it draws.
-const CAPSULE_INSET: f32 = 4.0;
-/// Same header at rest and open so the waveform and timer stay put.
-const REST_HEIGHT: f32 = HEADER_HEIGHT;
-const REST_WIDTH: f32 = 2.0 * REST_PX + waveform::WIDTH + METER_GAP + TIMER_WIDTH;
-/// The header's sides, at rest and open, so the timer stays put as the pill
-/// opens: the inset the rows' labels, the title and the summary keep.
-const REST_PX: f32 = PANEL_PAD + ROW_PX;
-/// Between the listening field and the time.
-const METER_GAP: f32 = 6.0;
-/// "00:00" in the timer's 13 pt monospaced digits, at layout resolution.
-const TIMER_WIDTH: f32 = 39.0;
-/// The open recording pill and the ready panel.
-const PANEL_WIDTH: f32 = 252.0;
-const PANEL_RADIUS: f32 = 13.0;
-/// Around the open panel's rows.
-const PANEL_PAD: f32 = 5.0;
-const HEADER_HEIGHT: f32 = 36.0;
-const ROW_HEIGHT: f32 = 44.0;
-const OPEN_HEADER: f32 = REST_HEIGHT + ROW_HEIGHT;
-/// The three copies and the gap under the raised one.
-const COPIES_HEIGHT: f32 = 3.0 * ROW_HEIGHT + ROW_GAP;
-/// Concentric with the panel across [`PANEL_PAD`].
-const ROW_RADIUS: f32 = PANEL_RADIUS - PANEL_PAD;
-/// A row's icon and label inset; titles and summaries share it.
-const ROW_PX: f32 = 9.0;
-/// Between two rows that can both be filled: under the raised first copy,
-/// and between Stop and the copies.
-const ROW_GAP: f32 = 2.0;
-/// "Microphone is silent" or "Started automatically" under the header.
-const NOTICE_HEIGHT: f32 = 20.0;
-/// The ready panel's summary: the notes writer's two sentences.
-const SUMMARY_LINES: usize = 3;
-const TITLE_LINES: usize = 3;
-const TITLE_INSET: f32 = (REST_HEIGHT - 20.) / 2.;
-const RESULT_HEADER_MAX: f32 = REST_HEIGHT + TITLE_LINES as f32 * 20. + 2. * TITLE_INSET;
-const SUMMARY_LINE: f32 = 19.5;
-/// One transparent window with room for the finished panel's longest summary.
-const RECORDING_WINDOW: (f32, f32) = (
-    PANEL_WIDTH + 2.0 * CAPSULE_INSET,
-    RESULT_HEADER_MAX
-        + SUMMARY_LINE * SUMMARY_LINES as f32
-        + ROW_PX
-        + ROW_GAP
-        + ROW_GAP
-        + COPIES_HEIGHT
-        + PANEL_PAD
-        + 2.0 * CAPSULE_INSET,
-);
-/// The finished meeting's title and summary grow the panel on this.
-const RECORDING_OPEN: Spring = Spring::new(0.42, 0.0);
-/// A start this quick never says "Starting…": the offer contracts straight
-/// into the live pill.
-const PENDING_LABEL_AFTER: f64 = 0.18;
-/// How long a copy says "Copied".
-const COPIED_FEEDBACK: Duration = Duration::from_millis(1_500);
-const OFFER_TIMEOUT: Duration = Duration::from_secs(20);
-const READY_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long after an offer Linux checks that its overlay opened.
-#[cfg(target_os = "linux")]
-const OFFER_CHECK: Duration = Duration::from_secs(2);
-/// How long an automatic recording says so before showing its elapsed time.
-const AUTOMATIC_LABEL: Duration = Duration::from_secs(10);
-const WINDOW_MARGIN: f32 = 12.0;
-/// Below the menu bar.
-const MENU_BAR: f32 = 28.0;
-/// Above the Dock.
-const DOCK: f32 = 24.0;
+mod metrics;
+use metrics::*;
 
 #[derive(Clone)]
 enum Kind {
@@ -166,20 +98,22 @@ enum Kind {
         automatic: bool,
     },
     Offer(OfferId, MeetingCandidate),
-    /// `auto_stop` when the recording stops on its own after a grace (Labs
-    /// › Stop when the call ends); Keep recording then cancels that.
+    /// `stops` when the recording stops on its own then, after a grace;
+    /// Keep recording cancels that.
     CallEnded {
         app: String,
-        auto_stop: bool,
+        application: Option<String>,
+        stops: Option<(Instant, call_ended::Countdown)>,
     },
     Ready(Box<MeetingManifest>),
-    Finalizing {
-        duration_ms: u64,
-    },
-    /// An automatic recording while the recording indicator is off.
+    /// An automatic recording while the recording indicator is off; `app`
+    /// and `application` name its call app, as [`Kind::CallEnded`]'s do.
     AutoStarted {
         title: String,
+        app: String,
+        application: Option<String>,
     },
+    #[cfg(test)]
     Recording(Recording),
 }
 
@@ -205,8 +139,9 @@ struct PillModel {
     call_ended: bool,
     /// The recording the pill shows now.
     shown: Option<String>,
-    /// Where this recording was last shown, kept through transcription for its summary.
-    last_anchor: Option<(String, MeetingIndicatorCorner)>,
+    /// Where this recording was last shown, kept through transcription for its
+    /// summary.
+    last_anchor: Option<(String, Anchor)>,
 }
 
 impl PillModel {
@@ -216,6 +151,7 @@ impl PillModel {
                 id,
                 title,
                 automatic,
+                ..
             } => {
                 self.recording = Some(Recording {
                     id: id.clone(),
@@ -246,6 +182,7 @@ impl PillModel {
             ControllerEvent::Starting(_)
             | ControllerEvent::Transcribing
             | ControllerEvent::Finished(_)
+            | ControllerEvent::Discarded(_)
             | ControllerEvent::Failed { .. } => {
                 self.recording = None;
                 self.call_ended = false;
@@ -255,6 +192,7 @@ impl PillModel {
             | ControllerEvent::Stopping
             | ControllerEvent::Chapters(_)
             | ControllerEvent::ImportFailed { .. }
+            | ControllerEvent::TranscriptEditFailed { .. }
             | ControllerEvent::NotesProgress(_)
             | ControllerEvent::NotesFinished(_) => {}
         }
@@ -274,7 +212,6 @@ impl PillModel {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LiveCopy {
-    New,
     All,
     Prompt,
 }
@@ -285,12 +222,8 @@ enum LiveCopy {
 struct Live {
     /// A swipe within a wide action row is not a click, even on release inside it.
     row_swiped: bool,
-    entries: Vec<TranscriptEntry>,
-    /// What Copy new would copy now.
-    pending: meeting::PendingDelta,
+    entries: Arc<[TranscriptEntry]>,
     copied: Option<(LiveCopy, Instant)>,
-    /// Copy new is transcribing up to the click.
-    copying: bool,
 }
 
 impl Live {
@@ -301,39 +234,40 @@ impl Live {
 }
 
 struct Capsule {
-    kind: Option<Kind>,
-    /// The offer shows its Never offer / Always record choices in place of
-    /// its actions.
-    more_open: bool,
-    /// Arms another 20 s if Cancel returns to an offer whose timer already fired.
-    rearm_offer: Option<offer::After>,
+    state: State,
     presentation: offer_surface::Presentation,
     /// The recording host's outline and layers in motion.
     stage: stage::Stage,
     /// The whole surface arriving and leaving, and its lines changing.
     surface: presence::Surface,
     live: Live,
+    radar: radar::CardState,
     waveform: Option<Box<waveform::Listening>>,
+    deadlines: deadlines::Deadlines,
     commands: SyncSender<ControllerCommand>,
     hide: Option<Arc<dyn Fn() + Send + Sync>>,
     show: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The call-ended prompt's Keep recording brings the recording capsule
     /// back.
     keep_recording: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The ready panel's title, and the open recording's foot, open their
+    /// meeting in Hex's Meetings pane.
+    open_meeting: Option<OpenMeeting>,
     resize: Option<Resize>,
+    /// Windows: the size the recording window was last given, which follows
+    /// what it draws (see [`panel::WindowFit`]).
+    #[cfg(target_os = "windows")]
+    recording_window: panel::WindowFit,
     choose: Choose,
-    /// The pointer is over the recording pill (or holding it), or over the
-    /// ready panel.
-    hovered: bool,
-    /// The command was accepted, but the worker has not reported capture stopped.
-    stopping: bool,
-    /// A timeout arrived while the ready panel was hovered or the offer's
-    /// choices were open. Leaving closes the former; Cancel rearms the latter.
-    expired: bool,
     /// Where the capsule rests.
     corner: MeetingIndicatorCorner,
+    /// The display it rests on (`meetings.recording_indicator_display`);
+    /// `None` is the primary display, where Rune opens every capsule.
+    display: Option<String>,
     /// Moves the capsule's window by a drag's travel from `corner`.
     shift: Option<Shift>,
+    /// Moves the capsule's window onto another display at its next placement.
+    retarget: Option<Retarget>,
     /// The drag in progress and the glide into a corner after it.
     throw: throw::Throw,
     /// Reduce Motion, as the view last read it: a release jumps to its
@@ -344,70 +278,122 @@ struct Capsule {
     /// The primary screen in points, for a release's corner; a type that
     /// tests can replace with no screen at all.
     screen: ScreenFn,
-    save_corner: SaveCorner,
-    /// Reads a recording's transcript through now off the main thread, then
-    /// calls [`Capsule::finish_copy_new`]. Without it, Copy new copies what
-    /// the ticker last read.
-    copy_new: Option<CopyNew>,
+    /// Every display in points, with the pointer's first, for a release; a
+    /// type that tests replace with no display.
+    displays: DisplaysFn,
+    save_anchor: SaveAnchor,
+    /// Its claim in the overlay dock; `None` in tests, which claim nothing.
+    dock: Option<dock::Docking>,
 }
 
 type Choose = Arc<dyn Fn(MeetingProviderChoice) + Send + Sync>;
-type CopyNew = Arc<dyn Fn(String) + Send + Sync>;
+/// Opens a meeting, finished or still recording, by id, in Hex's window.
+type OpenMeeting = Arc<dyn Fn(String) + Send + Sync>;
 /// Sets the capsule window's size in points.
 type Resize = Arc<dyn Fn((f32, f32)) + Send + Sync>;
 type Shift = Arc<dyn Fn(MeetingIndicatorCorner, f32, f32) + Send + Sync>;
-type SaveCorner = Arc<dyn Fn(MeetingIndicatorCorner) + Send + Sync>;
+/// Moves the capsule's window onto the display `None` names the primary for.
+type Retarget = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+/// Saves where the capsule rests: its corner, and its display.
+type SaveAnchor = Arc<dyn Fn(MeetingIndicatorCorner, Option<&str>) + Send + Sync>;
 /// The primary screen in points, given the window's pixels-per-point scale.
 type ScreenFn = fn(f32) -> Option<(f32, f32)>;
+/// Every display in points, the pointer's first, given that same scale.
+type DisplaysFn = fn(f32) -> Option<screen::Displays>;
 
 impl Capsule {
     fn send(&self, command: ControllerCommand) -> bool {
-        self.commands.try_send(command).is_ok()
+        let sent = self.commands.try_send(command).is_ok();
+        if sent {
+            crate::meeting::watcher::wake();
+        }
+        sent
     }
 
-    /// The meeting whose transcript the capsule copies: the recording, or
-    /// the ready meeting.
-    fn meeting_id(&self) -> Option<&str> {
-        match &self.kind {
-            Some(Kind::Recording(Recording { id, .. })) => Some(id),
-            Some(Kind::Ready(manifest)) => Some(&manifest.id),
-            _ => None,
-        }
+    fn is_shown(&self) -> bool {
+        !self.state.is_empty()
     }
 
-    /// Windows sizes the recording capsule's window to the pill it draws.
-    /// Elsewhere the window stays at its largest and only the `.hit()` pill
-    /// takes the pointer.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    fn fit_recording_window(&self) {
-        if self.presentation.inherits_offer_window() {
-            return;
-        }
-        if let (Some(resize), Some(Kind::Recording(shown))) = (&self.resize, &self.kind) {
-            resize(recording_window_size(self.open(), Some(shown)));
+    fn hovered(&self) -> bool {
+        self.state.hovered()
+    }
+
+    #[cfg(test)]
+    fn stopping(&self) -> bool {
+        self.state.stopping()
+    }
+
+    fn more_open(&self) -> bool {
+        self.state.more_open()
+    }
+
+    /// Refreshes the shown recording's metadata in place without disturbing
+    /// hover or stop state.
+    fn update_recording(&mut self, next: Recording) {
+        match &mut self.state {
+            State::Recording { recording, .. } => *recording = next,
+            _ => {
+                self.state = State::Recording {
+                    recording: next,
+                    hovered: false,
+                    stopping: false,
+                    confirming: false,
+                };
+            }
         }
     }
 
     /// The recording's pill is held open: by the pointer, or by Stop.
+    #[cfg(test)]
     fn open(&self) -> bool {
-        self.hovered || self.stopping
+        self.state.recording_open()
     }
 
     fn set_hovered(&mut self, inside: bool) {
-        if self.presentation.blocks_hover(inside) {
+        if matches!(self.state, State::Recording { .. }) && self.presentation.blocks_hover(inside) {
             return;
         }
-        self.hovered = inside;
-        #[cfg(target_os = "windows")]
-        self.fit_recording_window();
-        if !inside && self.expired && matches!(self.kind, Some(Kind::Ready(_))) {
-            self.close();
+        match &mut self.state {
+            State::Recording {
+                hovered,
+                confirming,
+                ..
+            } => {
+                *hovered = inside;
+                // Leaving answers the question with Keep.
+                if !inside {
+                    *confirming = false;
+                }
+                #[cfg(target_os = "windows")]
+                self.fit_recording_window();
+            }
+            State::Finalizing { hovered, .. } => {
+                *hovered = inside;
+            }
+            State::Ready { hover, stay, .. } => {
+                // The stay holds while the pointer is inside and runs on from
+                // where it was when it leaves; its ring closes the panel.
+                if inside {
+                    stay.pause();
+                } else {
+                    stay.resume();
+                }
+                match (inside, *hover) {
+                    (true, ReadyHover::Idle) => *hover = ReadyHover::Hovered,
+                    (true, ReadyHover::Hovered | ReadyHover::ExpiredWhileHovered) => {}
+                    (false, ReadyHover::Hovered | ReadyHover::ExpiredWhileHovered) => {
+                        *hover = ReadyHover::Idle;
+                    }
+                    (false, ReadyHover::Idle) => {}
+                }
+            }
+            _ => {}
         }
     }
 
     /// Saves the offered provider's choice; returns whether there was one.
     fn choose(&self, policy: MeetingPolicy) -> bool {
-        let Some(Kind::Offer(_, candidate)) = &self.kind else {
+        let State::Offer { candidate, .. } = &self.state else {
             return false;
         };
         let Some(provider) = candidate.provider() else {
@@ -420,20 +406,25 @@ impl Capsule {
 
     /// Closed from this moment; the window hides once the surface has gone.
     fn close(&mut self) {
-        let kind = self.kind.take();
-        self.surface.leave(kind);
+        let mut state = std::mem::replace(&mut self.state, State::Empty);
+        if let State::Offer { rearm, .. } = &mut state {
+            *rearm = None;
+        }
+        self.surface.leave(state);
     }
 
     /// Notes update an existing summary; they never present one.
     fn refresh_ready(&mut self, manifest: Box<MeetingManifest>) {
-        if let Some(Kind::Ready(ready)) = &mut self.kind
+        if let State::Ready {
+            manifest: ready, ..
+        } = &mut self.state
             && ready.id == manifest.id
         {
             *ready = manifest;
+            // A longer summary grows the window here; one that goes shrinks
+            // it only once the surface has landed.
             #[cfg(target_os = "windows")]
-            if let Some(resize) = &self.resize {
-                resize(ready_window_size(ready));
-            }
+            self.fit_recording_window();
         }
     }
 
@@ -442,80 +433,18 @@ impl Capsule {
     /// panel of another kind stays, as [`ControllerEvent::ReminderWithdrawn`]
     /// leaves another reminder alone.
     fn withdraw_call_ended(&mut self) -> bool {
-        if !matches!(
-            self.kind,
-            Some(Kind::CallEnded {
-                auto_stop: true,
-                ..
-            })
-        ) {
+        if !matches!(self.state, State::CallEnded { stops: Some(_), .. }) {
             return false;
         }
         self.close();
         true
     }
 
-    fn press_copy_new(&mut self, tx: &mut Tx) {
-        let Some(id) = self.meeting_id().map(str::to_owned) else {
-            return;
-        };
-        if self.live.copying {
-            return;
-        }
-        match self.copy_new.clone() {
-            Some(copy_new) => {
-                self.live.copying = true;
-                copy_new(id);
-            }
-            None => {
-                let entries = self.live.entries.clone();
-                self.copy_new_from(&id, &entries, tx);
-            }
-        }
-    }
-
-    /// Copies the new turns of `entries`, read through the click for the
-    /// meeting `id`, if it still shows.
-    fn finish_copy_new(
-        &mut self,
-        id: &str,
-        entries: color_eyre::Result<Vec<TranscriptEntry>>,
-        tx: &mut Tx,
-    ) {
-        // A reply for an earlier meeting leaves the shown one's copy alone.
-        if self.meeting_id() != Some(id) {
-            return;
-        }
-        self.live.copying = false;
-        match entries {
-            Ok(entries) => self.copy_new_from(id, &entries, tx),
-            Err(error) => tracing::warn!(%error, "could not read new meeting transcript turns"),
-        }
-    }
-
-    fn copy_new_from(&mut self, id: &str, entries: &[TranscriptEntry], tx: &mut Tx) {
-        // Rune's clipboard write has no acknowledgment, so the cursor commits
-        // once it is queued (as GPUI's Copy new did).
-        match meeting::try_consume_delta_from(id, entries, |text| {
-            tx.copy(text.to_owned());
-            Ok(())
-        }) {
-            Ok(_) => {
-                if entries.len() > self.live.entries.len() {
-                    self.live.entries = entries.to_vec();
-                }
-                self.live.pending = meeting::PendingDelta::default();
-                self.live.copied = Some((LiveCopy::New, Instant::now()));
-            }
-            Err(error) => tracing::warn!(%error, "could not copy new meeting transcript turns"),
-        }
-    }
-
     fn copy_all(&mut self, tx: &mut Tx) {
-        let markdown = match &self.kind {
-            Some(Kind::Recording(_)) if self.live.entries.is_empty() => return,
-            Some(Kind::Recording(_)) => meeting::transcript_markdown(&self.live.entries),
-            Some(Kind::Ready(manifest)) => {
+        let markdown = match &self.state {
+            State::Recording { .. } if self.live.entries.is_empty() => return,
+            State::Recording { .. } => meeting::live_transcript_markdown(&self.live.entries),
+            State::Ready { manifest, .. } => {
                 match meeting::transcript_markdown_for_manifest(manifest) {
                     Ok(markdown) => markdown,
                     Err(error) => {
@@ -528,15 +457,19 @@ impl Capsule {
         };
         tx.copy(markdown);
         self.live.copied = Some((LiveCopy::All, Instant::now()));
+        tx.wake_after(COPIED_FEEDBACK);
     }
 
     fn copy_prompt(&mut self, tx: &mut Tx) {
-        let prompt = match &self.kind {
-            Some(Kind::Recording(Recording { id, title, .. })) => {
+        let prompt = match &self.state {
+            State::Recording {
+                recording: Recording { id, title, .. },
+                ..
+            } => {
                 let reached = self.live.entries.last().map_or(0, |entry| entry.end_ms);
                 agent_prompt(&hex_command(), id, title, Some(reached))
             }
-            Some(Kind::Ready(manifest)) => agent_prompt(
+            State::Ready { manifest, .. } => agent_prompt(
                 &hex_command(),
                 &manifest.id,
                 &meeting::display_title(manifest),
@@ -546,109 +479,43 @@ impl Capsule {
         };
         tx.copy(prompt);
         self.live.copied = Some((LiveCopy::Prompt, Instant::now()));
+        tx.wake_after(COPIED_FEEDBACK);
     }
 
     /// The capsule's window size, for snapping a drag.
     fn window_size(&self) -> (f32, f32) {
+        // On Windows the recording window follows what it draws: snap by the
+        // size it was last given, not the one the surface is heading to.
+        #[cfg(target_os = "windows")]
+        if matches!(
+            self.state,
+            State::Recording { .. } | State::Finalizing { .. } | State::Ready { .. }
+        ) && let Some(size) = self.recording_window.size()
+        {
+            return size;
+        }
         if self.presentation.inherits_offer_window() {
             return self.presentation.window();
         }
-        match &self.kind {
-            Some(Kind::Finalizing { .. }) => finalizing_window_size(),
-            Some(Kind::Recording(shown)) => recording_window_size(self.open(), Some(shown)),
-            Some(Kind::Ready(manifest)) => ready_window_size(manifest),
-            Some(Kind::Offer(..)) => self.presentation.window(),
-            Some(kind) => (panel_width(kind), MEETING_PANEL_HEIGHT),
-            None => (MEETING_PANEL_WIDTH, MEETING_PANEL_HEIGHT),
+        match &self.state {
+            State::Finalizing { .. } => finalizing_window_size(),
+            State::Recording {
+                recording: shown,
+                hovered,
+                stopping,
+                ..
+            } => recording_window_size(
+                (*hovered || *stopping).then(|| panel::foot_height(self)),
+                Some(shown),
+            ),
+            State::Ready { manifest, .. } => ready_window_size(manifest),
+            State::Offer { .. } => self.presentation.window(),
+            State::Reminder { .. } => (REMINDER_PANEL_WIDTH, MEETING_PANEL_HEIGHT),
+            State::CallEnded { .. } => (CALL_ENDED_PANEL_WIDTH, MEETING_PANEL_HEIGHT),
+            State::AutoStarted { .. } => (AUTO_STARTED_PANEL_WIDTH, MEETING_PANEL_HEIGHT),
+            State::Empty => (MEETING_PANEL_WIDTH, MEETING_PANEL_HEIGHT),
         }
     }
-
-    /// The capsule follows the pointer one to one. On release it glides
-    /// from where it was let go, at the throw's speed, into the corner the
-    /// throw heads for (under Reduce Motion it jumps there). A cancelled
-    /// drag (Escape, window blur) returns to the corner it started from and
-    /// saves nothing.
-    fn drag(&mut self, drag: &Drag, tx: &mut Tx) {
-        let Some(shift) = self.shift.clone() else {
-            return;
-        };
-        let now = tx.clock();
-        match drag.phase {
-            Phase::Down => self.throw.press(now),
-            Phase::Move => {
-                let (x, y) = self.throw.track(now, drag.dx, drag.dy);
-                shift(self.corner, x, y);
-            }
-            Phase::Up if drag.cancelled() => {
-                self.throw.stop();
-                shift(self.corner, 0.0, 0.0);
-            }
-            Phase::Up => {
-                let offset = self.throw.track(now, drag.dx, drag.dy);
-                let velocity = self.throw.velocity(now);
-                let Some(screen) = (self.screen)(self.scale.get()) else {
-                    self.throw.stop();
-                    shift(self.corner, 0.0, 0.0);
-                    return;
-                };
-                let landing =
-                    throw::land(self.corner, offset, velocity, screen, self.window_size());
-                let corner = landing.corner;
-                let glide = if self.reduced.get() {
-                    self.throw.stop();
-                    None
-                } else {
-                    self.throw.glide(landing, now)
-                };
-                match glide {
-                    Some((x, y)) => {
-                        shift(corner, x, y);
-                        tx.wake_after(Duration::ZERO);
-                    }
-                    None => shift(corner, 0.0, 0.0),
-                }
-                if corner != self.corner {
-                    tracing::info!(?corner, "meeting capsule moved");
-                    self.corner = corner;
-                    (self.save_corner)(corner);
-                    // The pill changes sides with the window; it must not
-                    // slide across it.
-                    tx.instant();
-                }
-            }
-        }
-    }
-}
-
-/// Where a corner's capsule window sits: its edge and margin, and its
-/// alignment and inset along that edge, after a drag of (dx, dy) points.
-fn corner_placement(
-    corner: MeetingIndicatorCorner,
-    dx: f32,
-    dy: f32,
-) -> (ScreenEdge, f32, Align, f32) {
-    let (edge, margin) = if corner.is_top() {
-        (ScreenEdge::Top, WINDOW_MARGIN + MENU_BAR + dy)
-    } else {
-        (ScreenEdge::Bottom, WINDOW_MARGIN + DOCK - dy)
-    };
-    let (align, inset) = if corner.is_right() {
-        (Align::End, WINDOW_MARGIN - dx)
-    } else {
-        (Align::Start, WINDOW_MARGIN + dx)
-    };
-    (edge, margin, align, inset)
-}
-
-fn place_capsule(
-    handle: &OverlayHandle<Capsule>,
-    corner: MeetingIndicatorCorner,
-    dx: f32,
-    dy: f32,
-) {
-    let (edge, margin, align, inset) = corner_placement(corner, dx, dy);
-    handle.place(edge, margin);
-    handle.set_align(align, inset);
 }
 
 /// Linux: lets the capsule's next show float on XWayland where Wayland has
@@ -663,16 +530,29 @@ fn float_on_xwayland(capsule: &OverlayHandle<Capsule>) {
 
 /// The two capsules: the timed panel (offer, call ended, ready) and the
 /// recording capsule in the configured corner.
+#[cfg(hex_capture)]
+static MEETING_CAPSULES: std::sync::OnceLock<(OverlayHandle<Capsule>, OverlayHandle<Capsule>)> =
+    std::sync::OnceLock::new();
+
+/// Follows `capture.show_overlays_in_recordings` on the meeting capsule overlays.
+#[cfg(hex_capture)]
+pub(crate) fn show_in_recordings(shown: bool) {
+    if let Some((panel, pill)) = MEETING_CAPSULES.get() {
+        panel.set_exclude_from_capture(!shown);
+        pill.set_exclude_from_capture(!shown);
+    }
+}
+
 pub(crate) struct MeetingCapsules {
     panel: OverlayHandle<Capsule>,
-    /// While a real offer is visible it already occupies the recording host.
-    handoff: offer::Host,
+    /// Who currently owns the recording window (`pill.handle`) outside an active
+    /// recording: none (`Panel`), an offer, an accepted offer, or a finalizing /
+    /// ready meeting.
+    host: offer::Host,
     pill: Pill,
     /// Bumped whenever the panel shows something new, so a stale timeout
     /// doesn't close it.
     generation: Arc<AtomicU64>,
-    /// Which finished/finalizing meeting still occupies the recording window.
-    finishing: Option<String>,
 }
 
 /// The recording capsule, rebuilt from its [`PillModel`] and the live Show
@@ -713,7 +593,7 @@ impl Pill {
         let id = recording.id.clone();
         if model.shown.as_ref() == Some(&id) {
             self.handle.update(move |capsule, _| {
-                capsule.kind = Some(Kind::Recording(recording));
+                capsule.update_recording(recording);
                 // A notice coming or going changes the resting pill's width.
                 #[cfg(target_os = "windows")]
                 capsule.fit_recording_window();
@@ -722,23 +602,36 @@ impl Pill {
         }
         model.shown = Some(id.clone());
         let corner = crate::app_settings::meeting_indicator_corner();
-        model.last_anchor = Some((id.clone(), corner));
+        let anchor = Anchor {
+            corner,
+            display: crate::app_settings::saved_meeting_indicator_display(),
+        };
+        model.last_anchor = Some((id.clone(), anchor.clone()));
         if inherit {
-            self.handle
-                .update(move |c, tx| c.start_recording(recording, tx));
+            // The accepted offer's window is this capsule's, so it already
+            // rests in the corner and display the offer was dragged to: the
+            // pill keeps exactly that, not the saved one, in case the offer's
+            // drag has not reached settings yet.
+            self.handle.update(move |c, tx| {
+                let anchor = Anchor {
+                    corner: c.corner,
+                    display: c.display.clone(),
+                };
+                c.start_recording(recording, anchor, tx);
+            });
             return Some(id);
         }
+        place_on(&self.handle, anchor.display.as_deref());
         place_capsule(&self.handle, corner, 0.0, 0.0);
         // Windows: a shown pill starts at rest.
         self.handle
-            .resize(recording_window_size(false, Some(&recording)));
+            .resize(recording_window_size(None, Some(&recording)));
         #[cfg(target_os = "windows")]
         self.handle.set_input(rune::OverlayInput::All);
         self.handle.update(move |capsule, tx| {
             capsule.presentation = Default::default();
             capsule.stage = Default::default();
-            capsule.corner = corner;
-            capsule.start_recording(recording, tx);
+            capsule.start_recording(recording, anchor, tx);
         });
         float_on_xwayland(&self.handle);
         self.handle.show();
@@ -760,25 +653,49 @@ impl Pill {
         let pill = self.clone();
         std::thread::spawn(move || {
             let mut reader = meeting::TranscriptReader::default();
+            let mut radar_session = meeting::radar::RadarSession::new();
             while pill.records(&id) {
                 std::thread::sleep(Duration::from_secs(1));
                 if pill.reconcile().as_ref() != Some(&id) {
                     continue;
                 }
-                let entries = match reader.read(&id) {
-                    Ok(entries) => entries,
+                let (entries, changed) = match reader.read_shared(&id) {
+                    Ok(read) => read,
                     Err(error) => {
                         tracing::debug!(%error, "could not read the in-call transcript");
                         continue;
                     }
                 };
-                let pending = meeting::pending_delta(&id, &entries);
+                let radar_update = radar_session.observe(&id, &entries, changed);
+                if !changed && radar_update.is_none() {
+                    continue;
+                }
                 let id = id.clone();
-                pill.handle.update(move |capsule, _| {
-                    if matches!(&capsule.kind, Some(Kind::Recording(Recording { id: shown, .. })) if *shown == id)
+                pill.handle.update(move |capsule, tx| {
+                    if matches!(&capsule.state, State::Recording { recording: Recording { id: shown, .. }, .. } if *shown == id)
                     {
-                        capsule.live.entries = entries;
-                        capsule.live.pending = pending;
+                        if changed {
+                            capsule.live.entries = entries;
+                        }
+                        match radar_update {
+                            Some(meeting::radar::RadarUpdate::Triggered(alert)) => {
+                                capsule.radar.show(alert);
+                                capsule.stir(tx);
+                            }
+                            Some(meeting::radar::RadarUpdate::PreviewUpdated {
+                                term,
+                                speaker,
+                                context,
+                            }) => {
+                                if capsule.radar.update_preview(&term, speaker, context) {
+                                    capsule.stir(tx);
+                                }
+                            }
+                            None => {}
+                        }
+                        // The call's first words make the open panel's foot taller.
+                        #[cfg(target_os = "windows")]
+                        capsule.fit_recording_window();
                     }
                 });
             }
@@ -787,28 +704,46 @@ impl Pill {
 }
 
 impl MeetingCapsules {
-    /// `choose` saves a "Never offer" or "Always record" choice (the window
+    /// `choose` saves a "Don't offer" or "Always record" choice (the window
     /// keeps the settings it saves).
     pub(crate) fn install<S: 'static>(
         app: &mut rune::App<S>,
         commands: SyncSender<ControllerCommand>,
         choose: impl Fn(MeetingProviderChoice) + Send + Sync + 'static,
-        save_corner: impl Fn(MeetingIndicatorCorner) + Send + Sync + 'static,
+        save_anchor: impl Fn(MeetingIndicatorCorner, Option<&str>) + Send + Sync + 'static,
+        open_meeting: impl Fn(String) + Send + Sync + 'static,
     ) -> Self {
+        #[cfg(target_os = "linux")]
+        let _ = screen::primary_screen_size(1.0);
         let choose: Choose = Arc::new(choose);
-        let save_corner: SaveCorner = Arc::new(save_corner);
+        let open_meeting: OpenMeeting = Arc::new(open_meeting);
+        let save_anchor: SaveAnchor = Arc::new(save_anchor);
         let overlay = |app: &mut rune::App<S>, name, size: (f32, f32), recording: bool| {
-            let spec = OverlaySpec {
-                name,
-                size,
-                edge: ScreenEdge::Top,
-                margin: WINDOW_MARGIN + MENU_BAR,
-                align: Align::End,
-                inset: WINDOW_MARGIN,
-                interactive: true,
-                view,
-            }
-            .options(Default::default());
+            let spec = OverlaySpec::new(name, size, view)
+                .edge(ScreenEdge::Top)
+                .margin(WINDOW_MARGIN + MENU_BAR)
+                .align(Align::End)
+                .inset(WINDOW_MARGIN)
+                .interactive(true)
+                // The capsules show the call's words (its transcript's last
+                // lines, a finished meeting's summary): a screen share or a
+                // recording of the screen leaves them out, as far as the OS can.
+                .options(rune::OverlayOptions {
+                    exclude_from_capture: {
+                        #[cfg(hex_capture)]
+                        {
+                            !crate::capture_host::own_windows_recorded()
+                        }
+                        #[cfg(not(hex_capture))]
+                        {
+                            true
+                        }
+                    },
+                    ..Default::default()
+                })
+                // Hidden meeting capsules hold no GPU surface, swapchain, or HWND
+                // at rest (same as every other Hex overlay).
+                .release_gpu_when_hidden();
             let spec = if recording {
                 spec.compositor(waveform::Ink::default())
             } else {
@@ -817,31 +752,34 @@ impl MeetingCapsules {
             let handle = app.overlay(
                 spec.poll(poll),
                 Capsule {
-                    kind: None,
-                    more_open: false,
-                    rearm_offer: None,
+                    state: State::Empty,
                     presentation: Default::default(),
                     stage: Default::default(),
                     surface: Default::default(),
                     live: Live::default(),
+                    radar: Default::default(),
                     waveform: None,
+                    deadlines: Default::default(),
                     commands: commands.clone(),
                     hide: None,
                     show: None,
                     keep_recording: None,
+                    open_meeting: Some(open_meeting.clone()),
                     resize: None,
+                    #[cfg(target_os = "windows")]
+                    recording_window: Default::default(),
                     choose: choose.clone(),
-                    hovered: false,
-                    stopping: false,
-                    expired: false,
                     corner: MeetingIndicatorCorner::default(),
+                    display: None,
                     shift: None,
+                    retarget: None,
                     throw: throw::Throw::default(),
                     reduced: Cell::new(false),
                     scale: Cell::new(1.0),
                     screen: primary_screen_size,
-                    save_corner: save_corner.clone(),
-                    copy_new: None,
+                    displays: screen::displays,
+                    save_anchor: save_anchor.clone(),
+                    dock: Some(dock::Docking::new(recording)),
                 },
             );
             // Only the drawn capsule (its `.hit()` body) takes clicks; the
@@ -853,24 +791,16 @@ impl MeetingCapsules {
             #[cfg(not(target_os = "windows"))]
             handle.set_input(OverlayInput::Regions);
             let (hide, resize, shift) = (handle.clone(), handle.clone(), handle.clone());
-            let show = handle.clone();
-            let copied = handle.clone();
-            let copy_new: CopyNew = Arc::new(move |id: String| {
-                let copied = copied.clone();
-                // The wait for the transcript through the click stays off
-                // the main thread.
-                std::thread::spawn(move || {
-                    let entries = meeting::entries_for_copy(&id);
-                    copied.update(move |capsule, tx| capsule.finish_copy_new(&id, entries, tx));
-                });
-            });
+            let (show, retarget) = (handle.clone(), handle.clone());
             handle.update(move |capsule, _| {
-                capsule.copy_new = Some(copy_new);
                 capsule.hide = Some(Arc::new(move || hide.hide()));
                 capsule.show = Some(Arc::new(move || show.show()));
                 capsule.resize = Some(Arc::new(move |size| resize.resize(size)));
                 capsule.shift = Some(Arc::new(move |corner, dx, dy| {
                     place_capsule(&shift, corner, dx, dy);
+                }));
+                capsule.retarget = Some(Arc::new(move |display| {
+                    place_on(&retarget, display);
                 }));
             });
             handle
@@ -885,7 +815,7 @@ impl MeetingCapsules {
             handle: overlay(
                 app,
                 "Hex meeting recording",
-                recording_window_size(false, None),
+                recording_window_size(None, None),
                 true,
             ),
             model: Arc::default(),
@@ -893,35 +823,37 @@ impl MeetingCapsules {
         let kept = pill.clone();
         let anchors = pill.model.clone();
         pill.handle.update(move |capsule, _| {
-            capsule.save_corner = Arc::new(move |corner| {
-                if let Some((_, at)) = &mut anchors
+            capsule.save_anchor = Arc::new(move |corner, display| {
+                if let Some((_, anchor)) = &mut anchors
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .last_anchor
                 {
-                    *at = corner;
+                    anchor.corner = corner;
+                    anchor.display = display.map(str::to_owned);
                 }
-                save_corner(corner);
+                save_anchor(corner, display);
             });
         });
         panel.update(move |capsule, _| {
             capsule.keep_recording = Some(Arc::new(move || kept.keep_recording()));
         });
+        #[cfg(hex_capture)]
+        let _ = MEETING_CAPSULES.set((panel.clone(), pill.handle.clone()));
         Self {
             panel,
-            handoff: Default::default(),
+            host: Default::default(),
             pill,
             generation: Arc::default(),
-            finishing: None,
         }
     }
 
     /// Shows, updates, or closes a capsule for each controller event.
     pub(crate) fn event(&mut self, event: &ControllerEvent) {
-        let route = self.handoff.route(event);
+        let route = self.host.route(event);
         let inherit = route == offer::Route::Inherit;
         if inherit {
-            self.handoff = Default::default();
+            self.host = offer::Host::Panel;
         } else if route == offer::Route::Close {
             self.close_panel();
         }
@@ -944,7 +876,7 @@ impl MeetingCapsules {
             ControllerEvent::ReminderWithdrawn { occurrence } => {
                 let (occurrence, generation) = (occurrence.clone(), self.generation.clone());
                 self.panel.update(move |capsule, tx| {
-                    if matches!(&capsule.kind, Some(Kind::Reminder { meeting, .. }) if meeting.occurrence() == occurrence)
+                    if matches!(&capsule.state, State::Reminder { meeting, .. } if meeting.occurrence() == occurrence)
                     {
                         generation.fetch_add(1, Ordering::SeqCst);
                         capsule.dismiss(tx);
@@ -971,23 +903,41 @@ impl MeetingCapsules {
                 c.stir(tx);
             }),
             ControllerEvent::RecordingStarted {
-                title, automatic, ..
+                title,
+                automatic,
+                app,
+                application,
+                ..
             } => {
                 if *automatic && !crate::app_settings::meeting_indicator_enabled() {
                     // Nothing else on screen would say a recording began.
                     self.show_panel(
                         Kind::AutoStarted {
                             title: title.clone(),
+                            app: app.clone(),
+                            application: application.clone(),
                         },
                         Some(AUTOMATIC_LABEL),
                     );
                 }
             }
-            ControllerEvent::CallEnded { app, auto_stop } => {
+            ControllerEvent::CallEnded {
+                app,
+                application,
+                stops_at,
+            } => {
                 self.show_panel(
                     Kind::CallEnded {
                         app: app.clone(),
-                        auto_stop: *auto_stop,
+                        application: application.clone(),
+                        stops: stops_at.map(|at| {
+                            (
+                                at,
+                                call_ended::Countdown::new(
+                                    at.saturating_duration_since(Instant::now()),
+                                ),
+                            )
+                        }),
                     },
                     None,
                 );
@@ -1002,27 +952,11 @@ impl MeetingCapsules {
                 });
             }
             ControllerEvent::Finished(manifest) => {
-                let panel = self.finish_meeting(manifest);
-                // Copy new's hint reads the final transcript, off the main
-                // thread.
-                let id = manifest.id.clone();
-                std::thread::spawn(move || {
-                    let entries = match meeting::TranscriptReader::default().read(&id) {
-                        Ok(entries) => entries,
-                        Err(error) => {
-                            tracing::debug!(%error, "could not read the finished transcript");
-                            return;
-                        }
-                    };
-                    let pending = meeting::pending_delta(&id, &entries);
-                    panel.update(move |capsule, _| {
-                        if capsule.meeting_id() == Some(id.as_str()) {
-                            capsule.live.entries = entries;
-                            capsule.live.pending = pending;
-                        }
-                    });
-                });
+                self.finish_meeting(manifest);
             }
+            // Nothing to show: the meeting it would have offered was trashed
+            // as it finished. `advance_handoff` already dismissed the pill.
+            ControllerEvent::Discarded(_) => {}
             ControllerEvent::NotesFinished(manifest) => {
                 let manifest = manifest.clone();
                 let panel = self.handle_for(&manifest.id);
@@ -1033,30 +967,45 @@ impl MeetingCapsules {
             | ControllerEvent::SourceWarning { .. }
             | ControllerEvent::Failed { .. }
             | ControllerEvent::ImportFailed { .. }
+            | ControllerEvent::TranscriptEditFailed { .. }
             | ControllerEvent::Chapters(_) => {}
         }
     }
 
     fn show_panel(&mut self, kind: Kind, timeout: Option<Duration>) {
-        let host = match &kind {
-            Kind::Offer(id, _) => offer::Host::Offered(*id),
-            _ => offer::Host::Panel,
-        };
-        if host.on_pill() != self.handoff.on_pill() {
-            self.close_panel();
+        match &kind {
+            Kind::Offer(id, _) => {
+                if !self.host.offer_on_pill() {
+                    self.clear_finishing();
+                    self.close_panel();
+                }
+                self.host = offer::Host::Offered(*id);
+            }
+            _ => {
+                if self.host.offer_on_pill() {
+                    self.close_panel();
+                } else {
+                    self.clear_finishing();
+                }
+            }
         }
-        self.handoff = host;
         let panel = self.panel_handle().clone();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let reminder = matches!(kind, Kind::Reminder { .. });
-        // The saved corner, and a finished meeting its recording's corner.
-        let corner = panel::show_corner(
-            &kind,
-            true,
-            self.pill.lock().last_anchor.as_ref(),
-            crate::app_settings::meeting_indicator_corner,
-        );
-        place_capsule(&panel, corner, 0.0, 0.0);
+        // The call app whose icon the capsule's icon slot loads.
+        let icon_app = match &kind {
+            Kind::CallEnded { application, .. } | Kind::AutoStarted { application, .. } => {
+                application.clone()
+            }
+            _ => None,
+        };
+        // The saved corner and display, and a finished meeting its
+        // recording's own.
+        let anchor = panel::show_anchor(&kind, self.pill.lock().last_anchor.as_ref(), || Anchor {
+            corner: crate::app_settings::meeting_indicator_corner(),
+            display: crate::app_settings::saved_meeting_indicator_display(),
+        });
+        place_on(&panel, anchor.display.as_deref());
+        place_capsule(&panel, anchor.corner, 0.0, 0.0);
         let presentation = offer_surface::Presentation::for_kind(&kind, false);
         // Only the detected offer reserves space for its wider page. The
         // other Windows panels retain their original, window-sized input.
@@ -1078,85 +1027,49 @@ impl MeetingCapsules {
         let rearm = offer_id
             .is_some()
             .then(|| offer::timer(panel.clone(), self.generation.clone(), generation));
-        panel.update(move |capsule, tx| capsule.show(kind, presentation, corner, rearm, tx));
+        panel.update(move |capsule, tx| capsule.show(kind, presentation, anchor, rearm, tx));
         float_on_xwayland(&panel);
         panel.show();
         if let Some(id) = offer_id {
-            offer_surface::load_icon(panel, id);
+            offer_surface::load_icon(panel.clone(), id);
         }
-        if reminder && let Some(timeout) = timeout {
-            // Recount "Starts in N min" while this reminder may show.
-            let (panel, current) = (self.panel.clone(), self.generation.clone());
-            let until = Instant::now() + timeout;
+        if let Some(bundle) = icon_app {
+            let (panel, current) = (panel.clone(), self.generation.clone());
             std::thread::spawn(move || {
-                while current.load(Ordering::SeqCst) == generation && Instant::now() < until {
-                    std::thread::sleep(REMINDER_TICK);
-                    panel.update(|_, _| {});
+                if let Some(icon) = offer_surface::native_icon_sized(&bundle, call_ended::ICON_SIZE)
+                {
+                    panel.update(move |capsule, _| {
+                        if current.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
+                        if let State::CallEnded { icon: slot, .. }
+                        | State::AutoStarted { icon: slot, .. } = &mut capsule.state
+                        {
+                            *slot = Some(icon);
+                        }
+                    });
                 }
             });
         }
         if let Some(timeout) = timeout {
-            self.timeout(self.panel.clone(), generation, timeout);
+            self.timeout(panel, generation, timeout);
         }
-    }
-
-    /// Closes the capsule shown for `generation` after `timeout`, unless a
-    /// newer one replaced it or the pointer holds a ready panel open.
-    fn timeout(&self, panel: OverlayHandle<Capsule>, generation: u64, timeout: Duration) {
-        let current = self.generation.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(timeout);
-            if current.load(Ordering::SeqCst) == generation {
-                panel.update(move |capsule, _| {
-                    // Checked again when applied: a newer capsule may
-                    // have been shown since.
-                    if current.load(Ordering::SeqCst) != generation {
-                        return;
-                    }
-                    // A ready panel waits for the pointer to leave it.
-                    if capsule.hovered && matches!(capsule.kind, Some(Kind::Ready(_))) {
-                        capsule.expired = true;
-                        return;
-                    }
-                    capsule.close();
-                });
-            }
-        });
-    }
-
-    /// Linux: calls `unshown` with Rune's reason when the offer just shown
-    /// could not open its overlay (GNOME on Wayland has no layer-shell for
-    /// interactive overlays, #1271), unless a newer capsule replaced it.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn when_offer_unshown(&self, unshown: impl FnOnce(String) + Send + 'static) {
-        let (panel, current) = (self.panel_handle().clone(), self.generation.clone());
-        let generation = current.load(Ordering::SeqCst);
-        std::thread::spawn(move || {
-            std::thread::sleep(OFFER_CHECK);
-            if current.load(Ordering::SeqCst) != generation
-                || panel.availability() != rune::Availability::Unavailable
-            {
-                return;
-            }
-            unshown(
-                panel
-                    .failure()
-                    .unwrap_or_else(|| "no reason given".to_owned()),
-            );
-        });
     }
 
     // The capsule hides its own window once its surface has gone, and only
     // while it still shows nothing, so closing then showing stays shown.
     fn close_panel(&mut self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        self.panel_handle()
-            .update(|capsule, tx| capsule.dismiss(tx));
-        self.handoff = Default::default();
+        if self.host.offer_on_pill() {
+            self.pill.handle.update(|capsule, tx| capsule.dismiss(tx));
+            self.host = offer::Host::Panel;
+        } else {
+            self.panel.update(|capsule, tx| capsule.dismiss(tx));
+        }
     }
 
     fn panel_handle(&self) -> &OverlayHandle<Capsule> {
-        if self.handoff.on_pill() {
+        if self.host.offer_on_pill() {
             &self.pill.handle
         } else {
             &self.panel
@@ -1179,29 +1092,15 @@ fn button(
         })
         .build_push(p.k)
         .key(key)
+        // A 32 pt row (the kit's button is 28): 6 pt from the top, the bottom
+        // and the end wall, its corners concentric with the capsule's.
+        .h(CAPSULE.row_h)
+        .radius(CAPSULE.inner(CAPSULE.button_inset))
         // The capsule's body drags; its buttons are buttons.
         .cursor(Cursor::Pointer)
         // The surface answers in the frame of the press.
-        .on_press_tx(move |c: &mut Capsule, tx| {
+        .on_press(move |c: &mut Capsule, tx: &mut Tx| {
             press(c);
-            c.stir(tx);
-        })
-}
-
-static CLOSE: &rune::Icon = &rune_theme_opencode::icons::CLOSE;
-
-/// The ✕ that closes a capsule whose actions have no way to. It only hides
-/// the capsule: nothing is sent to the controller (#996).
-fn dismiss_button(p: Paint) -> El {
-    IconButton::new(CLOSE)
-        .variant(IconButtonVariant::Ghost)
-        .control_size(ControlSize::Large)
-        .label(tr("Close"))
-        .build(p.k)
-        .key("dismiss")
-        .cursor(Cursor::Pointer)
-        .on_press_tx(|c: &mut Capsule, tx| {
-            c.close();
             c.stir(tx);
         })
 }
@@ -1211,8 +1110,25 @@ fn dismiss_button(p: Paint) -> El {
 fn poll(capsule: &mut Capsule, now: f64, tx: &mut Tx) -> bool {
     // The surface first: the field is drawn once a frame, at the width the
     // wall has just reached.
-    let mut changed = capsule.step_stage(now, tx);
+    let staged = capsule.step_stage(now, tx);
+    capsule.dock();
+    let mut changed = staged;
+    changed |= capsule.poll_deadlines(Instant::now(), tx);
     changed |= waveform::poll(capsule, now, tx);
+    changed |= radar::poll(capsule, tx);
+    // Windows: once the surface has landed, a window kept large for a
+    // closing panel can shrink to the pill it now draws. The waveform may
+    // still be moving, so this reads the surface alone.
+    #[cfg(target_os = "windows")]
+    if !staged {
+        capsule.settle_recording_window();
+    }
+    if capsule.stay_over() {
+        capsule.stir(tx);
+        changed = true;
+    } else {
+        capsule.wake_for_stay(tx);
+    }
     if !capsule.throw.gliding() {
         return changed;
     }
@@ -1238,74 +1154,81 @@ fn view_body(capsule: &Capsule, cx: &mut Cx<Capsule>) -> El {
     // Recording and its summary stay dark; offers and reminders follow the host.
     let dark = matches!(
         capsule.drawn(),
-        Some(Kind::Recording(_) | Kind::Finalizing { .. } | Kind::Ready(_))
+        Some(State::Recording { .. } | State::Finalizing { .. } | State::Ready { .. })
     ) || cx.system_dark();
-    let p = Paint::new(dark, cx.env().scale);
+    let p = glass::paint(dark, cx.env().scale);
     if let Some(el) = offer_surface::transition(
         capsule,
-        Paint::new(cx.system_dark(), cx.env().scale),
+        glass::paint(cx.system_dark(), cx.env().scale),
         Paint::new(true, cx.env().scale),
     ) {
         return el;
     }
-    let Some(kind) = capsule.drawn() else {
+    let Some(state) = capsule.drawn() else {
         return row().key("empty");
     };
-    let parts = match kind {
-        Kind::Recording(shown) => return recording(p, capsule, shown),
-        Kind::Finalizing { duration_ms } => return panel::finalizing(p, capsule, *duration_ms),
-        Kind::AutoStarted { title } => (
-            p.danger(),
-            tr("Recording automatically").to_owned(),
-            title.clone(),
-            // Dismissing leaves the recording going; the menu bar still
-            // shows it.
-            vec![
-                button(p, "stop", tr("Stop"), true, |c| {
-                    if c.send(ControllerCommand::Stop) {
-                        c.close();
-                    }
-                }),
-                dismiss_button(p),
-            ],
-        ),
-        Kind::Reminder { meeting, automatic } => {
+    let parts = match state {
+        State::Empty => return row().key("empty"),
+        State::Recording {
+            recording: shown,
+            hovered,
+            stopping,
+            confirming,
+        } => {
+            return recording(
+                p,
+                capsule,
+                shown,
+                panel::Open {
+                    hovered: *hovered,
+                    stopping: *stopping,
+                    confirming: *confirming,
+                },
+            );
+        }
+        State::Finalizing { duration_ms, .. } => {
+            return panel::finalizing(p, capsule, *duration_ms);
+        }
+        State::AutoStarted { title, app, icon } => {
+            return auto_started::view(p, capsule, title, app, icon.as_ref());
+        }
+        State::Reminder { meeting, automatic } => {
             reminder(p, meeting, *automatic, crate::calendar::wall_clock_ms())
         }
-        Kind::Offer(id, candidate) => return offer_surface::view(p, capsule, *id, candidate),
-        Kind::CallEnded { app, auto_stop } => (
-            p.danger(),
-            tr_fill("{} left the call", app),
-            if *auto_stop {
-                tr("Hex stops recording in 30 s unless you keep recording.")
-            } else {
-                tr("Hex is still recording.")
-            }
-            .to_owned(),
-            vec![
-                button(p, "keep-recording", tr("Keep recording"), false, |c| {
-                    if matches!(
-                        c.kind,
-                        Some(Kind::CallEnded {
-                            auto_stop: true,
-                            ..
-                        })
-                    ) {
+        State::Offer { id, candidate, .. } => {
+            return offer_surface::view(p, capsule, *id, candidate);
+        }
+        State::CallEnded { app, stops, icon } => {
+            let now = capsule.surface.clock();
+            let countdown = stops
+                .as_ref()
+                .map(|(at, countdown)| (countdown, at.saturating_duration_since(now)));
+            return call_ended::view(
+                p,
+                capsule,
+                call_ended::Content {
+                    app,
+                    icon: icon.as_ref(),
+                    countdown,
+                },
+                cx.is_reduced_motion(),
+                |c| {
+                    if matches!(c.state, State::CallEnded { stops: Some(_), .. }) {
                         c.send(ControllerCommand::KeepRecording);
                     }
                     if let Some(keep_recording) = &c.keep_recording {
                         keep_recording();
                     }
                     c.close();
-                }),
-                button(p, "stop-meeting", tr("Stop & transcribe"), true, |c| {
+                },
+                |c| {
                     if c.send(ControllerCommand::Stop) {
                         c.close();
                     }
-                }),
-            ],
-        ),
-        Kind::Ready(manifest) => return ready(p, capsule, manifest),
+                },
+            );
+        }
+        State::Ready { manifest, .. } => return ready(p, capsule, manifest),
     };
     pill(p, capsule, parts)
 }
@@ -1316,6 +1239,7 @@ fn panel_width(kind: &Kind) -> f32 {
     match kind {
         Kind::Reminder { .. } => REMINDER_PANEL_WIDTH,
         Kind::CallEnded { .. } => CALL_ENDED_PANEL_WIDTH,
+        Kind::AutoStarted { .. } => AUTO_STARTED_PANEL_WIDTH,
         _ => MEETING_PANEL_WIDTH,
     }
 }
@@ -1348,7 +1272,7 @@ fn reminder(
     let has_link = meeting.link.is_some();
     let send_meeting = |command: fn(CalendarMeeting) -> ControllerCommand| {
         move |c: &mut Capsule| {
-            let Some(Kind::Reminder { meeting, .. }) = &c.kind else {
+            let State::Reminder { meeting, .. } = &c.state else {
                 return;
             };
             let command = command(meeting.clone());
@@ -1416,9 +1340,9 @@ fn reminder(
     (p.accent(), meeting.display_title(), subtitle, actions)
 }
 
-/// The panel capsule (reminder, offer, call ended): status dot, two
-/// truncated lines, and its actions, in a rounded rectangle. It drags to
-/// another corner like the recording capsule.
+/// The panel capsule (reminder): status dot, two truncated lines, and its
+/// actions, in a rounded rectangle. It drags to another corner like the
+/// recording capsule.
 fn pill(
     p: Paint,
     capsule: &Capsule,
@@ -1435,15 +1359,15 @@ fn pill(
         .key("capsule")
         .w_full()
         .h_full()
-        .px(4.0)
-        .py(4.0)
+        .px(CAPSULE_INSET)
+        .py(CAPSULE_INSET)
         .child(presence::anchored(capsule, body))
 }
 
 /// The panel capsule's corners, concentric with its buttons' (`radius.md`)
 /// across the [`ACTIONS_INSET`] between them and the edge.
-fn panel_radius(p: Paint) -> f32 {
-    p.k.radius.md + ACTIONS_INSET
+fn panel_radius(_: Paint) -> f32 {
+    CAPSULE.radius
 }
 
 /// The panel capsule's body: its dot and two truncated lines in a rounded
@@ -1452,40 +1376,41 @@ fn pill_body(p: Paint, dot: El, title: &str, subtitle: &str) -> El {
     let c = &p.k.c;
     // A status named by its title, announced when the capsule's title
     // changes; the subtitle stays readable inside it.
-    row()
+    let body = row()
         .key("pill")
         .role("status")
         .label(title)
         .h_full()
         .gap(12.0)
-        .pl(16.0)
+        .pl(CAPSULE.text_rail())
         .pr(ACTIONS_INSET)
         .center_y()
-        .radius(panel_radius(p))
-        .fill(c.bg_base)
-        .border(p.hair, c.border_base)
-        .child(dot)
-        .child(
-            col()
-                .key("lines")
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    text(title.to_owned())
-                        .key("title")
-                        .truncate()
-                        .font(p.k.ty.ui_medium)
-                        .color(p.text())
-                        .a11y_hidden(),
-                )
-                .children((!subtitle.is_empty()).then(|| {
-                    text(subtitle.to_owned())
-                        .key("subtitle")
-                        .truncate()
-                        .font(p.k.ty.small)
-                        .color(p.faint())
-                })),
-        )
+        .radius(panel_radius(p));
+    glass::dress(body, glass::Lift::Pill, |body| {
+        body.fill(c.bg_base).border(p.hair, c.border_base)
+    })
+    .child(dot)
+    .child(
+        col()
+            .key("lines")
+            .grow(1.0)
+            .min_w(0.0)
+            .child(
+                text(title.to_owned())
+                    .key("title")
+                    .truncate()
+                    .font(p.k.ty.ui_medium)
+                    .color(p.text())
+                    .a11y_hidden(),
+            )
+            .children((!subtitle.is_empty()).then(|| {
+                text(subtitle.to_owned())
+                    .key("subtitle")
+                    .truncate()
+                    .font(p.k.ty.small)
+                    .color(p.faint())
+            })),
+    )
 }
 
 #[cfg(test)]
@@ -1495,7 +1420,8 @@ mod tests {
     use rune::text::TextSystem;
     use rune::{Env, Runtime};
 
-    use super::panel::shell_word;
+    use super::panel::{command_for_path, shell_word};
+    use super::placement::corner_placement;
     use super::throw::nearest_corner;
     use super::*;
     use crate::meeting::detection::MeetingSource;
@@ -1503,6 +1429,7 @@ mod tests {
     type Chosen = Arc<Mutex<Vec<MeetingProviderChoice>>>;
 
     const PANEL: (f32, f32) = (MEETING_PANEL_WIDTH, MEETING_PANEL_HEIGHT);
+    const AUTO: (f32, f32) = (AUTO_STARTED_PANEL_WIDTH, MEETING_PANEL_HEIGHT);
     const MENU: (f32, f32) = (MEETING_MENU_WIDTH, MEETING_PANEL_HEIGHT);
     const RECORDING: (f32, f32) = RECORDING_WINDOW;
     const REMINDER: (f32, f32) = (REMINDER_PANEL_WIDTH, MEETING_PANEL_HEIGHT);
@@ -1541,11 +1468,12 @@ mod tests {
             site: None,
             application_name: Some("Slack".into()),
             call: None,
+            web_app: None,
         }
     }
 
     fn offer(candidate: MeetingCandidate) -> Kind {
-        Kind::Offer(OfferId::at(Instant::now()), candidate)
+        Kind::Offer(OfferId::next(), candidate)
     }
 
     fn bare_browser() -> MeetingCandidate {
@@ -1558,10 +1486,11 @@ mod tests {
             site: None,
             application_name: Some("Brave Browser".into()),
             call: None,
+            web_app: None,
         }
     }
 
-    fn runtime(
+    pub(super) fn runtime(
         kind: Kind,
         more_open: bool,
         dark: bool,
@@ -1578,32 +1507,35 @@ mod tests {
             size
         };
         let capsule = Capsule {
-            kind: Some(kind),
-            more_open,
-            rearm_offer: None,
+            state: State::from_kind(kind, more_open, None),
             presentation,
             stage: Default::default(),
             surface: presence::Surface::shown(),
             live: Live::default(),
+            radar: Default::default(),
             waveform: None,
+            deadlines: Default::default(),
             commands,
             hide: None,
             show: None,
             keep_recording: None,
+            open_meeting: None,
             resize: None,
+            #[cfg(target_os = "windows")]
+            recording_window: Default::default(),
             choose: Arc::new(move |choice| saved.lock().unwrap().push(choice)),
-            hovered: false,
-            stopping: false,
-            expired: false,
             corner: MeetingIndicatorCorner::TopRight,
+            display: None,
             shift: None,
+            retarget: None,
             throw: throw::Throw::default(),
             reduced: Cell::new(false),
             scale: Cell::new(1.0),
             // No screen: a release lands back in the corner it started in.
             screen: |_| None,
-            save_corner: Arc::new(|_| {}),
-            copy_new: None,
+            displays: |_| None,
+            save_anchor: Arc::new(|_, _| {}),
+            dock: None,
         };
         let env = Env {
             system_dark: dark,
@@ -1722,9 +1654,9 @@ mod tests {
         // before Rune gets to the first offer's timeout update.
         current.fetch_add(1, Ordering::SeqCst);
         rt.update(|c, _| {
-            c.kind = Some(offer(slack_huddle()));
-            c.more_open = false;
-            c.presentation = offer_surface::Presentation::for_kind(c.kind.as_ref().unwrap(), false);
+            let next = offer(slack_huddle());
+            c.presentation = offer_surface::Presentation::for_kind(&next, false);
+            c.state = State::from_kind(next, false, None);
         });
         rt.set_viewport(PANEL, 2.0);
         rt.update(queued);
@@ -1741,7 +1673,7 @@ mod tests {
         rt.update(|c, _| c.expire_offer());
         rt.frame(0.0);
         // Closed at once; what it showed leaves over the next frames.
-        assert!(rt.state.kind.is_none());
+        assert!(!rt.state.is_shown());
         for _ in 0..40 {
             rt.frame(1.0 / 60.0);
         }
@@ -1790,7 +1722,7 @@ mod tests {
                 ));
                 rt.update(|c, _| first_timeout(c));
             }
-            assert!(rt.state.kind.is_none());
+            assert!(!rt.state.is_shown());
             assert!(commands.try_recv().is_err());
         }
     }
@@ -1814,7 +1746,7 @@ mod tests {
     }
 
     #[test]
-    fn an_automatic_recording_says_so_at_first() {
+    fn an_automatic_recording_says_so_in_the_open_panel_at_first() {
         let recording = |started| {
             Kind::Recording(Recording {
                 id: "m".into(),
@@ -1825,10 +1757,13 @@ mod tests {
             })
         };
         let (mut rt, _, _) = runtime(recording(Instant::now()), false, true, RECORDING);
-        assert!(texts(&rt).contains(&"Started automatically".to_string()));
-        // Open, it says so under the header.
+        // At rest the pill is the meter and the time: no line it would cut.
+        assert!(rt.find("notice").is_none());
+        assert!(!texts(&rt).iter().any(|text| text.contains("automatically")));
+        // Open, it says so under the header, where it fits.
         open_recording(&mut rt);
         assert!(rt.find("notice-line").is_some());
+        assert!(texts(&rt).contains(&"Started automatically".to_string()));
         let earlier = Instant::now() - AUTOMATIC_LABEL - Duration::from_secs(1);
         let (rt, _, _) = runtime(recording(earlier), false, true, RECORDING);
         assert!(!texts(&rt).iter().any(|text| text.contains("automatically")));
@@ -1847,6 +1782,8 @@ mod tests {
             "{:?}",
             texts(&rt)
         );
+        // The warning stays on the resting pill, beside the meter.
+        assert!(rt.find("notice-lane").is_some());
     }
 
     #[test]
@@ -1864,7 +1801,7 @@ mod tests {
             commands.try_recv(),
             Ok(ControllerCommand::RecordMeeting { meeting, join: true }) if meeting.id == "design-sync"
         ));
-        assert!(rt.state.kind.is_none());
+        assert!(!rt.state.is_shown());
     }
 
     #[test]
@@ -1887,7 +1824,7 @@ mod tests {
             commands.try_recv(),
             Ok(ControllerCommand::DismissReminder(meeting)) if meeting.id == "design-sync"
         ));
-        assert!(rt.state.kind.is_none());
+        assert!(!rt.state.is_shown());
     }
 
     #[test]
@@ -1948,14 +1885,15 @@ mod tests {
         })
     }
 
-    fn call() -> Vec<TranscriptEntry> {
+    pub(super) fn call() -> Arc<[TranscriptEntry]> {
         let entry = |source, start_ms, text: &str| TranscriptEntry {
             source,
             start_ms,
             end_ms: start_ms + 2_000,
             text: text.into(),
+            speaker: None,
         };
-        vec![
+        Arc::from([
             entry(
                 meeting::MeetingSource::System,
                 0,
@@ -1967,48 +1905,20 @@ mod tests {
                 "Two thirty works.",
             ),
             entry(meeting::MeetingSource::System, 6_000, "Then let's ship it."),
-        ]
+        ])
     }
-
-    /// The meeting paste cursor follows one meeting at a time, so the tests
-    /// that copy take turns with it.
-    static PASTE_CURSOR: Mutex<()> = Mutex::new(());
 
     #[test]
     fn the_recording_capsule_copies_the_in_call_transcript() {
-        let _cursor = PASTE_CURSOR
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let id = "capsule-copy-test";
         let (mut rt, _, _) = runtime(live_recording(id), false, true, RECORDING);
         open_recording(&mut rt);
-        // Nothing transcribed yet: both copies are unavailable.
-        assert!(texts(&rt).contains(&"Copy new".to_string()));
-        assert!(texts(&rt).contains(&"No speech yet".to_string()));
-        tap(&mut rt, "copy-new");
+        // Nothing transcribed yet: Copy all is unavailable.
         tap(&mut rt, "copy-all");
         assert!(rt.copy_request.is_none());
 
-        rt.update(|capsule, _| {
-            capsule.live.entries = call();
-            capsule.live.pending = meeting::pending_delta(id, &call());
-        });
+        rt.update(|capsule, _| capsule.live.entries = call());
         rt.frame(1.0 / 60.0);
-        assert!(texts(&rt).contains(&"8 sec new".to_string()));
-        tap(&mut rt, "copy-new");
-        assert_eq!(
-            rt.copy_request.take().as_deref(),
-            Some(
-                "Them: Kickoff is at two thirty.\n\nYou: Two thirty works.\n\nThem: Then let's ship it."
-            )
-        );
-        assert!(texts(&rt).contains(&"Copied".to_string()));
-        // What was copied is not new again, here or for Option-Control-V.
-        assert_eq!(meeting::pending_delta(id, &call()).turns, 0);
-        rt.update(|capsule, _| capsule.live.copied = None);
-        rt.frame(1.0 / 60.0);
-        assert!(texts(&rt).contains(&"Up to date".to_string()));
-
         tap(&mut rt, "copy-all");
         let all = rt.copy_request.take().unwrap();
         assert!(
@@ -2016,61 +1926,7 @@ mod tests {
             "{}",
             &*all
         );
-    }
-
-    #[test]
-    fn copy_new_copies_the_transcript_read_through_the_click() {
-        let _cursor = PASTE_CURSOR
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let id = "capsule-copy-through-click";
-        let (mut rt, _, _) = runtime(live_recording(id), false, true, RECORDING);
-        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
-        let record = asked.clone();
-        open_recording(&mut rt);
-        rt.update(move |capsule, _| {
-            capsule.copy_new = Some(Arc::new(move |id| record.lock().unwrap().push(id)));
-        });
-        rt.frame(1.0 / 60.0);
-        // The ticker has shown nothing yet, but the call may hold speech.
-        tap(&mut rt, "copy-new");
-        assert_eq!(*asked.lock().unwrap(), [id]);
-        assert!(texts(&rt).contains(&"Transcribing…".to_string()));
-        assert!(rt.copy_request.is_none());
-        tap(&mut rt, "copy-new");
-        assert_eq!(asked.lock().unwrap().len(), 1, "one copy at a time");
-
-        rt.update(move |capsule, tx| capsule.finish_copy_new(id, Ok(call()), tx));
-        rt.frame(1.0 / 60.0);
-        assert_eq!(
-            rt.copy_request.take().as_deref(),
-            Some(
-                "Them: Kickoff is at two thirty.\n\nYou: Two thirty works.\n\nThem: Then let's ship it."
-            )
-        );
         assert!(texts(&rt).contains(&"Copied".to_string()));
-        assert_eq!(meeting::pending_delta(id, &call()).turns, 0);
-
-        // A copy still running when the next recording shows: its late reply
-        // neither copies nor ends the new recording's copy.
-        let next = "capsule-copy-through-click-next";
-        tap(&mut rt, "copy-new");
-        rt.update(move |capsule, _| {
-            capsule.kind = Some(live_recording(next));
-            capsule.live = Live::default();
-        });
-        rt.frame(1.0 / 60.0);
-        tap(&mut rt, "copy-new");
-        assert_eq!(*asked.lock().unwrap(), [id, id, next]);
-        rt.update(move |capsule, tx| capsule.finish_copy_new(id, Ok(call()), tx));
-        rt.frame(1.0 / 60.0);
-        assert!(rt.copy_request.is_none());
-        assert!(rt.state.live.copying);
-        assert!(texts(&rt).contains(&"Transcribing…".to_string()));
-        rt.update(move |capsule, tx| capsule.finish_copy_new(next, Ok(call()), tx));
-        rt.frame(1.0 / 60.0);
-        assert!(rt.copy_request.take().is_some());
-        assert!(!rt.state.live.copying);
     }
 
     fn open_recording(rt: &mut Runtime<Capsule>) {
@@ -2090,7 +1946,7 @@ mod tests {
         let (mut rt, _, _) = runtime(live_recording("finalizing-size"), false, true, RECORDING);
         rt.update(|capsule, _| capsule.capture_stopped());
         rt.update(|capsule, _| {
-            assert!(matches!(capsule.kind, Some(Kind::Finalizing { .. })));
+            assert!(matches!(capsule.state, State::Finalizing { .. }));
             assert_eq!(capsule.window_size(), finalizing_window_size());
         });
     }
@@ -2098,16 +1954,10 @@ mod tests {
     #[test]
     fn the_recording_capsule_rests_compact_and_opens_under_the_pointer() {
         let (mut rt, _, _) = runtime(live_recording("capsule-hover"), false, true, RECORDING);
-        rt.update(|capsule, _| {
-            capsule.live.entries = call();
-            capsule.live.pending = meeting::PendingDelta {
-                turns: 2,
-                span_ms: 4 * 60_000 + 59_000,
-            };
-        });
+        rt.update(|capsule, _| capsule.live.entries = call());
         landed(&mut rt);
         // At rest, the meter and time, no actions.
-        assert!(rt.find("copy-new").is_none());
+        assert!(rt.find("copy-prompt").is_none());
         assert!(rt.find("stop").is_none());
         assert_eq!(texts(&rt), ["04:18"]);
         let (x, _) = rt.find("pill").unwrap();
@@ -2117,18 +1967,17 @@ mod tests {
         );
 
         open_recording(&mut rt);
-        assert!(rt.state.hovered);
-        assert!(rt.find("copy-new").is_some());
-        assert!(texts(&rt).contains(&"4 min new".to_string()));
+        assert!(rt.state.hovered());
+        assert!(rt.find("copy-prompt").is_some());
         // Moving onto a button inside the pill keeps it open.
         let (x, y) = rt.find("stop").unwrap();
         rt.pointer_move(x, y);
         rt.frame(0.0);
-        assert!(rt.state.hovered);
+        assert!(rt.state.hovered());
 
         rt.pointer_leave();
         rt.frame(0.0);
-        assert!(!rt.state.hovered);
+        assert!(!rt.state.hovered());
     }
 
     #[test]
@@ -2141,7 +1990,7 @@ mod tests {
             capsule.shift = Some(Arc::new(move |corner, dx, dy| {
                 record.lock().unwrap().push((corner, dx, dy));
             }));
-            capsule.save_corner = Arc::new(move |corner| save.lock().unwrap().push(corner));
+            capsule.save_anchor = Arc::new(move |corner, _| save.lock().unwrap().push(corner));
         });
         rt.frame(0.0);
         let (x, y) = rt.find("pill").unwrap();
@@ -2164,6 +2013,80 @@ mod tests {
         assert!(saved.lock().unwrap().is_empty());
     }
 
+    /// Two displays in one point space: the 1512 × 982 primary laptop, and
+    /// the 1920 × 1080 monitor to its right, the pointer's (so listed first).
+    fn two_displays() -> Vec<screen::Display> {
+        let display = |id: &str, x: f32, size: (f32, f32), primary: bool| screen::Display {
+            target: if primary {
+                rune::DisplayTarget::Primary
+            } else {
+                rune::DisplayTarget::Native(rune::NativeDisplayId::Windows(7))
+            },
+            id: id.to_owned(),
+            frame: (x, 0.0, size.0, size.1),
+            origin: (x, 0.0),
+            size,
+            scale: 1.0,
+            primary,
+        };
+        vec![
+            display("monitor", 1512.0, (1920.0, 1080.0), false),
+            display("laptop", 0.0, (1512.0, 982.0), true),
+        ]
+    }
+
+    #[test]
+    fn a_release_lands_on_the_pointer_s_display() {
+        type Moves = Arc<Mutex<Vec<(MeetingIndicatorCorner, f32, f32)>>>;
+        type Anchors = Arc<Mutex<Vec<(MeetingIndicatorCorner, Option<String>)>>>;
+        type Targets = Arc<Mutex<Vec<Option<String>>>>;
+        let (mut rt, _, _) = runtime(live_recording("capsule-displays"), false, true, RECORDING);
+        let (moves, anchors, targets): (Moves, Anchors, Targets) = Default::default();
+        let (record, save, target) = (moves.clone(), anchors.clone(), targets.clone());
+        rt.update(move |capsule, _| {
+            capsule.shift = Some(Arc::new(move |corner, dx, dy| {
+                record.lock().unwrap().push((corner, dx, dy));
+            }));
+            capsule.retarget = Some(Arc::new(move |display| {
+                target.lock().unwrap().push(display.map(str::to_owned));
+            }));
+            capsule.save_anchor = Arc::new(move |corner, display| {
+                save.lock()
+                    .unwrap()
+                    .push((corner, display.map(str::to_owned)));
+            });
+            capsule.screen = |_| Some((1512.0, 982.0));
+            capsule.displays = |_| {
+                Some(screen::Displays {
+                    all: two_displays(),
+                    pointer: true,
+                })
+            };
+        });
+        rt.frame(0.0);
+        let (x, y) = rt.find("pill").unwrap();
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 500.0, y);
+        rt.frame(0.0);
+        rt.pointer_up(x + 500.0, y);
+        rt.frame(0.0);
+        // It jumped onto the monitor, into that display's nearest corner,
+        // and saved both.
+        assert_eq!(
+            targets.lock().unwrap().last(),
+            Some(&Some("monitor".to_owned()))
+        );
+        assert_eq!(
+            moves.lock().unwrap().last(),
+            Some(&(MeetingIndicatorCorner::TopLeft, 0.0, 0.0))
+        );
+        assert_eq!(
+            anchors.lock().unwrap().last(),
+            Some(&(MeetingIndicatorCorner::TopLeft, Some("monitor".to_owned())))
+        );
+    }
+
     #[test]
     fn a_cancelled_capsule_drag_returns_to_its_corner_without_saving() {
         type Moves = Arc<Mutex<Vec<(MeetingIndicatorCorner, f32, f32)>>>;
@@ -2174,7 +2097,7 @@ mod tests {
             capsule.shift = Some(Arc::new(move |corner, dx, dy| {
                 record.lock().unwrap().push((corner, dx, dy));
             }));
-            capsule.save_corner = Arc::new(move |corner| save.lock().unwrap().push(corner));
+            capsule.save_anchor = Arc::new(move |corner, _| save.lock().unwrap().push(corner));
         });
         rt.frame(0.0);
         let (x, y) = rt.find("pill").unwrap();
@@ -2283,7 +2206,9 @@ mod tests {
             }));
         });
         rt.frame(0.0);
-        let (x, y) = rt.find("meta").unwrap();
+        // The panel's own margin, clear of its link and copies.
+        let [px, py, _, _] = laid_out(&rt, "pill");
+        let (x, y) = (px + 2.0, py + 2.0);
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);
         rt.pointer_move(x - 20.0, y + 30.0);
@@ -2300,13 +2225,23 @@ mod tests {
             Some(&(MeetingIndicatorCorner::TopRight, 0.0, 0.0))
         );
         // The drag pressed nothing.
-        assert!(rt.state.kind.is_some());
+        assert!(rt.state.is_shown());
     }
 
     fn call_ended() -> Kind {
         Kind::CallEnded {
             app: MeetingSource::Teams.label().into(),
-            auto_stop: false,
+            application: None,
+            stops: None,
+        }
+    }
+
+    fn call_ended_countdown(left: u64) -> Kind {
+        let left = Duration::from_secs(left);
+        Kind::CallEnded {
+            app: MeetingSource::Teams.label().into(),
+            application: None,
+            stops: Some((Instant::now() + left, call_ended::Countdown::new(left))),
         }
     }
 
@@ -2357,14 +2292,13 @@ mod tests {
     fn auto_started() -> Kind {
         Kind::AutoStarted {
             title: "Slack Huddle call — 2:30 PM".into(),
+            app: MeetingSource::SlackHuddle.label().into(),
+            application: None,
         }
     }
 
     #[test]
     fn the_ready_panel_copies_the_finished_meeting() {
-        let _cursor = PASTE_CURSOR
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let kind = ready_summarized();
         let size = ready_size_of(&kind);
         let (mut rt, commands, _) = runtime(kind, false, true, size);
@@ -2372,27 +2306,17 @@ mod tests {
         for expected in [
             "Lantern design sync",
             "08:56",
-            "Copy all",
+            "Copy transcript",
             "Copy agent prompt",
         ] {
             assert!(shown.contains(&expected.to_string()), "{shown:?}");
         }
-        assert!(shown.iter().any(|text| text.starts_with("March 26")));
-        // The transcript reads after the panel shows; until then Copy new
-        // has nothing to say.
-        tap(&mut rt, "copy-new");
-        assert!(rt.copy_request.is_none());
-
-        rt.update(|capsule, _| {
-            capsule.live.entries = call();
-            capsule.live.pending = meeting::pending_delta("ready-snap", &call());
-        });
-        rt.frame(1.0 / 60.0);
-        assert!(texts(&rt).contains(&"8 sec new".to_string()));
-        tap(&mut rt, "copy-new");
-        assert!(rt.copy_request.take().unwrap().starts_with("Them: Kickoff"));
-        assert_eq!(meeting::pending_delta("ready-snap", &call()).turns, 0);
-
+        let (_, prompt_y) = rt.find("copy-prompt").unwrap();
+        let (_, transcript_y) = rt.find("copy-all").unwrap();
+        assert!(
+            prompt_y < transcript_y,
+            "Copy agent prompt should sit above Copy transcript"
+        );
         tap(&mut rt, "copy-prompt");
         let prompt = rt.copy_request.take().unwrap();
         assert!(
@@ -2400,36 +2324,58 @@ mod tests {
             "{}",
             &*prompt
         );
+        assert!(
+            prompt.contains("meetings search --meeting ready-snap"),
+            "{}",
+            &*prompt
+        );
         assert!(commands.try_recv().is_err());
-        assert!(rt.state.kind.is_some());
+        assert!(rt.state.is_shown());
     }
 
     #[test]
     fn summary_inherits_the_recordings_outer_anchor_without_the_drag_lab() {
         use MeetingIndicatorCorner::{BottomLeft, TopRight};
-        let anchor = ("ready-snap".to_owned(), BottomLeft);
+        let anchor = (
+            "ready-snap".to_owned(),
+            Anchor {
+                corner: BottomLeft,
+                display: None,
+            },
+        );
         let kind = ready_summarized();
-        let corner = panel::show_corner(&kind, false, Some(&anchor), || TopRight);
-        assert_eq!(corner, BottomLeft);
+        let saved = || Anchor {
+            corner: TopRight,
+            display: None,
+        };
         assert_eq!(
-            panel::show_corner(&call_ended(), false, Some(&anchor), || BottomLeft),
+            panel::show_anchor(&kind, Some(&anchor), saved).corner,
+            BottomLeft
+        );
+        assert_eq!(
+            panel::show_anchor(&call_ended(), Some(&anchor), saved).corner,
             TopRight
         );
         let (mut live, _, _) = runtime(live_recording("ready-snap"), false, false, RECORDING);
         live.update(|c, tx| {
-            if let Some(Kind::Recording(shown)) = &mut c.kind {
+            if let State::Recording {
+                recording: shown,
+                hovered,
+                ..
+            } = &mut c.state
+            {
                 shown.started = Instant::now() - Duration::from_secs(536);
+                *hovered = true;
             }
             c.live.entries = call();
             c.corner = BottomLeft;
-            c.hovered = true;
             fixture_scope(c);
             tx.instant();
         });
         let size = ready_size_of(&kind);
         let (mut ready, commands, _) = runtime(kind, false, false, size);
         ready.update(move |c, tx| {
-            c.corner = corner;
+            c.corner = BottomLeft;
             c.live.entries = call();
             tx.instant();
         });
@@ -2453,7 +2399,7 @@ mod tests {
         let (x, y) = ready.find("dismiss").unwrap();
         ready.pointer_move(x, y);
         ready.frame(0.0);
-        assert!(ready.state.hovered);
+        assert!(ready.state.hovered());
         if let Some(dir) = std::env::var_os("HEX_SUMMARY_SNAPS") {
             let dir = std::path::PathBuf::from(dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -2462,31 +2408,128 @@ mod tests {
                 ("recording", &mut live, RECORDING),
                 ("summary", &mut ready, size),
             ] {
-                rt.transparent = true;
+                rt.set_transparent(true);
                 let (w, h, pixels) = render(&gpu, rt, size);
                 rune::render::write_png(&dir.join(format!("{name}.png")), w, h, &pixels).unwrap();
             }
         }
         tap(&mut ready, "dismiss");
-        assert!(ready.state.kind.is_none());
+        assert!(!ready.state.is_shown());
         assert!(ready.copy_request.is_none() && commands.try_recv().is_err());
         let Kind::Ready(notes) = ready_summarized() else {
             unreachable!()
         };
         ready.update(move |c, _| c.refresh_ready(notes));
-        assert!(ready.state.kind.is_none());
+        assert!(!ready.state.is_shown());
+    }
+
+    /// Gives a shown ready panel a stay that ends almost at once.
+    fn nearly_over(capsule: &mut Capsule) {
+        if let State::Ready { stay, .. } = &mut capsule.state {
+            *stay = stay::Stay::new(Duration::from_millis(5));
+        }
     }
 
     #[test]
-    fn a_ready_panel_whose_time_ran_out_closes_when_the_pointer_leaves() {
+    fn a_ready_panels_stay_holds_under_the_pointer_and_runs_out_after_it_leaves() {
         let (mut rt, _, _) = runtime(ready_transcript(), false, true, ready_size());
         rt.update(|capsule, _| {
+            nearly_over(capsule);
             capsule.set_hovered(true);
-            capsule.expired = true;
+            std::thread::sleep(Duration::from_millis(20));
+            // Held: the timer firing under the pointer closes nothing, and
+            // neither does the frame hook.
+            capsule.expire_panel();
+            assert!(!capsule.stay_over());
         });
-        assert!(rt.state.kind.is_some());
-        rt.update(|capsule, _| capsule.set_hovered(false));
-        assert!(rt.state.kind.is_none());
+        assert!(rt.state.is_shown());
+        rt.update(|capsule, _| {
+            capsule.set_hovered(false);
+            // It runs on from where it was held, not from the start.
+            assert!(capsule.is_shown());
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(capsule.stay_over());
+        });
+        assert!(!rt.state.is_shown());
+    }
+
+    #[test]
+    fn an_early_stay_wake_rearms_and_later_dismisses_the_ready_panel() {
+        let (mut rt, _, _) = runtime(ready_transcript(), false, true, ready_size());
+        rt.poll = Some(poll);
+        settle_stage(&mut rt);
+        rt.settle_all();
+        rt.update(|capsule, tx| {
+            if let State::Ready { stay, .. } = &mut capsule.state {
+                *stay = stay::Stay::new(Duration::from_secs(5));
+            }
+            capsule.wake_for_stay(tx);
+        });
+        // An early frame wake lands before the stay reaches zero: the panel
+        // stays shown and re-arms a wake for what is left.
+        rt.frame(1.0);
+        assert!(rt.state.is_shown());
+        assert!(
+            rt.wake_deadline().is_some(),
+            "early wake must re-arm until the stay expires"
+        );
+        // Once the stay has elapsed, the next frame wake dismisses the panel.
+        rt.update(|capsule, _| {
+            if let State::Ready { stay, .. } = &mut capsule.state {
+                *stay = stay::Stay::new(Duration::from_millis(10));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(25));
+        rt.frame(1.055);
+        assert!(!rt.state.is_shown());
+    }
+
+    #[test]
+    fn published_after_stop_clears_stopping_and_preserves_hover() {
+        let (mut rt, _, _) = runtime(live_recording("m"), false, true, RECORDING);
+        let Kind::Ready(manifest) = ready_transcript() else {
+            unreachable!()
+        };
+        rt.update(move |c, _| {
+            c.set_hovered(true);
+            c.mark_stopping();
+            assert!(c.stopping() && c.open());
+            c.capture_stopped();
+            assert!(!c.stopping() && !c.open() && c.hovered());
+            c.published(manifest);
+            assert!(matches!(
+                c.state,
+                State::Ready {
+                    hover: ReadyHover::Hovered,
+                    ..
+                }
+            ));
+            assert!(!c.stopping() && !c.open());
+            nearly_over(c);
+            c.expire_panel();
+            assert!(c.is_shown());
+            c.set_hovered(false);
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(c.stay_over() && !c.is_shown());
+        });
+    }
+
+    #[test]
+    fn closing_an_expired_offer_drops_its_choices_and_timer() {
+        let (mut rt, _, _) = runtime(offer(slack_huddle()), false, true, PANEL);
+        let (arm, armed) = mpsc::channel();
+        rt.state.set_offer_timer(Some(Box::new(move |delay, fire| {
+            arm.send((delay, fire)).unwrap()
+        })));
+        let (_, first_timeout) = armed.try_recv().unwrap();
+        rt.update(|c, _| {
+            c.set_more_open(true);
+            first_timeout(c);
+            c.close();
+            assert!(!c.is_shown() && !c.more_open());
+            c.set_more_open(false);
+        });
+        assert!(armed.try_recv().is_err(), "closed offer never rearms");
     }
 
     #[test]
@@ -2498,12 +2541,13 @@ mod tests {
              Catch up on what was said since this prompt (the first turn may repeat):\n  \
              hex meetings show 2026-11-10-1430 --from 04:18 --md\n\n\
              Find a topic, then read around the time it came up:\n  \
-             hex meetings search \"<words>\"\n  \
+             hex meetings search --meeting 2026-11-10-1430 \"<words>\"\n  \
              hex meetings show 2026-11-10-1430 --from <mm:ss> --to <mm:ss> --md\n"
         );
         let finished = agent_prompt("hex", "m", "Design sync", None);
         assert!(finished.starts_with("Use my Hex meeting \"Design sync\" as context.\n\n"));
         assert!(finished.contains("  hex meetings show m --md\n"));
+        assert!(finished.contains("  hex meetings search --meeting m \"<words>\"\n"));
         assert!(!finished.contains("--from 0"));
     }
 
@@ -2518,30 +2562,22 @@ mod tests {
             "'/Users/alex/Hex Builds/hex'"
         );
         assert_eq!(shell_word("it's"), r"'it'\''s'");
-    }
-
-    #[test]
-    fn copy_new_says_how_much_is_new() {
-        let (mut rt, _, _) = runtime(live_recording("hint"), false, true, RECORDING);
-        open_recording(&mut rt);
-        for (span_ms, expected) in [
-            (400, "1 sec new"),
-            (1_000, "1 sec new"),
-            (59_999, "59 sec new"),
-            (60_000, "1 min new"),
-            (61 * 60_000, "61 min new"),
-        ] {
-            rt.update(move |capsule, _| {
-                capsule.live.entries = call();
-                capsule.live.pending = meeting::PendingDelta { turns: 1, span_ms };
-            });
-            rt.frame(1.0 / 60.0);
-            assert!(
-                texts(&rt).contains(&expected.to_string()),
-                "{span_ms}: {:?}",
-                texts(&rt)
-            );
-        }
+        assert_eq!(
+            command_for_path("/Users/alex/Hex Builds/hex", false),
+            "'/Users/alex/Hex Builds/hex'"
+        );
+        assert_eq!(
+            command_for_path(r"C:\Users\alex\AppData\Roaming\hex\hex.exe", true),
+            r"C:\Users\alex\AppData\Roaming\hex\hex.exe"
+        );
+        assert_eq!(
+            command_for_path(r"C:\Program Files\Hex\hex.exe", true),
+            r"& 'C:\Program Files\Hex\hex.exe'"
+        );
+        assert_eq!(
+            command_for_path(r"C:\Users\O'Brien\Hex\hex.exe", true),
+            r"& 'C:\Users\O''Brien\Hex\hex.exe'"
+        );
     }
 
     #[test]
@@ -2550,8 +2586,11 @@ mod tests {
         rt.update(|capsule, _| capsule.corner = MeetingIndicatorCorner::BottomRight);
         open_recording(&mut rt);
         let (_, header) = rt.find("header").unwrap();
-        let (_, copy_new) = rt.find("copy-new").unwrap();
-        assert!(header > copy_new, "the header sits nearest the screen edge");
+        let (_, copy_prompt) = rt.find("copy-prompt").unwrap();
+        assert!(
+            header > copy_prompt,
+            "the header sits nearest the screen edge"
+        );
     }
 
     #[test]
@@ -2559,26 +2598,21 @@ mod tests {
         let (mut rt, commands, _) = runtime(auto_started(), false, true, PANEL);
         tap(&mut rt, "dismiss");
         assert!(commands.try_recv().is_err());
-        assert!(rt.state.kind.is_none());
+        assert!(!rt.state.is_shown());
     }
 
     #[test]
     fn an_automatic_stop_says_so_and_keep_recording_cancels_it() {
-        let auto = Kind::CallEnded {
-            app: MeetingSource::WhatsApp.label().into(),
-            auto_stop: true,
-        };
+        let auto = call_ended_countdown(30);
         let (mut rt, commands, _) = runtime(auto, false, true, CALL_ENDED);
-        assert!(
-            texts(&rt)
-                .contains(&"Hex stops recording in 30 s unless you keep recording.".to_string())
-        );
+        assert!(texts(&rt).contains(&"Recording stops in 30 s".to_string()));
+        assert!(texts(&rt).contains(&"Stop now".to_string()));
         tap(&mut rt, "keep-recording");
         assert!(matches!(
             commands.try_recv(),
             Ok(ControllerCommand::KeepRecording)
         ));
-        assert!(rt.state.kind.is_none());
+        assert!(!rt.state.is_shown());
 
         // Without the lab, Keep recording sends nothing.
         let (mut rt, commands, _) = runtime(call_ended(), false, true, CALL_ENDED);
@@ -2595,7 +2629,7 @@ mod tests {
             1,
             "the recording capsule returns"
         );
-        assert!(rt.state.kind.is_none());
+        assert!(!rt.state.is_shown());
     }
 
     fn started(id: &str) -> ControllerEvent {
@@ -2603,6 +2637,8 @@ mod tests {
             id: id.into(),
             title: "Design sync".into(),
             automatic: false,
+            app: "Zoom".into(),
+            application: None,
         }
     }
 
@@ -2620,7 +2656,8 @@ mod tests {
         model.apply(
             &ControllerEvent::CallEnded {
                 app: "Zoom".into(),
-                auto_stop: false,
+                application: None,
+                stops_at: None,
             },
             start,
         );
@@ -2641,12 +2678,13 @@ mod tests {
         model.apply(
             &ControllerEvent::CallEnded {
                 app: "Zoom".into(),
-                auto_stop: false,
+                application: None,
+                stops_at: None,
             },
             start,
         );
         model.apply(
-            &ControllerEvent::Offer(OfferId::at(start), slack_huddle()),
+            &ControllerEvent::Offer(OfferId::next(), slack_huddle()),
             start,
         );
         assert!(model.pill(true).is_some());
@@ -2655,7 +2693,8 @@ mod tests {
         model.apply(
             &ControllerEvent::CallEnded {
                 app: "Zoom".into(),
-                auto_stop: false,
+                application: None,
+                stops_at: None,
             },
             start,
         );
@@ -2673,7 +2712,8 @@ mod tests {
         model.apply(
             &ControllerEvent::CallEnded {
                 app: "Zoom".into(),
-                auto_stop: true,
+                application: None,
+                stops_at: Some(start + Duration::from_secs(30)),
             },
             start,
         );
@@ -2685,33 +2725,22 @@ mod tests {
         );
 
         // The notice itself closes with it.
-        let (mut rt, _, _) = runtime(
-            Kind::CallEnded {
-                app: MeetingSource::WhatsApp.label().into(),
-                auto_stop: true,
-            },
-            false,
-            true,
-            CALL_ENDED,
-        );
+        let (mut rt, _, _) = runtime(call_ended_countdown(30), false, true, CALL_ENDED);
         rt.update(|capsule, _| assert!(capsule.withdraw_call_ended()));
-        assert!(rt.state.kind.is_none());
+        assert!(!rt.state.is_shown());
 
         // The "still recording" notice names no stop, so it stays.
         let (mut rt, _, _) = runtime(call_ended(), false, true, CALL_ENDED);
         rt.update(|capsule, _| assert!(!capsule.withdraw_call_ended()));
         assert!(matches!(
-            rt.state.kind.as_ref(),
-            Some(Kind::CallEnded {
-                auto_stop: false,
-                ..
-            })
+            rt.state.state,
+            State::CallEnded { stops: None, .. }
         ));
 
         // A newer panel of another kind stays.
         let (mut rt, _, _) = runtime(live_recording("kept"), false, true, RECORDING);
         rt.update(|capsule, _| assert!(!capsule.withdraw_call_ended()));
-        assert!(matches!(rt.state.kind.as_ref(), Some(Kind::Recording(_))));
+        assert!(matches!(rt.state.state, State::Recording { .. }));
     }
 
     #[test]
@@ -2735,24 +2764,67 @@ mod tests {
     }
 
     #[test]
-    fn the_call_ended_title_fits_beside_its_buttons() {
-        let kind = call_ended();
-        assert_eq!(panel_width(&kind), CALL_ENDED.0);
-        let (mut rt, _, _) = runtime(kind, false, false, CALL_ENDED);
+    fn the_call_ended_lines_fit_beside_its_buttons() {
+        let style = rune_theme_opencode::kit(false).ty;
+        for kind in [call_ended_countdown(23), call_ended()] {
+            assert_eq!(panel_width(&kind), CALL_ENDED.0);
+            let (mut rt, _, _) = runtime(kind, false, false, CALL_ENDED);
+            landed(&mut rt);
+            for (key, font) in [("title", style.ui_medium), ("subtitle", style.small)] {
+                let line = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap();
+                let words = line.text.clone().unwrap();
+                let (width, _) = rt.text.measure(&words, font, 2.0);
+                assert!(
+                    width <= line.rect[2] + 0.5,
+                    "{words:?} needs {width} pt, has {}",
+                    line.rect[2]
+                );
+            }
+            let title = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("title"));
+            assert_eq!(
+                title.and_then(|e| e.text).as_deref(),
+                Some("Teams call ended")
+            );
+        }
+    }
+
+    #[test]
+    fn call_ended_drain_has_no_bright_head_and_omits_ring_when_manual() {
+        // Countdown: ring has track and line, and never a bright head.
+        let (mut rt, _, _) = runtime(call_ended_countdown(23), false, true, CALL_ENDED);
         landed(&mut rt);
-        let title = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("title"))
-            .unwrap();
-        assert_eq!(title.text.as_deref(), Some("Microsoft Teams left the call"));
-        let style = rune_theme_opencode::kit(false).ty.ui_medium;
-        let (width, _) = rt.text.measure("Microsoft Teams left the call", style, 2.0);
-        assert!(
-            width <= title.rect[2] + 0.5,
-            "title needs {width} pt, has {}",
-            title.rect[2]
-        );
+        let keys = |rt: &Runtime<Capsule>| -> Vec<String> {
+            rt.elements().into_iter().filter_map(|e| e.key).collect()
+        };
+        let normal = keys(&rt);
+        assert!(normal.contains(&"track".to_string()));
+        assert!(normal.contains(&"line".to_string()));
+        assert!(!normal.contains(&"head".to_string()));
+
+        // Reduce Motion: keeps track and line.
+        let (mut rt_reduced, _, _) = runtime(call_ended_countdown(23), false, true, CALL_ENDED);
+        rt_reduced.set_system_reduced_motion(true);
+        rt_reduced.update(|_, tx| tx.instant());
+        landed(&mut rt_reduced);
+        let reduced = keys(&rt_reduced);
+        assert!(reduced.contains(&"track".to_string()));
+        assert!(reduced.contains(&"line".to_string()));
+        assert!(!reduced.contains(&"head".to_string()));
+
+        // Manual recording (no countdown): icon stays, ring track and drain are omitted.
+        let (mut rt, _, _) = runtime(call_ended(), false, true, CALL_ENDED);
+        landed(&mut rt);
+        let manual = keys(&rt);
+        assert!(manual.contains(&"icon".to_string()));
+        assert!(!manual.contains(&"track".to_string()));
+        assert!(!manual.contains(&"drain".to_string()));
     }
 
     include!("meeting_capsules/motion_fixture.rs");
@@ -2787,7 +2859,8 @@ mod tests {
             ("reminder", reminder(true, false), false, REMINDER),
             ("reminder-no-link", reminder(false, false), false, REMINDER),
             ("reminder-automatic", reminder(true, true), false, REMINDER),
-            ("call-ended", call_ended(), false, CALL_ENDED),
+            ("call-ended", call_ended_countdown(23), false, CALL_ENDED),
+            ("call-ended-manual", call_ended(), false, CALL_ENDED),
             (
                 "recording-automatic",
                 Kind::Recording(Recording {
@@ -2800,7 +2873,7 @@ mod tests {
                 false,
                 RECORDING,
             ),
-            ("auto-started", auto_started(), false, PANEL),
+            ("auto-started", auto_started(), false, AUTO),
             ("ready", ready_transcript(), false, ready_size()),
             (
                 "ready-summary",
@@ -2814,7 +2887,7 @@ mod tests {
         let states = states
             .into_iter()
             .map(|(name, kind, more_open, size)| (name, kind, more_open, size, nothing))
-            .chain::<[(&str, Kind, bool, (f32, f32), Setup); 9]>([
+            .chain::<[(&str, Kind, bool, (f32, f32), Setup); 8]>([
                 (
                     "recording-rest",
                     live_recording("snap"),
@@ -2828,7 +2901,10 @@ mod tests {
                     false,
                     RECORDING,
                     |capsule: &mut Capsule| {
-                        if let Some(Kind::Recording(shown)) = &mut capsule.kind {
+                        if let State::Recording {
+                            recording: shown, ..
+                        } = &mut capsule.state
+                        {
                             shown.warning = Some(crate::meeting::TrackWarning::DigitalSilence);
                         }
                     },
@@ -2840,12 +2916,8 @@ mod tests {
                     RECORDING,
                     |capsule: &mut Capsule| {
                         capsule.live.entries = call();
-                        capsule.live.pending = meeting::PendingDelta {
-                            turns: 3,
-                            span_ms: 4 * 60_000 + 12_000,
-                        };
                         fixture_scope(capsule);
-                        capsule.hovered = true;
+                        capsule.set_hovered(true);
                     },
                 ),
                 (
@@ -2855,12 +2927,8 @@ mod tests {
                     RECORDING,
                     |capsule: &mut Capsule| {
                         capsule.live.entries = call();
-                        capsule.live.pending = meeting::PendingDelta {
-                            turns: 3,
-                            span_ms: 4 * 60_000 + 12_000,
-                        };
                         capsule.corner = MeetingIndicatorCorner::BottomLeft;
-                        capsule.hovered = true;
+                        capsule.set_hovered(true);
                     },
                 ),
                 (
@@ -2869,10 +2937,13 @@ mod tests {
                     false,
                     RECORDING,
                     |capsule: &mut Capsule| {
-                        if let Some(Kind::Recording(shown)) = &mut capsule.kind {
+                        if let State::Recording {
+                            recording: shown, ..
+                        } = &mut capsule.state
+                        {
                             shown.warning = Some(crate::meeting::TrackWarning::DigitalSilence);
                         }
-                        capsule.hovered = true;
+                        capsule.set_hovered(true);
                     },
                 ),
                 (
@@ -2880,22 +2951,7 @@ mod tests {
                     live_recording("snap"),
                     false,
                     RECORDING,
-                    |capsule: &mut Capsule| capsule.hovered = true,
-                ),
-                (
-                    "recording-transcribing",
-                    live_recording("snap"),
-                    false,
-                    RECORDING,
-                    |capsule: &mut Capsule| {
-                        capsule.live.entries = call();
-                        capsule.live.pending = meeting::PendingDelta {
-                            turns: 3,
-                            span_ms: 8_000,
-                        };
-                        capsule.live.copying = true;
-                        capsule.hovered = true;
-                    },
+                    |capsule: &mut Capsule| capsule.set_hovered(true),
                 ),
                 (
                     "recording-copied",
@@ -2904,8 +2960,8 @@ mod tests {
                     RECORDING,
                     |capsule: &mut Capsule| {
                         capsule.live.entries = call();
-                        capsule.live.copied = Some((LiveCopy::New, Instant::now()));
-                        capsule.hovered = true;
+                        capsule.live.copied = Some((LiveCopy::Prompt, Instant::now()));
+                        capsule.set_hovered(true);
                     },
                 ),
                 (
@@ -2913,13 +2969,7 @@ mod tests {
                     ready_summarized(),
                     false,
                     ready_size_of(&ready_summarized()),
-                    |capsule: &mut Capsule| {
-                        capsule.live.entries = call();
-                        capsule.live.pending = meeting::PendingDelta {
-                            turns: 3,
-                            span_ms: 3 * 60_000 + 5_000,
-                        };
-                    },
+                    |capsule: &mut Capsule| capsule.live.entries = call(),
                 ),
             ]);
         for (name, kind, more_open, size, setup) in states {
@@ -2930,13 +2980,160 @@ mod tests {
                 } else {
                     size
                 };
-                rt.update(move |capsule, _| setup(capsule));
+                rt.update(move |capsule, _| {
+                    if let State::CallEnded {
+                        stops: Some((at, _)),
+                        ..
+                    } = &mut capsule.state
+                    {
+                        *at = Instant::now() + Duration::from_secs(23);
+                    }
+                    setup(capsule);
+                });
                 let (w, h, pixels) = render(&gpu, &mut rt, size);
                 let theme = if dark { "dark" } else { "light" };
                 let path = folder.join(format!("capsule-{name}-{theme}.png"));
                 rune::render::write_png(&path, w, h, &pixels).unwrap();
             }
         }
+    }
+
+    /// Review stills of the recording pill, its discard question, and the
+    /// ready panel, into `HEX_CAPSULE_SNAPS` as `capsule-*`; a no-op without
+    /// that variable or a GPU.
+    #[test]
+    fn capsule_stills() {
+        use rune::render::Gpu;
+        let Some(folder) = std::env::var_os("HEX_CAPSULE_SNAPS") else {
+            return;
+        };
+        let Ok(gpu) = Gpu::try_new(Gpu::instance(), None) else {
+            return;
+        };
+        let folder = std::path::PathBuf::from(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        // Name, capsule, size, open, asking to discard, title hovered.
+        type Still = (&'static str, Kind, (f32, f32), bool, bool, bool);
+        let states: [Still; 5] = [
+            (
+                "recording-rest",
+                live_recording("fixture"),
+                RECORDING,
+                false,
+                false,
+                false,
+            ),
+            (
+                "recording-open",
+                live_recording("fixture"),
+                RECORDING,
+                true,
+                false,
+                false,
+            ),
+            (
+                "recording-discard",
+                live_recording("fixture"),
+                RECORDING,
+                true,
+                true,
+                false,
+            ),
+            (
+                "ready",
+                ready_summarized(),
+                ready_size_of(&ready_summarized()),
+                false,
+                false,
+                false,
+            ),
+            (
+                "ready-hover",
+                ready_summarized(),
+                ready_size_of(&ready_summarized()),
+                false,
+                false,
+                true,
+            ),
+        ];
+        for (name, kind, size, open, discard, title_hover) in states {
+            for dark in [false, true] {
+                let size = (size.0 + 64.0, size.1.max(RECORDING.1) + 160.0);
+                let (mut rt, _, _) = runtime(kind.clone(), false, dark, size);
+                rt.update(move |c, _| {
+                    if let State::Recording {
+                        recording: shown,
+                        hovered,
+                        confirming,
+                        ..
+                    } = &mut c.state
+                    {
+                        shown.started = Instant::now() - Duration::from_secs(258);
+                        *hovered = open;
+                        *confirming = discard;
+                    }
+                    fixture_scope(c);
+                    c.live.entries = call();
+                });
+                if title_hover {
+                    rt.frame(0.0);
+                    if let Some((x, y)) = rt.find("open-meeting") {
+                        rt.pointer_move(x, y);
+                    }
+                    rt.update(|_, _| {});
+                }
+                let (w, h, pixels) = render(&gpu, &mut rt, size);
+                let theme = if dark { "dark" } else { "light" };
+                let full = (size.0 - 1.0, size.1 - 1.0);
+                let bounds = rt
+                    .elements()
+                    .into_iter()
+                    .filter(|e| !e.exiting && e.opacity > 0.01)
+                    .filter(|e| e.fill.a > 0.01 || e.text.is_some())
+                    .filter(|e| !(e.rect[2] >= full.0 && e.rect[3] >= full.1))
+                    .fold(None::<[f32; 4]>, |acc, e| {
+                        let [x, y, w, h] = e.rect;
+                        Some(match acc {
+                            None => [x, y, x + w, y + h],
+                            Some([a, b, c, d]) => [a.min(x), b.min(y), c.max(x + w), d.max(y + h)],
+                        })
+                    })
+                    .expect("no capsule drawn");
+                let (w, h, pixels) = framed(w, h, &pixels, bounds, &format!("{name}-{theme}"));
+                let path = folder.join(format!("capsule-{name}-{theme}.png"));
+                rune::render::write_png(&path, w, h, &pixels).unwrap();
+            }
+        }
+    }
+
+    /// Crops a still to the capsule's bounds (points) with an
+    /// even margin on black, and fails when the capsule leaves the canvas.
+    fn framed(w: u32, h: u32, px: &[u8], bounds: [f32; 4], name: &str) -> (u32, u32, Vec<u8>) {
+        let (w, h) = (w as isize, h as isize);
+        let [x0, y0, x1, y1] = bounds.map(|v| (v * 2.0).round() as isize);
+        eprintln!("still {name}: canvas {w}x{h} capsule x {x0}..{x1} y {y0}..{y1}");
+        assert!(
+            x0 >= 0 && y0 >= 0 && x1 <= w && y1 <= h,
+            "{name}: leaves the canvas"
+        );
+        const MARGIN: isize = 48;
+        let (cw, ch) = (x1 - x0 + 2 * MARGIN, y1 - y0 + 2 * MARGIN);
+        let mut out = vec![0u8; (cw * ch * 4) as usize];
+        for y in 0..ch {
+            for x in 0..cw {
+                let o = ((y * cw + x) * 4) as usize;
+                let (sx, sy) = (x + x0 - MARGIN, y + y0 - MARGIN);
+                if sx >= 0 && sy >= 0 && sx < w && sy < h {
+                    let i = ((sy * w + sx) * 4) as usize;
+                    let a = px[i + 3] as f32 / 255.0;
+                    for c in 0..3 {
+                        out[o + c] = (px[i + c] as f32 * a).round() as u8;
+                    }
+                }
+                out[o + 3] = 255;
+            }
+        }
+        (cw as u32, ch as u32, out)
     }
 
     fn render(
@@ -2950,7 +3147,7 @@ mod tests {
         let (w, h) = ((size.0 * 2.0) as u32, (size.1 * 2.0) as u32);
         let mut renderer = crate::rune_ui::offscreen::renderer(&gpu.device);
         let target = crate::rune_ui::offscreen::target(&gpu.device, w, h);
-        if matches!(rt.state.kind, Some(Kind::Recording(_))) {
+        if matches!(rt.state.state, State::Recording { .. }) {
             if rt.state.waveform.is_none() {
                 let now = Instant::now();
                 let mut wave = waveform::Listening::new(now);
@@ -2996,9 +3193,10 @@ mod tests {
         };
         let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
         let states = [
-            ("call-ended", call_ended(), CALL_ENDED),
+            ("call-ended", call_ended_countdown(23), CALL_ENDED),
+            ("call-ended-manual", call_ended(), CALL_ENDED),
             ("ready", ready_transcript(), ready_size()),
-            ("auto-started", auto_started(), PANEL),
+            ("auto-started", auto_started(), AUTO),
             ("recording-rest", live_recording("fixture"), RECORDING),
             ("recording-open", live_recording("fixture"), RECORDING),
         ];
@@ -3011,57 +3209,48 @@ mod tests {
             let file = format!("meeting-capsule-{name}-{theme}");
             let path = folder.join(format!("{file}.png"));
             let (mut rt, _, _) = runtime(kind, false, dark, size);
+            if name == "call-ended" {
+                rt.update(|c, _| {
+                    if let State::CallEnded {
+                        stops: Some((at, _)),
+                        ..
+                    } = &mut c.state
+                    {
+                        *at = Instant::now() + Duration::from_secs(23);
+                    }
+                });
+            }
+            // The ready panel shows its first row under the pointer, so its
+            // 8 pt hover fill is in the picture.
+            if name == "ready" {
+                settle_stage(&mut rt);
+                rt.settle_all();
+                rt.frame(0.0);
+                if let Some((x, y)) = rt.find("copy-prompt") {
+                    rt.pointer_move(x, y);
+                    rt.frame(0.0);
+                }
+            }
             if name.starts_with("recording-") {
                 rt.update(move |c, _| {
-                    if let Some(Kind::Recording(shown)) = &mut c.kind {
+                    if let State::Recording {
+                        recording: shown,
+                        hovered,
+                        ..
+                    } = &mut c.state
+                    {
                         shown.started = Instant::now() - Duration::from_secs(258);
+                        *hovered = name == "recording-open";
                     }
                     fixture_scope(c);
-                    c.hovered = name == "recording-open";
                     c.live.entries = call();
-                    c.live.pending = meeting::PendingDelta {
-                        turns: 2,
-                        span_ms: 64_000,
-                    };
                 });
             }
             let (w, h, pixels) = render(&gpu, &mut rt, size);
-            if std::env::var_os("HEX_UPDATE_GOLDENS").is_some() {
-                rune::render::write_png(&path, w, h, &pixels).unwrap();
-                continue;
-            }
-            // Where CI's golden-actual artifact picks it up.
-            let actual = std::env::temp_dir().join(format!("rune-settings-{file}-actual.png"));
-            if !path.exists() {
-                rune::render::write_png(&actual, w, h, &pixels).unwrap();
-                misses.push(format!("{file} is missing; actual at {}", actual.display()));
-                continue;
-            }
-            let decoder =
-                png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
-            let mut reader = decoder.read_info().unwrap();
-            let mut golden = vec![0; reader.output_buffer_size().unwrap()];
-            let info = reader.next_frame(&mut golden).unwrap();
-            if (info.width, info.height) != (w, h) {
-                rune::render::write_png(&actual, w, h, &pixels).unwrap();
-                misses.push(format!(
-                    "{name}-{theme}: size changed; actual at {}",
-                    actual.display()
-                ));
-                continue;
-            }
-            // GPUs differ in the last bit of blending and glyph coverage.
-            let differing = pixels
-                .chunks(4)
-                .zip(golden.chunks(4))
-                .filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 12))
-                .count();
-            if differing > (w * h) as usize / 500 {
-                rune::render::write_png(&actual, w, h, &pixels).unwrap();
-                misses.push(format!(
-                    "{name}-{theme}: {differing} pixels differ; actual at {}",
-                    actual.display()
-                ));
+            if let Err(miss) =
+                crate::rune_ui::offscreen::compare_golden(&file, &path, w, h, &pixels)
+            {
+                misses.push(miss);
             }
         }
         assert!(misses.is_empty(), "{}", misses.join("\n"));

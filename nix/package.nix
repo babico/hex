@@ -20,7 +20,6 @@
   fontconfig,
   freetype,
   curl,
-  util-linux,
   wl-clipboard,
   wtype,
   makeWrapper,
@@ -87,12 +86,12 @@ let
       hash = "sha256-MJJiug3LfbKsuHcL2+LJk95+j5kk/MWzb5ihdBlHLmE=";
     };
     "rune-0.0.1" = {
-      rev = "c853811c8e0e60a632eaa2e72992f871225737ef";
-      hash = "sha256-0yJb+UFu47T2pgDIi9B9IAxbCWNu0/OMVG5uGNF6lyI=";
+      rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6";
+      hash = "sha256-yQAW/R1XbBGGyJvkNrRzG72p87xoIQFzODiI44wGz30=";
     };
-    "transcribe-cpp-sys-0.4.1" = {
-      rev = "295c7e601ee5a25da0d1f169c996aee839d49943";
-      hash = "sha256-tQtKhTAO7bSdPov7hq8jRdujFJgMwAw5yHuwaErNPss=";
+    "transcribe-cpp-sys-0.6.0" = {
+      rev = "e5570b1e4584eacfb075d245366dc22a940e0f6e";
+      hash = "sha256-BSVlIvzY3bTPEZNY4VOZHfoWrwkWM644ls/diJ+9VCo=";
     };
   };
   # The vendor tree names every Git crate `<name>-<version>`, so the rune
@@ -119,9 +118,22 @@ rustPlatform.buildRustPackage (finalAttrs: {
       ../resources
       ../assets
       ../packaging
+      # The Annotate skill the CLI reads into its instructions.
+      ../skills
+      # The iOS cleaner's instructions and Core ML loader, compared by tests.
+      ../ios/HEXMobile/TranscriptCleanup.swift
+      ../ios/HEXMobile/CleanupV3/CleanupV3Engine.swift
       # The Labs registry's published copy: a Rust test compares it to the registry.
       ../site/src/labs.json
+      # The general Hex agent skill embedded by src/agent_install.rs.
+      ../site/public/skill.md
+      # Third-party model and component notices: verified by Rust tests and shipped with the package.
+      ../THIRD_PARTY_NOTICES.md
       ../macos/HexMicrophoneDriver/Info.plist
+      # The updater's and driver install's code-signature requirements, read at
+      # compile time by src/updater/macos.rs and src/audio/hex_microphone.rs.
+      ../app/driver-requirement.txt
+      ../app/update-requirement.txt
       # Built in: a 2.3.1 install moves itself into this installer's layout.
       ../.github/release/install-linux.sh
     ];
@@ -210,6 +222,15 @@ rustPlatform.buildRustPackage (finalAttrs: {
                 exit 1
               fi
               ln -sfn "$rune_vendor" $out/git/rune
+              # Rune's `crates/rune-paint/build.rs` parses shader constants from
+              # `../rune-render/src/shaders/*.wgsl`. Point `git/rune-render` at
+              # the vendored `rune-render-*` package beside it.
+              rune_render_vendor=$(basename "$(ls -d "$out/git"/rune-render-* | head -n 1)")
+              if [ ! -d "$out/git/$rune_render_vendor/src/shaders" ]; then
+                echo "nix/package.nix: $out/git/$rune_render_vendor/src/shaders is missing; rune-paint's build.rs needs it" >&2
+                exit 1
+              fi
+              ln -sfn "$rune_render_vendor" $out/git/rune-render
             '';
       });
 
@@ -239,29 +260,17 @@ rustPlatform.buildRustPackage (finalAttrs: {
     libxi
   ];
 
-  # OpenCode HTTP requests run through curl, including in the tests; the
-  # 2.3.1 adoption test runs the Linux installer, which needs flock.
-  nativeCheckInputs = [
-    curl
-    util-linux
-  ];
-
   dontUseCmakeConfigure = true;
   env = buildEnv;
-  # Desktop and installed-model tests are #[ignore]; run the remaining suite.
-  doCheck = true;
-  # Hex's suite keeps process-global state (the lab switches, a model download
-  # in flight), while CI and `scripts/check` run nextest, which isolates each
-  # test in its own process. Plain `cargo test` shares one process, so let
-  # cargoCheckHook run it one test at a time (it sets RUST_TEST_THREADS=1).
-  dontUseCargoParallelTests = true;
-  preCheck = ''
-    export HOME="$TMPDIR/hex-test-home"
-    mkdir -p "$HOME"
-  '';
+  # Skip the 4,000+ single-threaded `cargo test` run inside the Nix sandbox
+  # (~19 min on CI and on every `nix profile upgrade hex`): `check-linux / test`
+  # runs the full isolated suite in parallel via nextest on the same commit, and
+  # `nix/checks.nix` (`checks.package`) smoke-tests the wrapped binary here.
+  doCheck = false;
 
   postInstall = ''
     install -Dm644 ${../packaging/anomaly.hex.desktop} $out/share/applications/anomaly.hex.desktop
+    install -Dm644 ${../THIRD_PARTY_NOTICES.md} $out/share/licenses/hex/THIRD_PARTY_NOTICES.md
     mkdir -p $out/share/icons
     cp -R ${../packaging/linux/icons/hicolor} $out/share/icons/hicolor
     substituteInPlace $out/share/applications/anomaly.hex.desktop \

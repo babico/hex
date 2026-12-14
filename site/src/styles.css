@@ -213,10 +213,22 @@ a {
 
 .keycap__label {
   align-self: flex-start;
+  /* The dish is a column with space-between: without the Mac's glyph above
+     it, the label is the only child and would sit at the top. The auto margin
+     keeps it on the bottom row, where the canvas shatter draws the legend. */
+  margin-top: auto;
   font-size: 0.9rem;
   font-weight: 540;
   line-height: 1;
   letter-spacing: -0.01em;
+}
+
+/* Linux's chord reads as a second, smaller legend beside the key's own. */
+.keycap__chord {
+  margin-left: 0.22rem;
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: rgba(246, 247, 250, 0.66);
 }
 
 .keycap__hint {
@@ -376,6 +388,7 @@ a {
 }
 
 .wordmark:focus-visible,
+.header__link:focus-visible,
 .header__github:focus-visible,
 .download:focus-visible,
 .command__copy:focus-visible,
@@ -400,6 +413,8 @@ a {
   stroke: none;
 }
 
+/* Meetings beside GitHub, in the same quiet type. */
+.header__link,
 .header__github {
   display: inline-flex;
   align-items: center;
@@ -410,6 +425,7 @@ a {
   transition: color 160ms ease;
 }
 
+.header__link:hover,
 .header__github:hover {
   color: #f3f3f0;
 }
@@ -474,6 +490,12 @@ h1 {
   font-size: clamp(1rem, 1.45vw, 1.12rem);
   line-height: 1.65;
   text-wrap: pretty;
+}
+
+/* The detected OS is the page's first guess with scripts. index.html's
+   <noscript> stylesheet shows this line in its place when they are off. */
+.hero__any {
+  display: none;
 }
 
 .hero__action {
@@ -565,6 +587,7 @@ button.download:hover {
   position: relative;
   /* Equal-width tabs, so the pill keeps one size as it slides. */
   display: inline-grid;
+  max-width: 100%;
   grid-auto-columns: 1fr;
   grid-auto-flow: column;
   gap: 0.25rem;
@@ -699,11 +722,291 @@ button.download:hover {
 }
 
 /* The Anomaly copyright, as on opentunnel.xyz and the OpenCode console: the signature sits faintly behind the line. */
+
+/* Below the hero: one spec sheet and the questions, on the install stack's
+   width, hairlines, and text spine (.stack, 1.1rem). It sits outside .page so
+   the TV show's canvas stays one viewport tall. */
+.details {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  width: min(100% - 2.5rem, 42.5rem);
+  margin: 0 auto;
+  padding-top: 1.5rem;
+}
+
+.details p,
+.details h2 {
+  margin: 0;
+}
+
+.details a {
+  color: #b9bbc0;
+  text-decoration: underline rgba(255, 255, 255, 0.2);
+  text-underline-offset: 3px;
+  transition: color 160ms ease;
+}
+
+.details a:hover {
+  color: #f2f2ef;
+}
+
+.details a:focus-visible,
+.site-footer a:focus-visible {
+  border-radius: 0.2rem;
+  outline: 2px solid #a9b9ff;
+  outline-offset: 3px;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.facts li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.9rem 1.1rem 0.95rem;
+}
+
+.facts li + li {
+  border-left: 1px solid rgba(242, 242, 239, 0.07);
+}
+
+.facts strong {
+  color: #f2f2ef;
+  font-size: 0.85rem;
+  font-weight: 560;
+}
+
+.facts span {
+  color: #777b82;
+  font-size: 0.75rem;
+}
+
+.features {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid rgba(242, 242, 239, 0.07);
+}
+
+.feature {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 1.25rem 1.1rem 1.1rem;
+}
+
+.feature:nth-child(even) {
+  border-left: 1px solid rgba(242, 242, 239, 0.07);
+}
+
+.feature:nth-child(n + 3) {
+  border-top: 1px solid rgba(242, 242, 239, 0.07);
+}
+
+.feature h2 {
+  color: #f2f2ef;
+  font-size: 1rem;
+  font-weight: 560;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+}
+
+.feature p,
+.faq p {
+  color: #9b9da3;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+
+.feature__tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.4rem;
+  margin: auto 0 0;
+  padding: 0.6rem 0 0;
+  color: #777b82;
+  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  font-size: 0.72rem;
+  line-height: 1.5;
+  list-style: none;
+}
+
+.feature__tags li + li::before {
+  margin-right: 0.4rem;
+  content: "·";
+}
+
+.faq .stack__title {
+  color: #9b9da3;
+  font-weight: 500;
+}
+
+/* The questions: native <details>, so they open without scripts and every
+   answer is in the HTML. The mark sits in the install rows' action column. */
+.faq details {
+  border-top: 1px solid rgba(242, 242, 239, 0.07);
+}
+
+.faq summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 2.25rem;
+  align-items: center;
+  gap: 1rem;
+  min-height: 3.25rem;
+  padding: 0.4rem 0.5rem 0.4rem 1.1rem;
+  color: #f2f2ef;
+  font-size: 0.85rem;
+  font-weight: 560;
+  list-style: none;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.faq summary::-webkit-details-marker {
+  display: none;
+}
+
+.faq summary:focus-visible {
+  outline: 2px solid #a9b9ff;
+  outline-offset: -2px;
+}
+
+.faq__mark {
+  width: 1rem;
+  height: 1rem;
+  justify-self: center;
+  color: #777b82;
+  transition:
+    color 160ms ease,
+    transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.faq summary:hover .faq__mark,
+.faq details[open] .faq__mark {
+  color: #f2f2ef;
+}
+
+.faq details[open] .faq__mark {
+  transform: rotate(45deg);
+}
+
+.faq p {
+  max-width: 34rem;
+  margin-top: -0.25rem;
+  padding: 0 1.1rem 1.1rem;
+}
+
+/* Where the browser can size to auto, an answer opens instead of appearing. */
+@supports (interpolate-size: allow-keywords) {
+  .faq {
+    interpolate-size: allow-keywords;
+  }
+
+  .faq details::details-content {
+    overflow: clip;
+    block-size: 0;
+    transition:
+      block-size 240ms cubic-bezier(0.32, 0.72, 0, 1),
+      content-visibility 240ms allow-discrete;
+  }
+
+  .faq details[open]::details-content {
+    block-size: auto;
+  }
+}
+
+@media (max-width: 34rem) {
+  .facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .facts li + li {
+    border-left: 0;
+  }
+
+  .facts li:nth-child(even) {
+    border-left: 1px solid rgba(242, 242, 239, 0.07);
+  }
+
+  .facts li:nth-child(n + 3) {
+    border-top: 1px solid rgba(242, 242, 239, 0.07);
+  }
+
+  .features {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .feature:nth-child(even) {
+    border-left: 0;
+  }
+
+  .feature + .feature {
+    border-top: 1px solid rgba(242, 242, 239, 0.07);
+  }
+
+  .facts li,
+  .feature,
+  .faq p {
+    padding-left: 0.9rem;
+  }
+
+  .faq summary,
+  .faq .stack__title {
+    padding-left: 0.9rem;
+  }
+}
+
+/* The footer keeps the sheet's width: its links span the text spine. */
 .site-footer {
   display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.75rem;
+  width: min(100% - 2.5rem, 42.5rem);
+  margin: 0 auto;
+  padding: 2.25rem 1.1rem 4rem;
+}
+
+.site-footer__links {
+  display: flex;
+  width: 100%;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem 1.25rem;
+  color: #909090;
+  font-size: 0.8125rem;
+  line-height: 1.5rem;
+}
+
+.site-footer__links a {
+  color: inherit;
+  text-decoration: none;
+  transition: color 160ms ease;
+}
+
+.site-footer__links a:hover {
+  color: #f2f2ef;
+}
+
+/* The comparisons sit under the main links, quieter and centered. */
+.site-footer__links--compare {
   justify-content: center;
-  padding: 2.5rem 1.25rem 4rem;
-  background: #070707;
+  gap: 0.5rem 1.75rem;
+  margin-top: -1rem;
+  color: #6f6f6f;
+}
+
+@media (max-width: 34rem) {
+  .site-footer__links {
+    justify-content: center;
+  }
 }
 
 .copyright {
@@ -790,6 +1093,11 @@ button.download:hover {
   }
 
   .install__os[data-animate]::before {
+    transition: none;
+  }
+
+  .faq__mark,
+  .faq details::details-content {
     transition: none;
   }
 
@@ -942,9 +1250,29 @@ button.download:hover {
   background: #fff;
 }
 
-@media (max-width: 26rem) {
+@media (max-width: 30rem) {
+  .install__os {
+    width: 100%;
+  }
+
   .install__os button {
-    padding-inline: 0.6rem;
+    gap: 0.35rem;
+    padding: 0.5rem 0.5rem;
+    font-size: 0.8rem;
+  }
+
+  .install__os .mark {
+    width: 0.85rem;
+    height: 0.85rem;
+  }
+}
+
+@media (max-width: 24rem) {
+  .install__os button {
+    flex-direction: column;
+    gap: 0.25rem;
+    padding: 0.45rem 0.25rem;
+    font-size: 0.75rem;
   }
 }
 
@@ -967,6 +1295,69 @@ button.download:hover {
   .stack__row:has(.stack__choices) .stack__value {
     grid-row: 2;
     grid-column: 1 / -1;
+  }
+}
+
+/* Every OS, architecture, and package, for the no-script fallback. It stays
+   hidden while scripts run, so the switcher above looks exactly as it did;
+   index.html's <noscript> stylesheet swaps the two. */
+.install__plain {
+  display: none;
+  width: 100%;
+  flex-direction: column;
+  gap: 0.75rem;
+  text-align: left;
+}
+
+.install__plain-note {
+  color: #777b82;
+  font-size: 0.8rem;
+  text-align: center;
+}
+
+.install__plain .stack__row {
+  grid-template-columns: 7rem minmax(0, 1fr);
+  padding-right: 1.1rem;
+}
+
+/* The list has no copy button, so its commands wrap and stay selectable
+   instead of truncating. */
+.install__plain code {
+  flex-basis: 100%;
+  overflow: visible;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+}
+
+.stack__title {
+  margin: 0;
+  padding: 0.8rem 1.1rem 0.65rem;
+  color: #f2f2ef;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.stack__title + .stack__row {
+  border-top: 1px solid rgba(242, 242, 239, 0.07);
+}
+
+/* A download in the no-script list names itself; the switcher's icon button
+   carries the name in its aria-label. */
+.stack__link {
+  color: #f2f2ef;
+  text-decoration: underline rgba(255, 255, 255, 0.28);
+  text-underline-offset: 2px;
+  transition: color 160ms ease;
+}
+
+.stack__link:hover {
+  color: #fff;
+}
+
+@media (max-width: 34rem) {
+  .install__plain .stack__row {
+    grid-template-columns: 5rem minmax(0, 1fr);
   }
 }
 

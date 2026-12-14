@@ -33,10 +33,28 @@ const RETRANSCRIBE_DEADLINE: Duration = Duration::from_secs(10 * 60);
 pub struct Recording(Vec<f32>);
 
 impl Recording {
+    pub(super) fn memory_bytes(&self) -> usize {
+        self.0.capacity() * std::mem::size_of::<f32>()
+    }
+
+    pub(super) fn wav_bytes(&self) -> u64 {
+        44 + self.0.len() as u64 * 2
+    }
+
     /// A copy of `samples` while Labs › Keep recordings is on; nothing
-    /// otherwise, so dictation audio is never kept by default.
+    /// otherwise, so dictation audio is never kept by default. macOS submits
+    /// its clip through [`Self::keep_owned`], which takes a copy it already
+    /// needed.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn keep(samples: &[f32]) -> Option<Self> {
         (crate::labs::keep_recordings() && !samples.is_empty()).then(|| Self(samples.to_vec()))
+    }
+
+    /// [`Self::keep`] for a clip the caller already copied, taking ownership
+    /// instead of copying it again.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn keep_owned(samples: Vec<f32>) -> Option<Self> {
+        (crate::labs::keep_recordings() && !samples.is_empty()).then_some(Self(samples))
     }
 
     #[cfg(test)]
@@ -48,6 +66,24 @@ impl Recording {
 /// The recordings folder beside the history file at `history`.
 pub fn directory(history: &Path) -> PathBuf {
     history.with_file_name(DIRECTORY)
+}
+
+/// The newest kept recording a person may copy from the menu bar or tray,
+/// if Labs › Copy dictation audio (and Keep recordings) is on and the file
+/// is still there.
+pub fn newest_copyable(history: &super::History) -> Option<PathBuf> {
+    crate::labs::copy_dictation_audio()
+        .then(|| history.newest_recording(super::now_ms()))
+        .flatten()
+}
+
+/// Copies the newest kept recording to the clipboard as a file, using the
+/// one wording for "nothing to copy" across macOS, Linux, and Windows.
+pub fn copy_newest(history: Option<&super::History>) -> anyhow::Result<()> {
+    let path = history
+        .and_then(newest_copyable)
+        .ok_or_else(|| anyhow::anyhow!("no dictation with kept audio is in History"))?;
+    copy_to_clipboard(&path)
 }
 
 /// Puts `path` on the clipboard as a file, so a paste into an app that takes
@@ -79,6 +115,25 @@ pub fn saved(directory: &Path, entry: &HistoryEntry) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Writes 16 kHz mono 16-bit PCM WAV bytes for `samples` into `writer`.
+pub(crate) fn write_pcm16_wav<W: io::Write + io::Seek>(
+    writer: W,
+    samples: &[f32],
+) -> io::Result<()> {
+    let spec = WavSpec {
+        channels: 1,
+        sample_rate: SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: SampleFormat::Int,
+    };
+    let mut wav = WavWriter::new(writer, spec).map_err(io::Error::other)?;
+    for sample in samples {
+        let sample = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
+        wav.write_sample(sample).map_err(io::Error::other)?;
+    }
+    wav.finalize().map_err(io::Error::other)
+}
+
 /// Writes entry `id`'s audio atomically and owner-only; returns its size.
 pub(super) fn write(directory: &Path, id: u64, recording: &Recording) -> io::Result<u64> {
     fs::create_dir_all(directory)?;
@@ -88,20 +143,10 @@ pub(super) fn write(directory: &Path, id: u64, recording: &Recording) -> io::Res
     let written = (|| {
         let file = fs::File::create(&temporary)?;
         super::restrict_to_owner(&file)?;
-        let spec = WavSpec {
-            channels: 1,
-            sample_rate: SAMPLE_RATE,
-            bits_per_sample: 16,
-            sample_format: SampleFormat::Int,
-        };
-        let mut writer = WavWriter::new(BufWriter::new(&file), spec).map_err(io::Error::other)?;
-        for sample in &recording.0 {
-            let sample = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
-            writer.write_sample(sample).map_err(io::Error::other)?;
-        }
-        writer.finalize().map_err(io::Error::other)?;
+        write_pcm16_wav(BufWriter::new(&file), &recording.0)?;
         file.sync_all()?;
-        fs::rename(&temporary, &target)?;
+        drop(file);
+        crate::durable::rename_atomic(&temporary, &target)?;
         Ok(fs::metadata(&target)?.len())
     })();
     if written.is_err() {
@@ -198,6 +243,72 @@ fn restrict_directory(_directory: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::transcription::models::{CustomModelId, TranscriptionModelId};
+
+    #[test]
+    fn newest_copyable_requires_keep_recordings_and_copy_dictation_audio() {
+        let directory = std::env::temp_dir().join(format!(
+            "hex-copy-newest-{}-{}",
+            std::process::id(),
+            crate::history::now_ms()
+        ));
+        let path = directory.join("history.json");
+        let store = crate::history::HistoryStore::open(
+            path,
+            crate::history::HistoryRetention::Week,
+            crate::history::now_ms(),
+        );
+        let history = crate::history::History::new(store);
+        let mut labs = crate::app_settings::LabsSettings {
+            keep_recordings: true,
+            copy_dictation_audio: false,
+            ..Default::default()
+        };
+        crate::labs::apply(&labs);
+        history
+            .record(crate::history::HistoryDraft {
+                kind: crate::history::HistoryKind::Dictation,
+                raw_text: "hello".into(),
+                final_text: "hello".into(),
+                application: None,
+                processing: None,
+                audio_ms: 1_000,
+                inference_ms: 50,
+                total_ms: 1_050,
+                recording: Some(Recording::from_samples(vec![0.1; 160])),
+                model: None,
+            })
+            .unwrap();
+        assert!(
+            newest_copyable(&history).is_none(),
+            "Keep recordings alone must not enable copying"
+        );
+
+        labs.keep_recordings = false;
+        labs.copy_dictation_audio = true;
+        crate::labs::apply(&labs);
+        assert!(
+            newest_copyable(&history).is_none(),
+            "Copy dictation audio without Keep recordings must not enable copying"
+        );
+        assert!(
+            copy_newest(Some(&history))
+                .unwrap_err()
+                .to_string()
+                .contains("no dictation with kept audio is in History")
+        );
+
+        history.flush();
+        labs.keep_recordings = true;
+        labs.copy_dictation_audio = true;
+        crate::labs::apply(&labs);
+        assert!(
+            newest_copyable(&history).is_some(),
+            "both switches on with a kept WAV returns the path"
+        );
+
+        crate::labs::apply(&crate::app_settings::LabsSettings::default());
+        let _ = fs::remove_dir_all(&directory);
+    }
 
     #[test]
     fn transcribe_again_returns_once_the_run_ends() {

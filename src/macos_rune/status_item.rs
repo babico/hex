@@ -1,4 +1,5 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use color_eyre::eyre::{Result, eyre};
@@ -13,10 +14,15 @@ use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSSize, NSString};
 
 use crate::app_settings::{AppSettings, HotkeyBinding};
 use crate::calendar::CalendarMeeting;
-use crate::desktop::i18n::{tr, tr_fill};
-use crate::desktop::tray_menu::model_menu_entries;
+use crate::desktop::i18n::{menu_label as label, tr, tr_fill};
+use crate::desktop::tray_menu::ModelMenuEntry;
 use crate::transcription::models::{MODELS, TranscriptionModelId};
 use crate::transcription::preparation::PreparationStatus;
+
+mod dictate;
+mod vocabulary_menu;
+
+use vocabulary_menu::refresh_vocabulary;
 
 const IDLE_ICON_PNG: &[u8] = include_bytes!("../../assets/icons/menubar-idle@2x.png");
 const RECORDING_ICON_PNG: &[u8] = include_bytes!("../../assets/icons/menubar-recording@2x.png");
@@ -26,6 +32,13 @@ const STATUS_ICON_POINTS: f64 = 18.0;
 pub enum StatusItemAction {
     OpenSettings,
     OpenModels,
+    /// Labs › Vocabulary menu: the Vocabulary sheet, with a new focused term
+    /// row at its end.
+    AddVocabularyTerm,
+    /// Labs › Vocabulary menu: the Vocabulary sheet alone.
+    OpenVocabulary,
+    /// Labs › Dictate from menu bar: start a dictation, or stop the one recording.
+    ToggleDictation,
     SelectModel(TranscriptionModelId),
     CancelModelPreparation,
     PasteLast,
@@ -40,10 +53,15 @@ pub enum StatusItemAction {
     JoinCalendarMeeting(CalendarMeeting),
     StartMeeting,
     StopMeeting,
+    /// Labs › Mute the microphone while recording: the recording's microphone
+    /// leaves or returns.
+    ToggleMeetingMicrophoneMute,
     CopyLastMeetingTranscript,
     /// Pause Hex, or Resume Hex while shortcuts are suspended (Labs › Pause
     /// from menu bar).
     TogglePause,
+    /// Start or stop an annotation (Annotate on and Scrawl.app not owning it).
+    ToggleAnnotate,
     /// Copy chapter `n` of the recording meeting (Labs).
     CopyChapter(usize),
     /// The recording row: the Meetings pane.
@@ -75,6 +93,22 @@ objc2::define_class!(
         #[unsafe(method(openModels:))]
         fn open_models(&self, _sender: &AnyObject) {
             let _ = self.ivars().actions.try_send(StatusItemAction::OpenModels);
+        }
+
+        #[unsafe(method(addVocabularyTerm:))]
+        fn add_vocabulary_term(&self, _sender: &AnyObject) {
+            let _ = self
+                .ivars()
+                .actions
+                .try_send(StatusItemAction::AddVocabularyTerm);
+        }
+
+        #[unsafe(method(openVocabulary:))]
+        fn open_vocabulary(&self, _sender: &AnyObject) {
+            let _ = self
+                .ivars()
+                .actions
+                .try_send(StatusItemAction::OpenVocabulary);
         }
 
         #[unsafe(method(selectModel:))]
@@ -125,10 +159,26 @@ objc2::define_class!(
         fn menu_needs_update(&self, _menu: &NSMenu) {
             relabel();
             refresh_recent_dictations();
+            refresh_vocabulary();
             refresh_copy_dictation_audio();
             refresh_restore_capture();
             refresh_upcoming();
             update_pause();
+            update_software(&crate::macos_rune::update_status());
+            refresh_annotate();
+            dictate::refresh();
+        }
+
+        #[unsafe(method(menuWillOpen:))]
+        fn menu_will_open(&self, _menu: &NSMenu) {
+            MENU_OPEN.store(true, Ordering::Release);
+            crate::macos_rune::wake_pump();
+        }
+
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            MENU_OPEN.store(false, Ordering::Release);
+            crate::macos_rune::wake_pump();
         }
 
         /// Restore Last Capture is dimmed while no closed card can come
@@ -140,6 +190,7 @@ objc2::define_class!(
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             match item.action() {
                 Some(action) if action == sel!(restoreCapture:) => restore_capture_enabled(),
+                Some(action) if action == sel!(toggleDictation:) => dictate::enabled(),
                 Some(action) if action == sel!(copyLastDictationAudio:) => {
                     copy_last_dictation_audio_enabled()
                 }
@@ -192,6 +243,11 @@ objc2::define_class!(
             }
         }
 
+        #[unsafe(method(toggleDictation:))]
+        fn toggle_dictation(&self, _sender: &AnyObject) {
+            let _ = self.ivars().actions.try_send(StatusItemAction::ToggleDictation);
+        }
+
         #[unsafe(method(startMeeting:))]
         fn start_meeting(&self, _sender: &AnyObject) {
             let _ = self.ivars().actions.try_send(StatusItemAction::StartMeeting);
@@ -200,6 +256,16 @@ objc2::define_class!(
         #[unsafe(method(stopMeeting:))]
         fn stop_meeting(&self, _sender: &AnyObject) {
             let _ = self.ivars().actions.try_send(StatusItemAction::StopMeeting);
+        }
+
+        /// Labs › Mute the microphone while recording: Hex's microphone leaves
+        /// the recording while the call's audio keeps it.
+        #[unsafe(method(muteMeeting:))]
+        fn mute_meeting(&self, _sender: &AnyObject) {
+            let _ = self
+                .ivars()
+                .actions
+                .try_send(StatusItemAction::ToggleMeetingMicrophoneMute);
         }
 
         #[unsafe(method(copyLastMeetingTranscript:))]
@@ -215,6 +281,11 @@ objc2::define_class!(
         #[unsafe(method(togglePause:))]
         fn toggle_pause(&self, _sender: &AnyObject) {
             let _ = self.ivars().actions.try_send(StatusItemAction::TogglePause);
+        }
+
+        #[unsafe(method(toggleAnnotate:))]
+        fn toggle_annotate(&self, _sender: &AnyObject) {
+            let _ = self.ivars().actions.try_send(StatusItemAction::ToggleAnnotate);
         }
 
         #[unsafe(method(copyChapter:))]
@@ -270,17 +341,27 @@ enum Row {
     CopySection,
     RecordMeeting,
     MeetingSeparator,
+    /// Labs › Dictate from menu bar: hidden until the menu opens with it on.
+    Dictate,
     /// Labs › Pause from menu bar: hidden until the menu opens with it on.
     PauseHex,
+    /// Annotate (or Stop Annotating while recording), shown while Annotate is
+    /// on and Scrawl.app is not owning it.
+    Annotate,
     PasteLast,
     /// Labs › Copy dictation audio: hidden until the menu opens with it on.
     CopyLastDictationAudio,
     /// Labs › Copy recent dictations: hidden until the menu opens with it on.
     CopyRecentDictation,
     CopyLastMeetingTranscript,
+    /// Labs › Mute the microphone while recording: hidden until a meeting
+    /// records with the lab on.
+    MuteMeeting,
     /// Labs › Screenshots: hidden until the menu opens with it on.
     RestoreCapture,
     SpeechModel,
+    /// Labs › Vocabulary menu: hidden until the menu opens with it on.
+    Vocabulary,
     Separator,
     Settings,
     Update,
@@ -290,7 +371,7 @@ enum Row {
 /// How many upcoming meetings the menu lists at most.
 const UPCOMING_ROWS: usize = crate::calendar_menu::MAX_ROWS;
 
-const ROWS: [Row; 24] = [
+const ROWS: [Row; 28] = [
     Row::UpcomingHeader,
     Row::UpcomingSlot,
     Row::UpcomingSlot,
@@ -301,16 +382,20 @@ const ROWS: [Row; 24] = [
     Row::UpcomingSeparator,
     Row::MeetingStatus,
     Row::StopMeeting,
+    Row::MuteMeeting,
     Row::CopySection,
     Row::RecordMeeting,
     Row::MeetingSeparator,
+    Row::Dictate,
     Row::PauseHex,
+    Row::Annotate,
     Row::PasteLast,
     Row::CopyLastDictationAudio,
     Row::CopyRecentDictation,
     Row::CopyLastMeetingTranscript,
     Row::RestoreCapture,
     Row::SpeechModel,
+    Row::Vocabulary,
     Row::Separator,
     Row::Settings,
     Row::Update,
@@ -329,13 +414,15 @@ impl Row {
             Row::UpcomingEmpty => tr("No upcoming meetings").into(),
             Row::MeetingStatus => tr("Recording").into(),
             Row::StopMeeting => label("Stop & Transcribe", tr("Stop & transcribe")),
+            Row::MuteMeeting => mute_title(),
             Row::CopySection => label("Copy Section", tr("Copy section")),
             Row::RecordMeeting => label("Record Meeting", tr("Record meeting")),
+            Row::Dictate => dictate::title(false),
             Row::PauseHex => pause_title(false),
+            Row::Annotate => annotate_title(false),
             #[cfg(hex_capture)]
-            Row::PasteLast if crate::paste::recent::enabled() => {
-                label("Paste Last", tr("Paste last"))
-            }
+            Row::PasteLast => label("Paste Last", tr("Paste last")),
+            #[cfg(not(hex_capture))]
             Row::PasteLast => label("Paste Last Dictation", tr("Paste last dictation")),
             Row::CopyLastDictationAudio => {
                 label("Copy Last Dictation Audio", tr("Copy last dictation audio"))
@@ -349,6 +436,7 @@ impl Row {
             ),
             Row::RestoreCapture => label("Restore Last Capture", tr("Restore last capture")),
             Row::SpeechModel => label("Speech Model", tr("Speech model")),
+            Row::Vocabulary => label("Vocabulary", tr("Vocabulary")),
             Row::Settings => label("Settings…", tr("Settings")),
             Row::Update => update_title(&crate::desktop::host::DesktopUpdateStatus::Checking),
             Row::Quit => tr_fill("Quit {}", crate::app_paths::app_name()),
@@ -359,7 +447,13 @@ impl Row {
     fn titled_by_state(self) -> bool {
         matches!(
             self,
-            Row::UpcomingSlot | Row::MeetingStatus | Row::PauseHex | Row::Update
+            Row::UpcomingSlot
+                | Row::MeetingStatus
+                | Row::MuteMeeting
+                | Row::Dictate
+                | Row::PauseHex
+                | Row::Annotate
+                | Row::Update
         )
     }
 
@@ -368,8 +462,11 @@ impl Row {
             Row::UpcomingSlot => sel!(openCalendarMeeting:),
             Row::MeetingStatus => sel!(openMeetings:),
             Row::StopMeeting => sel!(stopMeeting:),
+            Row::MuteMeeting => sel!(muteMeeting:),
             Row::RecordMeeting => sel!(startMeeting:),
+            Row::Dictate => sel!(toggleDictation:),
             Row::PauseHex => sel!(togglePause:),
+            Row::Annotate => sel!(toggleAnnotate:),
             Row::PasteLast => sel!(pasteLast:),
             Row::CopyLastDictationAudio => sel!(copyLastDictationAudio:),
             Row::CopyLastMeetingTranscript => sel!(copyLastMeetingTranscript:),
@@ -384,7 +481,8 @@ impl Row {
             | Row::Separator
             | Row::CopySection
             | Row::CopyRecentDictation
-            | Row::SpeechModel => return None,
+            | Row::SpeechModel
+            | Row::Vocabulary => return None,
         })
     }
 
@@ -408,14 +506,18 @@ impl Row {
                 | Row::UpcomingSeparator
                 | Row::MeetingStatus
                 | Row::StopMeeting
+                | Row::MuteMeeting
                 | Row::CopySection
                 | Row::RecordMeeting
                 | Row::MeetingSeparator
+                | Row::Dictate
                 | Row::PauseHex
+                | Row::Annotate
                 | Row::CopyLastDictationAudio
                 | Row::CopyRecentDictation
                 | Row::CopyLastMeetingTranscript
                 | Row::RestoreCapture
+                | Row::Vocabulary
         )
     }
 }
@@ -439,7 +541,6 @@ fn paste_last_key(binding: Option<&HotkeyBinding>) -> Option<KeyEquivalent> {
         (shortcut.option.is_some(), NSEventModifierFlags::Option),
         (shortcut.shift.is_some(), NSEventModifierFlags::Shift),
         (shortcut.command.is_some(), NSEventModifierFlags::Command),
-        (shortcut.function, NSEventModifierFlags::Function),
     ] {
         if held {
             modifiers |= flag;
@@ -465,19 +566,6 @@ fn menu_key(label: &str) -> Option<String> {
         .then(|| char::from_u32(0xF704 + number - 1))
         .flatten()
         .map(String::from)
-}
-
-/// A menu label in the interface language: macOS's title case in English
-/// (`title`), else the window's sentence-case label translated, with the
-/// title's trailing `…` kept.
-fn label(title: &str, translated: &str) -> String {
-    if crate::desktop::i18n::english() {
-        return title.into();
-    }
-    match title.strip_suffix('…') {
-        Some(_) if !translated.ends_with('…') => format!("{translated}…"),
-        _ => translated.into(),
-    }
 }
 
 /// The Speech Model submenu's fixed items, with their titles.
@@ -511,28 +599,40 @@ struct StatusItemController {
     meeting_status: Retained<NSMenuItem>,
     meeting_start: Retained<NSMenuItem>,
     meeting_stop: Retained<NSMenuItem>,
+    meeting_mute: Retained<NSMenuItem>,
     meeting_copy_last: Retained<NSMenuItem>,
     meeting_sections: Retained<NSMenuItem>,
     meeting_sections_menu: Retained<NSMenu>,
     meeting_section_labels: RefCell<Vec<String>>,
     meeting_separator: Retained<NSMenuItem>,
     meeting_button: RefCell<(String, bool)>,
+    last_meeting_menu: RefCell<Option<(bool, MeetingMenu)>>,
+    /// Labs › Dictate from menu bar's row and the title on it now.
+    dictate: Retained<NSMenuItem>,
+    dictate_title: RefCell<String>,
+    annotate: Retained<NSMenuItem>,
+    annotate_state: RefCell<(Option<bool>, String, Option<KeyEquivalent>)>,
     paste_last: Retained<NSMenuItem>,
     paste_last_key: RefCell<Option<KeyEquivalent>>,
     copy_last_dictation_audio: Retained<NSMenuItem>,
     pause: Retained<NSMenuItem>,
-    pause_title: RefCell<String>,
+    pause_state: RefCell<(Option<bool>, String)>,
     recent: Retained<NSMenuItem>,
     recent_menu: Retained<NSMenu>,
     upcoming_header: Retained<NSMenuItem>,
     upcoming_slots: Vec<Retained<NSMenuItem>>,
     upcoming_empty: Retained<NSMenuItem>,
     upcoming_separator: Retained<NSMenuItem>,
+    upcoming_hidden: Cell<bool>,
     /// The labels on the slots now, so a refresh writes only changes.
     upcoming_labels: RefCell<Vec<String>>,
     /// The call links behind the slots now, by slot; `None` is informational.
     upcoming_meetings: RefCell<Vec<Option<CalendarMeeting>>>,
     restore_capture: Retained<NSMenuItem>,
+    /// The row and the term items its menu-open refresh rebuilds
+    /// (Labs › Vocabulary menu).
+    vocabulary: Retained<NSMenuItem>,
+    vocabulary_menu: Retained<NSMenu>,
     update: Option<Retained<NSMenuItem>>,
     update_title: RefCell<String>,
     _menu: Retained<NSMenu>,
@@ -549,6 +649,12 @@ struct StatusItemController {
 
 /// A menu item and how to title it in the current interface language.
 type FixedTitle = (Retained<NSMenuItem>, Box<dyn Fn() -> String>);
+
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn is_menu_open() -> bool {
+    MENU_OPEN.load(Ordering::Acquire)
+}
 
 thread_local! {
     static STATUS_ITEM: RefCell<Option<StatusItemController>> = const { RefCell::new(None) };
@@ -568,12 +674,20 @@ pub fn install() -> Result<Receiver<StatusItemAction>> {
     );
     let models = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Speech Model"));
     models.setAutoenablesItems(false);
+    let vocabulary = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Vocabulary"));
+    vocabulary.setAutoenablesItems(false);
     let model_items = MODELS
         .iter()
         .enumerate()
         .filter(|(_, model)| model.available())
         .map(|(index, model)| {
-            let item = add_item(&models, &target, model.name, sel!(selectModel:), mtm);
+            let item = add_item(
+                &models,
+                &target,
+                model.name.as_ref(),
+                sel!(selectModel:),
+                mtm,
+            );
             item.setTag(index as isize);
             item.setHidden(true);
             (model.id, item)
@@ -623,6 +737,7 @@ pub fn install() -> Result<Receiver<StatusItemAction>> {
                         Row::CopySection => item.setSubmenu(Some(&meeting_sections_menu)),
                         Row::CopyRecentDictation => item.setSubmenu(Some(&recent_menu)),
                         Row::SpeechModel => item.setSubmenu(Some(&models)),
+                        Row::Vocabulary => item.setSubmenu(Some(&vocabulary)),
                         _ => {}
                     }
                     item
@@ -682,26 +797,35 @@ pub fn install() -> Result<Receiver<StatusItemAction>> {
             meeting_status: row(Row::MeetingStatus),
             meeting_start: row(Row::RecordMeeting),
             meeting_stop: row(Row::StopMeeting),
+            meeting_mute: row(Row::MuteMeeting),
             meeting_copy_last: row(Row::CopyLastMeetingTranscript),
             meeting_sections: row(Row::CopySection),
             meeting_sections_menu,
             meeting_section_labels: RefCell::new(Vec::new()),
             meeting_separator: row(Row::MeetingSeparator),
             meeting_button: RefCell::new((String::new(), false)),
+            last_meeting_menu: RefCell::new(None),
+            dictate: row(Row::Dictate),
+            dictate_title: RefCell::new(dictate::title(false)),
+            annotate: row(Row::Annotate),
+            annotate_state: RefCell::new((None, annotate_title(false), None)),
             paste_last: row(Row::PasteLast),
             paste_last_key: RefCell::new(None),
             copy_last_dictation_audio: row(Row::CopyLastDictationAudio),
             pause: row(Row::PauseHex),
-            pause_title: RefCell::new(pause_title(false)),
+            pause_state: RefCell::new((None, pause_title(false))),
             recent: row(Row::CopyRecentDictation),
             recent_menu,
             upcoming_header: row(Row::UpcomingHeader),
             upcoming_slots,
             upcoming_empty: row(Row::UpcomingEmpty),
             upcoming_separator: row(Row::UpcomingSeparator),
+            upcoming_hidden: Cell::new(false),
             upcoming_labels: RefCell::new(Vec::new()),
             upcoming_meetings: RefCell::new(Vec::new()),
             restore_capture: row(Row::RestoreCapture),
+            vocabulary: row(Row::Vocabulary),
+            vocabulary_menu: vocabulary,
             update: (!update_managed).then(|| row(Row::Update)),
             update_title: RefCell::new(Row::Update.title().unwrap_or_default()),
             _menu: menu,
@@ -779,17 +903,12 @@ pub fn installed() -> bool {
     STATUS_ITEM.with(|controller| controller.borrow().is_some())
 }
 
-pub fn update_transcription(settings: &AppSettings, status: &PreparationStatus) {
+pub fn update_transcription(entries: &[ModelMenuEntry], status: &PreparationStatus) {
     STATUS_ITEM.with(|controller| {
         let controller = controller.borrow();
         let Some(controller) = controller.as_ref() else {
             return;
         };
-        let entries = model_menu_entries(
-            settings,
-            status.model.is_some(),
-            crate::transcription::models::is_installed,
-        );
         for (model, item) in &controller.model_items {
             let entry = entries.iter().find(|entry| entry.model == *model);
             item.setHidden(entry.is_none());
@@ -807,20 +926,23 @@ pub fn update_transcription(settings: &AppSettings, status: &PreparationStatus) 
                 .model_preparing
                 .setTitle(&NSString::from_str(&tr_fill(
                     "Preparing {}…",
-                    crate::transcription::models::definition(model).name,
+                    &crate::transcription::models::definition(model).name,
                 )));
         }
         controller.model_error.setHidden(status.error.is_none());
     });
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 struct MeetingMenu {
     status: Option<String>,
     button_title: String,
     recording: bool,
     can_start: bool,
     can_stop: bool,
+    /// Labs › Mute the microphone while recording: the row's title while it
+    /// shows, which is only while a recording runs with the lab on.
+    mute: Option<String>,
     /// One Copy Section item per live chapter.
     sections: Vec<String>,
 }
@@ -829,19 +951,41 @@ fn meeting_menu(state: &crate::meeting::watcher::MeetingMenuState, enabled: bool
     use crate::meeting::watcher::MeetingMenuState;
     match state {
         MeetingMenuState::Idle => MeetingMenu {
-            status: None,
-            button_title: String::new(),
-            recording: false,
             can_start: enabled,
-            can_stop: false,
-            sections: Vec::new(),
+            ..Default::default()
         },
-        MeetingMenuState::Starting => MeetingMenu {
-            status: Some(tr("Starting meeting recording…").into()),
+        // A stop asked while the recorder starts keeps Record disabled and
+        // says so, exactly as the tray's Stopping item does.
+        MeetingMenuState::Starting { stopping } => MeetingMenu {
+            status: Some(if *stopping {
+                tr("Stopping…").into()
+            } else {
+                tr("Starting meeting recording…").into()
+            }),
             button_title: String::new(),
             recording: true,
             can_start: false,
             can_stop: false,
+            mute: None,
+            sections: Vec::new(),
+        },
+        // A stop already went to the recorder: Stop hides, Record stays
+        // disabled, and the elapsed time holds until the transcription row
+        // takes over (as the tray's Stopping item does).
+        MeetingMenuState::Recording {
+            started,
+            stopping: true,
+            ..
+        } => MeetingMenu {
+            status: Some(tr("Stopping…").into()),
+            button_title: button_timer(
+                &crate::meeting::format_duration(started.elapsed().as_millis() as u64),
+                crate::labs::hide_meeting_menu_bar_timer(),
+            ),
+            recording: true,
+            can_start: false,
+            can_stop: false,
+            mute: None,
             sections: Vec::new(),
         },
         MeetingMenuState::Recording {
@@ -853,16 +997,25 @@ fn meeting_menu(state: &crate::meeting::watcher::MeetingMenuState, enabled: bool
         } => {
             let elapsed = crate::meeting::format_duration(started.elapsed().as_millis() as u64);
             let mut status = format!("{} · {} · {elapsed}", tr("Recording"), menu_title(title));
-            if warning.is_some() {
+            // Labs › Mute the microphone while recording says so in place of
+            // the silence warning, which the microphone's own track no longer
+            // shows while Hex leaves it out.
+            let muted = crate::meeting::microphone_muted();
+            if muted {
+                status.push_str(" · ");
+                status.push_str(tr("Microphone muted"));
+            } else if warning.is_some() {
                 status.push_str(" · ");
                 status.push_str(tr("Microphone is silent"));
             }
+            let mute = crate::labs::meeting_microphone_mute().then(mute_title);
             MeetingMenu {
                 status: Some(status),
-                button_title: format!(" {elapsed}"),
+                button_title: button_timer(&elapsed, crate::labs::hide_meeting_menu_bar_timer()),
                 recording: true,
                 can_start: false,
                 can_stop: true,
+                mute,
                 sections: chapters
                     .iter()
                     .map(|chapter| {
@@ -875,14 +1028,18 @@ fn meeting_menu(state: &crate::meeting::watcher::MeetingMenuState, enabled: bool
                     .collect(),
             }
         }
-        MeetingMenuState::Transcribing => MeetingMenu {
+        MeetingMenuState::Transcribing { .. } => MeetingMenu {
             status: Some(tr("Transcribing meeting…").into()),
-            button_title: String::new(),
-            recording: false,
-            can_start: false,
-            can_stop: false,
-            sections: Vec::new(),
+            ..Default::default()
         },
+    }
+}
+
+fn button_timer(elapsed: &str, hide: bool) -> String {
+    if hide {
+        String::new()
+    } else {
+        format!(" {elapsed}")
     }
 }
 
@@ -892,6 +1049,17 @@ fn icon_shown(hide: bool, meeting_active: bool) -> bool {
     !hide || meeting_active
 }
 
+/// Labs › Mute the microphone while recording's row: choosing it does what
+/// the title says. Its title follows the switch itself, so a lab turned off
+/// under a muted recording reads Mute Microphone again as the row goes.
+fn mute_title() -> String {
+    if crate::meeting::microphone_muted() {
+        label("Unmute Microphone", tr("Unmute microphone"))
+    } else {
+        label("Mute Microphone", tr("Mute microphone"))
+    }
+}
+
 /// Labs › Pause from menu bar's row: Pause Hex while shortcuts run, Resume
 /// Hex while they are paused or a resume waits for a neutral keyboard.
 fn pause_title(suspended: bool) -> String {
@@ -899,6 +1067,39 @@ fn pause_title(suspended: bool) -> String {
         tr("Resume Hex").into()
     } else {
         tr("Pause Hex").into()
+    }
+}
+
+fn annotate_title(recording: bool) -> String {
+    if recording {
+        label("Stop Annotating", tr("Stop annotating"))
+    } else {
+        label("Annotate", tr("Annotate"))
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct AnnotateMenu {
+    shown: bool,
+    title: String,
+    key: Option<KeyEquivalent>,
+}
+
+fn annotate_menu(settings: &AppSettings, scrawl_running: bool, recording: bool) -> AnnotateMenu {
+    #[cfg(hex_capture)]
+    let shown = !crate::policy::Policy::current().locks(crate::policy::Lock::Annotate)
+        && (recording || (settings.capture.enabled && !scrawl_running));
+    #[cfg(not(hex_capture))]
+    let shown = {
+        let _ = (settings, scrawl_running, recording);
+        false
+    };
+    AnnotateMenu {
+        shown,
+        title: annotate_title(recording),
+        key: shown
+            .then(|| paste_last_key(Some(&settings.capture.hotkey)))
+            .flatten(),
     }
 }
 
@@ -995,12 +1196,11 @@ fn refresh_copy_dictation_audio() {
 /// is on (the row is hidden otherwise) and the newest History entry that
 /// kept its audio still has its WAV.
 fn copy_last_dictation_audio_enabled() -> bool {
-    crate::labs::copy_dictation_audio()
-        && crate::labs::keep_recordings()
-        && crate::macos_rune::runtime()
-            .and_then(|runtime| runtime.history())
-            .and_then(|history| history.newest_recording(crate::history::now_ms()))
-            .is_some()
+    crate::macos_rune::runtime()
+        .and_then(|runtime| runtime.history())
+        .as_ref()
+        .and_then(crate::history::recordings::newest_copyable)
+        .is_some()
 }
 
 /// Shows Restore Last Capture while Labs › Screenshots is on, as the menu
@@ -1034,17 +1234,18 @@ fn refresh_upcoming() {
         };
         let labels = rows.iter().map(|row| row.label.clone()).collect::<Vec<_>>();
         let meetings = rows.into_iter().map(|row| row.meeting).collect::<Vec<_>>();
-        let unchanged = {
+        let was_hidden = controller.upcoming_hidden.replace(false);
+        let unchanged = !was_hidden && {
             let current_labels = controller.upcoming_labels.borrow();
             let current_meetings = controller.upcoming_meetings.borrow();
             *current_labels == labels && *current_meetings == meetings
         };
-        controller.upcoming_header.setHidden(false);
-        controller.upcoming_separator.setHidden(false);
-        controller.upcoming_empty.setHidden(!labels.is_empty());
         if unchanged {
             return;
         }
+        controller.upcoming_header.setHidden(false);
+        controller.upcoming_separator.setHidden(false);
+        controller.upcoming_empty.setHidden(!labels.is_empty());
         for (index, item) in controller.upcoming_slots.iter().enumerate() {
             item.setHidden(index >= labels.len());
             if let Some(label) = labels.get(index) {
@@ -1061,6 +1262,9 @@ fn refresh_upcoming() {
 /// Hides the section and forgets what it showed, so showing it again writes
 /// every row anew.
 fn hide_upcoming(controller: &StatusItemController) {
+    if controller.upcoming_hidden.replace(true) {
+        return;
+    }
     controller.upcoming_header.setHidden(true);
     controller.upcoming_empty.setHidden(true);
     controller.upcoming_separator.setHidden(true);
@@ -1077,17 +1281,23 @@ fn hide_upcoming(controller: &StatusItemController) {
 /// Resume Hex while a resume waits for a neutral keyboard too.
 pub fn update_pause() {
     let on = crate::labs::pause_menu();
-    crate::shortcut_pause::reconcile(on);
+    if !on && crate::shortcut_pause::suspended() {
+        crate::shortcut_pause::reconcile(false);
+    }
     let title = pause_title(crate::shortcut_pause::suspended());
     STATUS_ITEM.with(|controller| {
         let controller = controller.borrow();
         let Some(controller) = controller.as_ref() else {
             return;
         };
-        controller.pause.setHidden(!on);
-        if *controller.pause_title.borrow() != title {
+        let mut state = controller.pause_state.borrow_mut();
+        if state.0 != Some(on) {
+            controller.pause.setHidden(!on);
+            state.0 = Some(on);
+        }
+        if state.1 != title {
             controller.pause.setTitle(&NSString::from_str(&title));
-            controller.pause_title.replace(title);
+            state.1 = title;
         }
     });
 }
@@ -1103,51 +1313,72 @@ fn restore_capture_enabled() -> bool {
 }
 
 fn update_title(status: &crate::desktop::host::DesktopUpdateStatus) -> String {
-    use crate::desktop::host::DesktopUpdateStatus;
-    match status {
-        DesktopUpdateStatus::ReadyToRestart => label("Restart to Update", tr("Restart to update")),
-        DesktopUpdateStatus::Available => label("Download Update…", tr("Download update")),
-        DesktopUpdateStatus::SwitchAvailable { channel, version } => {
-            format!("{}…", crate::updater::switch_label(channel, version))
-        }
-        _ => label("Check for Updates…", tr("Check for updates")),
-    }
+    crate::updater::menu_title(status)
 }
 
 /// While a meeting records, the updater refuses Restart to update, so the
 /// item that would ask for it is dimmed instead. Every other update row
 /// (Check for updates, Download update, a channel switch) stays usable.
 fn update_enabled(recording: bool, status: &crate::desktop::host::DesktopUpdateStatus) -> bool {
-    !(recording
-        && matches!(
-            status,
-            crate::desktop::host::DesktopUpdateStatus::ReadyToRestart
-        ))
+    crate::updater::offer_hold(status, recording).is_none()
+}
+
+fn apply_key_equivalent(item: &NSMenuItem, key: Option<&KeyEquivalent>) {
+    let (equivalent, modifiers) = key
+        .map(|key| (key.key.as_str(), key.modifiers))
+        .unwrap_or(("", NSEventModifierFlags::empty()));
+    item.setKeyEquivalent(&NSString::from_str(equivalent));
+    item.setKeyEquivalentModifierMask(modifiers);
+}
+
+/// Shows Annotate (or Stop Annotating while recording) with its shortcut
+/// while Annotate is on and Scrawl.app is not owning it.
+pub fn update_annotate(settings: &AppSettings) {
+    #[cfg(hex_capture)]
+    let (scrawl_running, recording) = (
+        crate::capture_host::scrawl_running(),
+        crate::capture_host::snapshot().recording.is_some(),
+    );
+    #[cfg(not(hex_capture))]
+    let (scrawl_running, recording) = (false, false);
+    let menu = annotate_menu(settings, scrawl_running, recording);
+    STATUS_ITEM.with(|c| {
+        let c = c.borrow();
+        let Some(c) = c.as_ref() else { return };
+        let mut state = c.annotate_state.borrow_mut();
+        if state.0 != Some(menu.shown) {
+            c.annotate.setHidden(!menu.shown);
+            state.0 = Some(menu.shown);
+        }
+        if state.1 != menu.title {
+            c.annotate.setTitle(&NSString::from_str(&menu.title));
+            state.1 = menu.title;
+        }
+        if state.2 != menu.key {
+            apply_key_equivalent(&c.annotate, menu.key.as_ref());
+            state.2 = menu.key;
+        }
+    });
+}
+
+fn refresh_annotate() {
+    if let Some(published) = crate::macos_rune::runtime().and_then(|r| r.published()) {
+        update_annotate(&published.settings);
+        update_paste_last(&published.settings);
+    }
 }
 
 /// Shows the saved Paste Last binding beside Paste Last Dictation, or
 /// nothing when it is unbound.
 pub fn update_paste_last(settings: &AppSettings) {
     let key = paste_last_key(settings.paste_last_hotkey.as_ref());
-    STATUS_ITEM.with(|controller| {
-        let controller = controller.borrow();
-        let Some(controller) = controller.as_ref() else {
-            return;
-        };
-        if *controller.paste_last_key.borrow() == key {
-            return;
+    STATUS_ITEM.with(|c| {
+        let c = c.borrow();
+        let Some(c) = c.as_ref() else { return };
+        if *c.paste_last_key.borrow() != key {
+            apply_key_equivalent(&c.paste_last, key.as_ref());
+            c.paste_last_key.replace(key);
         }
-        let (equivalent, modifiers) = key
-            .as_ref()
-            .map(|key| (key.key.as_str(), key.modifiers))
-            .unwrap_or(("", NSEventModifierFlags::empty()));
-        controller
-            .paste_last
-            .setKeyEquivalent(&NSString::from_str(equivalent));
-        controller
-            .paste_last
-            .setKeyEquivalentModifierMask(modifiers);
-        controller.paste_last_key.replace(key);
     });
 }
 
@@ -1187,11 +1418,23 @@ pub fn update_meeting(state: &crate::meeting::watcher::MeetingMenuState, enabled
         if controller.item.isVisible() != shown {
             controller.item.setVisible(shown);
         }
+        if controller
+            .last_meeting_menu
+            .borrow()
+            .as_ref()
+            .is_some_and(|(prev_enabled, prev_menu)| *prev_enabled == enabled && *prev_menu == menu)
+        {
+            return;
+        }
         let visible = enabled || menu.status.is_some();
         controller.meeting_separator.setHidden(!visible);
         controller.meeting_copy_last.setHidden(!visible);
         controller.meeting_start.setHidden(!menu.can_start);
         controller.meeting_stop.setHidden(!menu.can_stop);
+        controller.meeting_mute.setHidden(menu.mute.is_none());
+        if let Some(title) = &menu.mute {
+            controller.meeting_mute.setTitle(&NSString::from_str(title));
+        }
         controller.meeting_status.setHidden(menu.status.is_none());
         controller
             .meeting_sections
@@ -1218,7 +1461,7 @@ pub fn update_meeting(state: &crate::meeting::watcher::MeetingMenuState, enabled
                 .setTitle(&NSString::from_str(status));
         }
         let mut button_state = controller.meeting_button.borrow_mut();
-        if (*button_state != (menu.button_title.clone(), menu.recording))
+        if (button_state.0 != menu.button_title || button_state.1 != menu.recording)
             && let Some(button) = controller.item.button(mtm)
         {
             button.setTitle(&NSString::from_str(&menu.button_title));
@@ -1228,14 +1471,19 @@ pub fn update_meeting(state: &crate::meeting::watcher::MeetingMenuState, enabled
                 &controller.idle_symbol
             };
             button.setImage(Some(symbol));
-            *button_state = (menu.button_title, menu.recording);
+            button_state.0.clone_from(&menu.button_title);
+            button_state.1 = menu.recording;
         }
+        drop(button_state);
+        *controller.last_meeting_menu.borrow_mut() = Some((enabled, menu));
     });
 }
 
 #[cfg(test)]
 mod tests {
+    use super::vocabulary_menu::{add_vocabulary_term, open_vocabulary, vocabulary_list};
     use super::*;
+    use crate::dictation::vocabulary::VocabularyEntry;
 
     #[test]
     fn meeting_menu_offers_one_action_per_state() {
@@ -1244,15 +1492,18 @@ mod tests {
         assert!(idle.can_start && !idle.can_stop && idle.status.is_none());
         assert!(!meeting_menu(&MeetingMenuState::Idle, false).can_start);
         let started = std::time::Instant::now() - std::time::Duration::from_secs(754);
-        let recording_state = |title: &str, chapters, warning| MeetingMenuState::Recording {
-            started,
-            id: "1".into(),
-            title: title.into(),
-            chapters,
-            warning,
-        };
+        let recording_state =
+            |title: &str, chapters, warning, stopping| MeetingMenuState::Recording {
+                started,
+                started_at_ms: 1_700_000_000_000,
+                id: "1".into(),
+                title: title.into(),
+                chapters,
+                warning,
+                stopping,
+            };
         let recording = meeting_menu(
-            &recording_state("Zoom call — 2:30 PM", Vec::new(), None),
+            &recording_state("Zoom call — 2:30 PM", Vec::new(), None, false),
             false,
         );
         assert_eq!(
@@ -1264,6 +1515,7 @@ mod tests {
                 "A very long provisional title that keeps going past the limit",
                 Vec::new(),
                 None,
+                false,
             ),
             false,
         );
@@ -1279,6 +1531,7 @@ mod tests {
                 "Team sync",
                 Vec::new(),
                 Some(crate::meeting::TrackWarning::DigitalSilence),
+                false,
             ),
             false,
         );
@@ -1296,6 +1549,7 @@ mod tests {
                 "Team sync",
                 vec![chapter("Image storage", 0), chapter("Motion lint", 190_000)],
                 None,
+                false,
             ),
             false,
         );
@@ -1303,12 +1557,24 @@ mod tests {
             chaptered.sections,
             ["00:00 · Image storage", "03:10 · Motion lint"]
         );
-        let transcribing = meeting_menu(&MeetingMenuState::Transcribing, true);
+        let transcribing = meeting_menu(&MeetingMenuState::Transcribing { id: None }, true);
         assert!(!transcribing.can_start && !transcribing.can_stop);
         assert_eq!(
             transcribing.status.as_deref(),
             Some("Transcribing meeting…")
         );
+        // A stop under way keeps the recording visible with no Record and no
+        // Stop until the transcription row takes over.
+        let stopping = meeting_menu(&recording_state("Team sync", Vec::new(), None, true), true);
+        assert!(!stopping.can_start && !stopping.can_stop);
+        assert!(stopping.recording);
+        assert_eq!(stopping.status.as_deref(), Some("Stopping…"));
+    }
+
+    #[test]
+    fn button_timer_hides_elapsed_time_when_the_lab_is_on() {
+        assert_eq!(button_timer("12:34", false), " 12:34");
+        assert_eq!(button_timer("12:34", true), "");
     }
 
     #[test]
@@ -1330,16 +1596,20 @@ mod tests {
                 "—".into(),
                 "Recording".into(),
                 "Stop & Transcribe".into(),
+                "Mute Microphone".into(),
                 "Copy Section".into(),
                 "Record Meeting".into(),
                 "—".into(),
+                "Start Dictation".into(),
                 "Pause Hex".into(),
-                "Paste Last Dictation".into(),
+                "Annotate".into(),
+                "Paste Last".into(),
                 "Copy Last Dictation Audio".into(),
                 "Copy Recent Dictation".into(),
                 "Copy Last Meeting Transcript".into(),
                 "Restore Last Capture".into(),
                 "Speech Model".into(),
+                "Vocabulary".into(),
                 "—".into(),
                 "Settings…".into(),
                 "Check for Updates…".into(),
@@ -1353,7 +1623,7 @@ mod tests {
         for row in ROWS {
             let opens_submenu = matches!(
                 row,
-                Row::CopySection | Row::CopyRecentDictation | Row::SpeechModel
+                Row::CopySection | Row::CopyRecentDictation | Row::SpeechModel | Row::Vocabulary
             );
             let informational = matches!(row, Row::UpcomingHeader | Row::UpcomingEmpty);
             assert_eq!(
@@ -1378,11 +1648,41 @@ mod tests {
             ..HotkeyBinding::paste_last_default()
         };
         assert_eq!(paste_last_key(Some(&modifier_only)), None);
+        let mut with_fn = HotkeyBinding::paste_last_default();
+        with_fn.modifiers.function = true;
+        assert_eq!(
+            paste_last_key(Some(&with_fn)).unwrap().modifiers,
+            NSEventModifierFlags::Option | NSEventModifierFlags::Shift
+        );
         assert_eq!(menu_key("F12").as_deref(), Some("\u{F70F}"));
         assert_eq!(menu_key("Space").as_deref(), Some(" "));
         assert_eq!(menu_key(","), Some(",".into()));
         assert_eq!(menu_key("Mouse 4"), None);
         assert_eq!(menu_key("F99"), None);
+    }
+
+    #[cfg(hex_capture)]
+    #[test]
+    fn annotate_menu_shows_shortcut_when_enabled_and_hides_for_scrawl() {
+        let mut settings = AppSettings::default();
+        settings.capture.enabled = true;
+        let idle = annotate_menu(&settings, false, false);
+        assert!(idle.shown);
+        assert_eq!(idle.title, "Annotate");
+        let key = idle.key.expect("default ⌥⇧S key equivalent");
+        assert_eq!(key.key, "s");
+        assert_eq!(
+            key.modifiers,
+            NSEventModifierFlags::Option | NSEventModifierFlags::Shift
+        );
+
+        let recording = annotate_menu(&settings, false, true);
+        assert!(recording.shown);
+        assert_eq!(recording.title, "Stop Annotating");
+
+        assert!(!annotate_menu(&settings, true, false).shown);
+        settings.capture.enabled = false;
+        assert!(!annotate_menu(&settings, false, false).shown);
     }
 
     #[test]
@@ -1400,10 +1700,12 @@ mod tests {
         use crate::meeting::watcher::MeetingMenuState;
         let recording = MeetingMenuState::Recording {
             started: std::time::Instant::now() - std::time::Duration::from_secs(754),
+            started_at_ms: 1_700_000_000_000,
             id: "1".into(),
             title: "Team sync".into(),
             chapters: Vec::new(),
             warning: None,
+            stopping: false,
         };
 
         i18n::apply(Some("en"));
@@ -1456,6 +1758,16 @@ mod tests {
     }
 
     #[test]
+    fn the_dictation_row_reads_start_or_stop() {
+        assert_eq!(super::dictate::title(false), "Start Dictation");
+        assert_eq!(super::dictate::title(true), "Stop Dictation");
+        assert_eq!(Row::Dictate.title().as_deref(), Some("Start Dictation"));
+        assert!(Row::Dictate.action().is_some());
+        assert!(Row::Dictate.starts_hidden());
+        assert!(Row::Dictate.titled_by_state());
+    }
+
+    #[test]
     fn recent_dictations_show_on_one_short_line() {
         assert_eq!(
             recent_title("  Hello\nthere,\n\n  world  "),
@@ -1466,6 +1778,36 @@ mod tests {
         );
         assert_eq!(long, "A long dictation that goes on and on well past…");
         assert_eq!(long.chars().count(), 47);
+    }
+
+    #[test]
+    fn vocabulary_lists_the_last_five_terms_newest_first() {
+        let entry = |term: &str| VocabularyEntry {
+            term: term.into(),
+            sounds_like: Vec::new(),
+        };
+        let entries: Vec<_> = ["one", "two", "three", "four", "five", "six"]
+            .into_iter()
+            .map(entry)
+            .collect();
+        assert_eq!(
+            vocabulary_list(&entries).terms,
+            ["six", "five", "four", "three", "two"]
+        );
+        assert!(vocabulary_list(&[]).terms.is_empty());
+        assert_eq!(
+            vocabulary_list(&[entry(
+                "  A very long term that goes on and on well past one menu line  "
+            )])
+            .terms,
+            ["A very long term that goes on and on well past…"]
+        );
+        assert_eq!(
+            vocabulary_list(&[entry("Dax   Inc.\n")]).terms,
+            ["Dax Inc."]
+        );
+        assert_eq!(add_vocabulary_term(), "Add Term…");
+        assert_eq!(open_vocabulary(), "Open Vocabulary…");
     }
 
     #[test]

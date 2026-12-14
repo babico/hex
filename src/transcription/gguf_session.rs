@@ -14,7 +14,8 @@ use color_eyre::eyre::{Result, WrapErr, eyre};
 use crate::transcription::models::{
     AUTO_LANGUAGE, ModelDefinition, ModelRuntime, TranscriptionSelection,
 };
-use crate::transcription::transcript::TimestampLevel;
+use crate::transcription::stream_tuning::{StreamCache, StreamMenus, StreamTuning};
+use crate::transcription::transcript::{Heard, TimestampLevel};
 
 /// 8 s of audio reaches every stream window shape a dictation can use (the
 /// left context grows to 5.6 s), so the GPU driver compiles those kernels
@@ -56,7 +57,7 @@ pub(crate) fn validate_gguf_artifact(
     selection: &TranscriptionSelection,
     supports_language_detect: bool,
 ) -> Result<Option<String>> {
-    let ModelRuntime::Gguf(artifact) = definition.runtime else {
+    let ModelRuntime::Gguf(artifact) = &definition.runtime else {
         return Err(eyre!(
             "{} is not a GGUF transcription model",
             definition.name
@@ -129,11 +130,17 @@ impl RunKind {
 }
 
 /// How a session feeds its model the vocabulary.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum VocabularySlot {
     /// Parakeet's transducer heads, as a run extension (Labs).
     Bias,
-    /// The context prompt (Whisper, Qwen3-ASR), bounded to this many characters.
+    /// Qwen3-ASR's structured `RunOptions::vocabulary` list (space-joined in
+    /// `transcribe.cpp`), bounded by term count and total characters.
+    Terms {
+        max_terms: usize,
+        max_chars: usize,
+    },
+    /// The context prompt (Whisper), bounded to this many characters.
     Prompt(usize),
     None,
 }
@@ -149,11 +156,45 @@ impl VocabularySlot {
         {
             return Self::Bias;
         }
+        if architecture == "qwen3_asr" && model.supports(transcribe_cpp::Feature::Vocabulary) {
+            return Self::Terms {
+                max_terms: crate::dictation::vocabulary::MAX_QWEN_TERMS,
+                max_chars: crate::dictation::vocabulary::QWEN_VOCABULARY_CHARS,
+            };
+        }
         if !model.supports(transcribe_cpp::Feature::ContextPrompt) {
             return Self::None;
         }
         crate::dictation::vocabulary::prompt_chars(&architecture).map_or(Self::None, Self::Prompt)
     }
+}
+
+/// Whether a whole-clip run that would read the term list is skipped because
+/// the audio surely holds no speech: digital silence, or a detector that
+/// heard none. Qwen3-ASR reads its term list back as dictionary echoes on
+/// silence, room tone, clicks, and other transients, so a run over
+/// non-speech only invents vocabulary. A warm-up never takes the list, and
+/// Parakeet's engine bias needs no prompt, so neither is skipped.
+fn skips_speechless_terms_run(vocabulary: VocabularySlot, kind: RunKind, samples: &[f32]) -> bool {
+    kind.takes_vocabulary()
+        && matches!(vocabulary, VocabularySlot::Terms { .. })
+        && crate::transcription::speech_detector::holds_no_speech(samples)
+}
+
+/// Whether a finished run corrects the listed "sounds like" spellings after
+/// it: only a whole-clip run on a model that read the vocabulary as a prompt
+/// or term list (Whisper, Qwen3-ASR), or on a model with no vocabulary slot
+/// whose spellings are corrected anyway (`spellings_only`: Cohere Transcribe
+/// 2, GigaAM, SenseVoice, or a CTC head with Labs › Misheard as for every
+/// model on). Parakeet's bias
+/// already swaps the exact spelling in the engine.
+fn corrects_sounds_like(vocabulary: VocabularySlot, kind: RunKind, spellings_only: bool) -> bool {
+    kind.takes_vocabulary()
+        && match vocabulary {
+            VocabularySlot::Prompt(_) | VocabularySlot::Terms { .. } => true,
+            VocabularySlot::None => spellings_only,
+            VocabularySlot::Bias => false,
+        }
 }
 
 /// A run this recent leaves the weights resident (ggml keeps them so for three
@@ -171,6 +212,23 @@ pub(crate) struct OfflineGgufSession {
     /// The file's architecture, read once: Whisper trims its near-silent
     /// edges before a run.
     architecture: String,
+    /// What this model streams with, and the tuning it was probed for. Its
+    /// tuning stays unset until a probe ran past this session's gates.
+    streaming: StreamCache,
+    /// The Parakeet chunk menus the file carries, read when a tuning or the
+    /// first stream needs them; `None` until then, and when a model has none.
+    stream_menus: Option<StreamMenus>,
+    /// Whether `stream_menus` was read, so a lab turned on later reads the
+    /// header lazily instead of on every load.
+    stream_menus_read: bool,
+    /// The model file's path, kept for that lazy read.
+    stream_path: Option<std::path::PathBuf>,
+    /// Whether the model's family can stream at all, whatever device it
+    /// loaded on, read once from its capabilities.
+    supports_streaming: bool,
+    /// What a dictation's whole-clip run on Auto can be limited to (Labs ›
+    /// Only my languages); `None` for a model or language that can't be.
+    languages: Option<crate::transcription::auto_languages::ModelLanguages>,
 }
 
 impl OfflineGgufSession {
@@ -187,6 +245,9 @@ impl OfflineGgufSession {
         let session = model.session_with(&options)?;
         let vocabulary = VocabularySlot::of(&model);
         let architecture = model.arch();
+        let supports_streaming = model
+            .capabilities()
+            .is_ok_and(|capabilities| capabilities.supports_streaming);
         Ok(Self {
             model,
             session: Some(session),
@@ -194,7 +255,51 @@ impl OfflineGgufSession {
             last_run: None,
             vocabulary,
             architecture,
+            streaming: StreamCache::default(),
+            stream_menus: None,
+            stream_menus_read: false,
+            stream_path: None,
+            supports_streaming,
+            languages: None,
         })
+    }
+
+    /// Lets a dictation's whole-clip runs on Auto be limited to the chosen
+    /// languages `definition` knows (Labs › Only my languages).
+    pub(crate) fn limit_auto_languages(&mut self, definition: &ModelDefinition, language: &str) {
+        let engine = self
+            .model
+            .capabilities()
+            .ok()
+            .map(|capabilities| capabilities.allowed_languages.into());
+        self.languages = crate::transcription::auto_languages::ModelLanguages::for_selection(
+            definition, language, engine,
+        );
+    }
+
+    /// `options` limited to the chosen languages (Labs › Only my languages),
+    /// read now so a change applies from the next run, with the limit it got.
+    /// Only a dictation on Auto is limited; a run given a language isn't.
+    fn with_auto_languages<'a>(
+        &self,
+        options: Cow<'a, transcribe_cpp::RunOptions>,
+    ) -> (
+        Cow<'a, transcribe_cpp::RunOptions>,
+        Option<crate::transcription::auto_languages::LanguageLimit>,
+    ) {
+        let limit = self
+            .languages
+            .as_ref()
+            .filter(|_| options.language.is_none())
+            .and_then(|languages| languages.limit());
+        match limit {
+            Some(limit) => {
+                let mut limited = options.into_owned();
+                crate::transcription::auto_languages::apply(&mut limited, &limit);
+                (Cow::Owned(limited), Some(limit))
+            }
+            None => (options, None),
+        }
     }
 
     /// `options` with the vocabulary added, read now so a settings change
@@ -204,7 +309,9 @@ impl OfflineGgufSession {
     /// whole-clip run decodes the term alongside the greedy path; streams and
     /// TDT heads rescore the greedy transcript). Whisper and Qwen3-ASR read it
     /// as their context prompt (`crate::dictation::vocabulary::transcription_prompt`),
-    /// in whole-clip runs only.
+    /// in whole-clip runs only. A run that reads only the prompt has its
+    /// listed "sounds like" spellings corrected after the run instead
+    /// (`crate::dictation::vocabulary::correct_sounds_like`).
     fn with_vocabulary<'a>(
         &self,
         options: &'a transcribe_cpp::RunOptions,
@@ -219,6 +326,20 @@ impl OfflineGgufSession {
                         ..options.clone()
                     }),
                     None => Cow::Borrowed(options),
+                }
+            }
+            VocabularySlot::Terms {
+                max_terms,
+                max_chars,
+            } if !stream && options.vocabulary.is_empty() => {
+                let terms = crate::dictation::vocabulary::transcription_terms(max_terms, max_chars);
+                if terms.is_empty() {
+                    Cow::Borrowed(options)
+                } else {
+                    Cow::Owned(transcribe_cpp::RunOptions {
+                        vocabulary: terms,
+                        ..options.clone()
+                    })
                 }
             }
             VocabularySlot::Prompt(max_chars) if !stream && options.prompt.is_none() => {
@@ -244,74 +365,164 @@ impl OfflineGgufSession {
     /// Streams only on a GPU (Metal, Vulkan): a CPU stream re-encodes each
     /// overlapping window and would cost several times the offline compute.
     /// The probe also prewarms the stream graph (see
-    /// [`STREAM_PREWARM_SAMPLES`]). Without an extension
-    /// Parakeet buffers with its largest left, chunk, and right context
-    /// (Unified English: 5.6 s, 1.04 s, 1.04 s), its most accurate and least
-    /// compute-intensive setting. `HEX_STREAMING=0` keeps the model offline
-    /// and `HEX_STREAMING=1` streams on any device (diagnostics and CI);
-    /// `HEX_STREAM_CHUNK_MS` overrides the chunk and right context.
-    pub(crate) fn probe_stream(
-        &mut self,
-        options: &transcribe_cpp::RunOptions,
-        architecture: &str,
-    ) -> Option<transcribe_cpp::StreamOptions> {
+    /// [`STREAM_PREWARM_SAMPLES`]). Without an extension, or with one the
+    /// model's menu rejects, Parakeet buffers with its largest left, chunk,
+    /// and right context (Unified English: 5.6 s, 1.04 s, 1.04 s), its most
+    /// accurate and least compute-intensive setting. `HEX_STREAMING=0` keeps
+    /// the model offline and `HEX_STREAMING=1` streams on any device
+    /// (diagnostics and CI); `HEX_STREAM_CHUNK_MS` and `HEX_STREAM_RIGHT_MS`
+    /// override the geometry, and Labs › Faster live text picks a shorter
+    /// tuple from the model's own menus.
+    ///
+    /// Passing these gates is what lets [`Self::refresh_stream`] re-probe
+    /// later: a session that fails one never streams at all.
+    pub(crate) fn probe_stream(&mut self, options: &transcribe_cpp::RunOptions, model_path: &Path) {
         use transcribe_cpp::DeviceType;
         let forced = match std::env::var("HEX_STREAMING").as_deref() {
-            Ok("0") => return None,
+            Ok("0") => return,
             Ok("1") => true,
             _ => false,
         };
-        if !self
-            .model
-            .capabilities()
-            .is_ok_and(|capabilities| capabilities.supports_streaming)
-        {
-            return None;
+        if !self.supports_streaming {
+            return;
         }
-        let device_type = self.model.device().ok()?.device_type;
-        if !forced && !matches!(device_type, DeviceType::Gpu | DeviceType::Igpu) {
-            return None;
-        }
-        let chunk_ms = std::env::var("HEX_STREAM_CHUNK_MS")
-            .ok()
-            .and_then(|value| value.parse::<i32>().ok());
-        let stream_options = transcribe_cpp::StreamOptions {
-            family: (architecture == "parakeet" && chunk_ms.is_some()).then_some(
-                transcribe_cpp::StreamExtension::ParakeetBuffered(
-                    transcribe_cpp::ParakeetBufferedStreamOptions {
-                        left_ms: None,
-                        chunk_ms,
-                        right_ms: chunk_ms,
-                    },
-                ),
-            ),
-            ..Default::default()
+        let Some(device_type) = self.model.device().ok().map(|device| device.device_type) else {
+            return;
         };
+        if !forced && !matches!(device_type, DeviceType::Gpu | DeviceType::Igpu) {
+            return;
+        }
+        let tuning = self.tuning();
+        if self.architecture == "parakeet" {
+            self.stream_path = Some(model_path.to_path_buf());
+        }
+        if tuning.needs_menus() {
+            self.read_menus();
+        }
         let started = std::time::Instant::now();
-        let probe = self.with_stream(
+        let stream = self.probe_best(options, tuning);
+        self.streaming.record(tuning, stream);
+        if self.streaming.stream().is_some() {
+            tracing::info!(
+                ?device_type,
+                ?tuning,
+                menus = self.stream_menus.is_some(),
+                prewarm_ms = started.elapsed().as_millis(),
+                "streaming transcription is available"
+            );
+        }
+    }
+
+    /// Whether the model's family can stream on some device, so a model that
+    /// never streams is told apart from one whose device keeps it offline.
+    pub(crate) fn supports_streaming(&self) -> bool {
+        self.supports_streaming
+    }
+
+    /// The stream geometry this model streams with, as the last probe found
+    /// it.
+    pub(crate) fn stream_options(&self) -> Option<&transcribe_cpp::StreamOptions> {
+        self.streaming.stream()
+    }
+
+    /// The tuning this model streams with: only a Parakeet model (buffered or
+    /// cache-aware) has geometry to tune.
+    fn tuning(&self) -> StreamTuning {
+        StreamTuning::for_model(self.architecture == "parakeet", StreamTuning::current())
+    }
+
+    /// Reads the model's stream menus once, when a tuning or the first stream
+    /// needs them: a load with the lab off opens the header only then.
+    fn read_menus(&mut self) {
+        if self.stream_menus_read {
+            return;
+        }
+        let Some(path) = self.stream_path.as_deref() else {
+            return;
+        };
+        self.stream_menus_read = true;
+        self.stream_menus = StreamMenus::read(path);
+    }
+
+    /// Whether this model streams with Parakeet's buffered chunk menus rather
+    /// than a cache-aware window such as Nemotron's. A buffered model times its
+    /// first word later than its audio, which was measured on Unified English
+    /// and is assumed for a model with the same menus. Any other architecture,
+    /// and a file with no menus, is not buffered.
+    pub(crate) fn streams_buffered_parakeet(&mut self) -> bool {
+        if self.architecture != "parakeet" {
+            return false;
+        }
+        self.read_menus();
+        matches!(self.stream_menus, Some(StreamMenus::Buffered { .. }))
+    }
+
+    /// Re-probes while nothing records, when this process's tuning changed
+    /// since the last probe, so Labs › Faster live text applies to a later
+    /// capture without a restart. A session whose gated probe never ran, or
+    /// never passed, does nothing here.
+    pub(crate) fn refresh_stream(&mut self, options: &transcribe_cpp::RunOptions) {
+        let tuning = self.tuning();
+        if !self.streaming.wants(tuning) {
+            return;
+        }
+        if tuning.needs_menus() {
+            self.read_menus();
+        }
+        let probed = self.probe_best(options, tuning);
+        if !self.streaming.record(tuning, probed) {
+            tracing::warn!(
+                ?tuning,
+                "this stream geometry could not stream here; keeping the geometry in hand"
+            );
+        }
+    }
+
+    /// Probes the tuning's geometry, and the model's own default when that
+    /// geometry cannot stream here: an off-menu env value or a tuple the
+    /// model never trained for warns and keeps streaming, rather than
+    /// turning it off.
+    fn probe_best(
+        &mut self,
+        options: &transcribe_cpp::RunOptions,
+        tuning: StreamTuning,
+    ) -> Option<transcribe_cpp::StreamOptions> {
+        let requested = tuning.options(self.stream_menus.as_ref());
+        let mut probe = self.probe_silence(options, &requested);
+        let mut geometry = requested;
+        if probe.is_err() && geometry.family.is_some() {
+            tracing::warn!(
+                ?tuning,
+                "this stream geometry is outside the model's menu; using its default"
+            );
+            geometry = transcribe_cpp::StreamOptions::default();
+            probe = self.probe_silence(options, &geometry);
+        }
+        match probe {
+            Ok(()) => Some(geometry),
+            Err(error) => {
+                tracing::warn!(%error, "model advertises streaming but could not stream");
+                None
+            }
+        }
+    }
+
+    /// Runs [`STREAM_PREWARM_SAMPLES`] of silence through one stream, which
+    /// prewarms the stream graph too.
+    fn probe_silence(
+        &mut self,
+        options: &transcribe_cpp::RunOptions,
+        stream_options: &transcribe_cpp::StreamOptions,
+    ) -> transcribe_cpp::Result<()> {
+        self.with_stream(
             options,
-            &stream_options,
+            stream_options,
             &transcribe_cpp::CancelToken::new(),
             |stream| {
                 stream.feed(&vec![0.0; STREAM_PREWARM_SAMPLES])?;
                 stream.finalize().map(|_| ())
             },
-        );
-        match probe {
-            Ok(Ok(())) => {
-                tracing::info!(
-                    ?device_type,
-                    chunk_ms,
-                    prewarm_ms = started.elapsed().as_millis(),
-                    "streaming transcription is available"
-                );
-                Some(stream_options)
-            }
-            Ok(Err(error)) | Err(error) => {
-                tracing::warn!(%error, "model advertises streaming but could not stream");
-                None
-            }
-        }
+        )?
     }
 
     /// Runs `drive` against one live stream on this session, then rotates the
@@ -329,7 +540,15 @@ impl OfflineGgufSession {
             None => self.model.session_with(&self.options)?,
         };
         session.set_cancel_token(cancel);
-        let options = self.with_vocabulary(options, true);
+        // A live dictation on a Parakeet-decoded head blocks the scripts the
+        // chosen languages don't use as it streams (Nemotron 3.5 on Auto).
+        let (options, limit) = self.with_auto_languages(self.with_vocabulary(options, true));
+        if let Some(limit) = &limit {
+            tracing::info!(
+                allowed = limit.allowed.join(","),
+                "streaming an Auto dictation among the chosen languages"
+            );
+        }
         let result = session
             .stream(&options, stream_options)
             .map(|mut stream| drive(&mut stream));
@@ -369,6 +588,18 @@ impl OfflineGgufSession {
         options: &transcribe_cpp::RunOptions,
         kind: RunKind,
     ) -> transcribe_cpp::Result<transcribe_cpp::Transcript> {
+        if skips_speechless_terms_run(self.vocabulary, kind, samples) {
+            // Dictation pre-gates its audio, but files, meetings, and the local
+            // API reach the model directly. A term-list model reads its prompt
+            // back on silence, room tone, and clicks (#1568), so the list turns
+            // non-speech into dictionary echoes; nothing reached the model, so
+            // nothing runs and the transcript is empty.
+            tracing::info!(
+                audio_ms = samples.len() / 16,
+                "skipped a whole-clip run with no speech before a vocabulary prompt"
+            );
+            return Ok(transcribe_cpp::Transcript::default());
+        }
         // transcribe-cpp 0.1.x retains input-sized scheduler buffers for the
         // session lifetime. Drop each used session before creating its
         // successor so a long inference cannot pin that high-water mark or
@@ -384,17 +615,56 @@ impl OfflineGgufSession {
             true => self.with_vocabulary(options, false),
             false => Cow::Borrowed(options),
         };
-        let result =
-            keep_repetition_partial(session.run(samples, &options)).map(|mut transcript| {
+        // Labs › Only my languages; a warm-up is left alone.
+        let (options, limit) = match kind {
+            RunKind::Transcript => self.with_auto_languages(options),
+            RunKind::Warmup => (options, None),
+        };
+        // Parakeet's engine bias already writes a term in place of an exact
+        // "sounds like" spelling; a prompt model needs the spelling corrected
+        // after the run instead, and a model with no vocabulary slot doesn't
+        // get the list at all unless its spellings are corrected anyway
+        // (Labs › Misheard as for every model).
+        let correct_spellings = corrects_sounds_like(
+            self.vocabulary,
+            kind,
+            crate::dictation::vocabulary::corrects_spellings_only(),
+        );
+        let result = salvage_recoverable_outcome(session.run(samples, &options), kind).map(
+            |mut transcript| {
                 // Only the vocabulary sets a prompt, and a warm-up leaves it
                 // out, so it has no echo to drop; reading the effective
                 // options keeps that true by construction.
                 if let Some(prompt) = &options.prompt {
                     drop_prompt_echo(&mut transcript, prompt);
+                } else if matches!(self.vocabulary, VocabularySlot::Terms { .. })
+                    && !options.vocabulary.is_empty()
+                {
+                    drop_vocabulary_echo(&mut transcript, &options.vocabulary);
+                }
+                if let (Some(languages), Some(limit)) = (&self.languages, &limit) {
+                    languages.heard(
+                        limit,
+                        &crate::transcription::auto_languages::pick(&transcript),
+                    );
                 }
                 drop_subtitle_credit(&mut transcript);
+                tidy_cjk_spacing(&mut transcript);
+                if correct_spellings {
+                    crate::dictation::vocabulary::correct_sounds_like(&mut transcript);
+                }
+                if kind.takes_vocabulary() {
+                    // Labs › Sound-alike vocabulary, for every model.
+                    let language = transcript
+                        .language
+                        .clone()
+                        .or_else(|| options.language.clone())
+                        .unwrap_or_default();
+                    crate::dictation::vocabulary::correct_sound_alikes(&mut transcript, &language);
+                }
                 transcript
-            });
+            },
+        );
         drop(session);
         if result.is_ok()
             || (kind.counts_when_truncated()
@@ -442,7 +712,7 @@ impl OfflineGgufSession {
         samples: &[f32],
         options: &transcribe_cpp::RunOptions,
         max_audio_samples: Option<usize>,
-    ) -> Result<String> {
+    ) -> Result<Heard> {
         let (audio, _) = self.whisper_audio(samples);
         let samples = audio.as_ref();
         let Some(max_samples) =
@@ -450,10 +720,11 @@ impl OfflineGgufSession {
         else {
             return self
                 .run(samples, options)
-                .map(|transcript| transcript.text)
+                .map(|transcript| Heard::new(transcript.text, transcript.language))
                 .wrap_err("transcription failed");
         };
         let mut output = Vec::new();
+        let mut languages = Vec::new();
         for range in chunk_ranges(samples, max_samples) {
             let samples = &samples[range];
             if job_cancel().is_some_and(|cancel| cancel.is_cancelled()) {
@@ -472,9 +743,17 @@ impl OfflineGgufSession {
             let text = transcript.text.trim();
             if !text.is_empty() {
                 output.push(text.to_string());
+                languages.push(transcript.language);
             }
         }
-        Ok(output.join(" "))
+        Ok(Heard {
+            text: crate::transcription::cjk_spacing::tidy(
+                &crate::transcription::cjk_spacing::join_pieces(output.iter().map(String::as_str)),
+            ),
+            language: crate::transcription::transcript::agreed_language(
+                languages.iter().map(Option::as_deref),
+            ),
+        })
     }
 
     /// [`Self::transcribe_chunked`] with the model's own segment and word
@@ -524,7 +803,9 @@ impl OfflineGgufSession {
             timed.segments.extend(spans.segments);
             timed.words.extend(spans.words);
         }
-        timed.text = texts.join(" ");
+        timed.text = crate::transcription::cjk_spacing::tidy(
+            &crate::transcription::cjk_spacing::join_pieces(texts.iter().map(String::as_str)),
+        );
         Ok(timed)
     }
 }
@@ -732,17 +1013,38 @@ pub(crate) fn output_truncated(error: &color_eyre::eyre::Report) -> bool {
     })
 }
 
-/// transcribe-cpp 0.4 stops a decoder that starts looping and reports the text
-/// before the loop as an error; 0.2 returned the looped text as success. Keep
-/// returning text.
-fn keep_repetition_partial(
+/// Salvages partial transcripts from decodes stopped for repeating
+/// (transcribe-cpp 0.4+) or hitting the generation cap on real transcripts
+/// (for example Cohere Transcribe 2 looping on trailing silence to its
+/// 512-token cap), and treats tiny chunks rejected as too short as empty
+/// transcripts instead of failing the run. Warm-up runs keep
+/// `OutputTruncated` so callers log their own silence warm-up note.
+fn salvage_recoverable_outcome(
     result: transcribe_cpp::Result<transcribe_cpp::Transcript>,
+    kind: RunKind,
 ) -> transcribe_cpp::Result<transcribe_cpp::Transcript> {
     match result {
         Err(transcribe_cpp::Error::OutputRepetition {
             partial: Some(partial),
             ..
         }) => Ok(*partial),
+        Err(transcribe_cpp::Error::OutputTruncated {
+            message,
+            partial: Some(partial),
+        }) if matches!(kind, RunKind::Transcript) => {
+            tracing::warn!(
+                %message,
+                "transcription output hit the generation cap; salvaging partial transcript"
+            );
+            Ok(*partial)
+        }
+        Err(transcribe_cpp::Error::InputTooShort(message)) => {
+            tracing::debug!(
+                %message,
+                "audio chunk was too short for the model; returning an empty transcript"
+            );
+            Ok(transcribe_cpp::Transcript::default())
+        }
         result => result,
     }
 }
@@ -751,87 +1053,18 @@ fn ran_within(last_run: Option<Instant>, now: Instant, window: Duration) -> bool
     last_run.is_some_and(|last_run| now.saturating_duration_since(last_run) < window)
 }
 
-fn normalize_spoken(text: &str) -> String {
-    text.split_whitespace()
-        .filter_map(|word| {
-            let word = word.trim_matches(|character: char| character.is_ascii_punctuation());
-            if word.is_empty() {
-                return None;
-            }
-            let word = word.to_ascii_lowercase();
-            Some(match word.as_str() {
-                "zero" => "0".to_string(),
-                "one" => "1".to_string(),
-                "two" => "2".to_string(),
-                "three" => "3".to_string(),
-                "four" => "4".to_string(),
-                "five" => "5".to_string(),
-                "six" => "6".to_string(),
-                "seven" => "7".to_string(),
-                "eight" => "8".to_string(),
-                "nine" => "9".to_string(),
-                _ => word,
-            })
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
+#[cfg(test)]
+use crate::transcription::prompt_echo::normalize_spoken;
+use crate::transcription::prompt_echo::{drop_prompt_echo, drop_vocabulary_echo};
 
-/// Drops segments that only repeat the vocabulary prompt. Whisper and
-/// Qwen3-ASR can return their context prompt verbatim on silence or noise.
-/// Speech that merely contains a term is kept, and so is a single term:
-/// dictating the one listed name must still paste it.
-fn drop_prompt_echo(transcript: &mut transcribe_cpp::Transcript, prompt: &str) {
-    let is_separator = |character: char| matches!(character, ',' | ';' | '\n');
-    let hints = prompt
-        .split(is_separator)
-        .filter(|hint| !hint.trim().is_empty())
-        .count();
-    if hints < 2 {
-        return;
+/// Drops the spaces a model such as Nemotron 3.5 ASR puts between Chinese
+/// or Japanese characters (#3120) from the text and each segment.
+fn tidy_cjk_spacing(transcript: &mut transcribe_cpp::Transcript) {
+    use crate::transcription::cjk_spacing::tidy;
+    transcript.text = tidy(&transcript.text);
+    for segment in &mut transcript.segments {
+        segment.text = tidy(&segment.text);
     }
-    let normalize = |text: &str| normalize_spoken(&text.replace(is_separator, " "));
-    let prompt = normalize(prompt);
-    let echoes = |text: &str| normalize(text) == prompt;
-    if transcript.segments.is_empty() {
-        if echoes(&transcript.text) {
-            transcript.text.clear();
-            transcript.words.clear();
-        }
-        return;
-    }
-    if !transcript
-        .segments
-        .iter()
-        .any(|segment| echoes(&segment.text))
-    {
-        return;
-    }
-    let words = std::mem::take(&mut transcript.words);
-    let mut segments = Vec::new();
-    for mut segment in std::mem::take(&mut transcript.segments) {
-        if echoes(&segment.text) {
-            continue;
-        }
-        let first = (segment.first_word.max(0) as usize).min(words.len());
-        let last = (first + segment.n_words.max(0) as usize).min(words.len());
-        segment.first_word = transcript.words.len() as i32;
-        let index = segments.len() as i32;
-        transcript
-            .words
-            .extend(words[first..last].iter().cloned().map(|mut word| {
-                word.seg_index = index;
-                word
-            }));
-        segments.push(segment);
-    }
-    transcript.text = segments
-        .iter()
-        .map(|segment| segment.text.trim())
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    transcript.segments = segments;
 }
 
 /// Removes a subtitle credit the model appended to the end of the clip
@@ -890,502 +1123,5 @@ fn drop_subtitle_credit(transcript: &mut transcribe_cpp::Transcript) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalizes_spoken_numbers_and_punctuation() {
-        assert_eq!(normalize_spoken("Move LEFT, three!"), "move left 3");
-        assert_eq!(normalize_spoken("Ä ä A a ONE one"), "Ä ä a a 1 1");
-    }
-
-    #[test]
-    fn a_chunks_times_move_onto_the_clips_timeline_by_sample_position() {
-        // Offsets come from where a range starts, never from how many chunks
-        // produced text.
-        assert_eq!(sample_offset_ms(0), 0);
-        assert_eq!(sample_offset_ms(2 * 30 * 16_000), 60_000);
-        assert_eq!(sample_offset_ms(1_600), 100);
-
-        let shifted = timed_spans(
-            transcribe_cpp::Transcript {
-                text: "hello".into(),
-                segments: vec![transcribe_cpp::Segment {
-                    text: " hello ".into(),
-                    t0_ms: 0,
-                    t1_ms: 480,
-                    ..Default::default()
-                }],
-                words: vec![
-                    transcribe_cpp::Word {
-                        text: "hello".into(),
-                        t0_ms: 10,
-                        t1_ms: 480,
-                        ..Default::default()
-                    },
-                    transcribe_cpp::Word {
-                        text: "  ".into(),
-                        t0_ms: 500,
-                        t1_ms: 600,
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            },
-            sample_offset_ms(2 * 30 * 16_000),
-        );
-        assert_eq!(shifted.segments.len(), 1);
-        assert_eq!(
-            (
-                shifted.segments[0].start_ms,
-                shifted.segments[0].end_ms,
-                shifted.segments[0].text.as_str()
-            ),
-            (60_000, 60_480, "hello")
-        );
-        assert_eq!(shifted.words.len(), 1, "an empty word is dropped");
-        assert_eq!(
-            (shifted.words[0].start_ms, shifted.words[0].end_ms),
-            (60_010, 60_480)
-        );
-    }
-
-    #[test]
-    fn long_clip_ranges_cover_every_sample_once_within_the_limit() {
-        let samples = vec![0.2_f32; 3 * 16_000 + 123];
-        let max_samples = 16_000;
-        let ranges = chunk_ranges(&samples, max_samples);
-        assert_eq!(ranges.first().map(|range| range.start), Some(0));
-        assert_eq!(ranges.last().map(|range| range.end), Some(samples.len()));
-        for pair in ranges.windows(2) {
-            assert_eq!(pair[0].end, pair[1].start, "the ranges are contiguous");
-        }
-        for range in &ranges {
-            assert!(!range.is_empty(), "{range:?}");
-            assert!(range.len() <= max_samples, "{range:?}");
-        }
-        assert_eq!(
-            ranges.iter().map(|range| range.len()).sum::<usize>(),
-            samples.len()
-        );
-    }
-
-    #[test]
-    fn a_long_clip_is_cut_inside_a_silence_near_the_window_end() {
-        // Cohere's 35 s window, and a silent second inside the 5 s a cut is
-        // searched for at the end of the first window.
-        let max_samples = 35 * 16_000;
-        let mut samples = vec![0.25_f32; 44 * 16_000];
-        let gap = 31 * 16_000..32 * 16_000;
-        samples[gap.clone()].fill(0.0);
-        let ranges = chunk_ranges(&samples, max_samples);
-        assert_eq!(ranges.len(), 2);
-        let cut = ranges[0].end;
-        assert!(gap.contains(&cut), "cut at {cut} is outside {gap:?}");
-        assert_eq!(ranges[1].start, cut);
-    }
-
-    #[test]
-    fn a_clip_without_silence_still_cuts_in_the_search_region() {
-        let max_samples = 35 * 16_000;
-        let samples = vec![0.25_f32; 40 * 16_000];
-        let ranges = chunk_ranges(&samples, max_samples);
-        assert_eq!(ranges.len(), 2);
-        let cut = ranges[0].end;
-        assert!(
-            (max_samples - QUIET_SEARCH_SAMPLES..max_samples).contains(&cut),
-            "cut at {cut} is outside the last 5 s of the first window"
-        );
-        assert_eq!(
-            cut,
-            max_samples - QUIET_SPAN_SAMPLES / 2,
-            "every span is equally quiet, so the latest one wins"
-        );
-        assert!(ranges[1].len() <= max_samples);
-    }
-
-    #[test]
-    fn a_clip_that_fits_one_window_is_not_cut() {
-        let samples = vec![0.1_f32; 16_000];
-        assert_eq!(chunk_ranges(&samples, 30 * 16_000), vec![0..16_000]);
-        assert_eq!(chunk_ranges(&samples, 16_000), vec![0..16_000]);
-        assert!(chunk_ranges(&[], 16_000).is_empty());
-    }
-
-    #[test]
-    fn a_models_timestamp_kind_names_its_finest_level() {
-        for (kind, level) in [
-            (transcribe_cpp::TimestampKind::Word, TimestampLevel::Word),
-            (transcribe_cpp::TimestampKind::Token, TimestampLevel::Word),
-            (
-                transcribe_cpp::TimestampKind::Segment,
-                TimestampLevel::Segment,
-            ),
-            (transcribe_cpp::TimestampKind::Auto, TimestampLevel::Segment),
-            (transcribe_cpp::TimestampKind::None, TimestampLevel::None),
-        ] {
-            assert_eq!(timestamp_level(kind), level, "{kind:?}");
-        }
-    }
-
-    #[test]
-    fn only_a_completed_run_inside_the_window_counts_as_recent() {
-        let now = Instant::now();
-        let window = Duration::from_secs(60);
-        assert!(!ran_within(None, now, window), "a fresh load has not run");
-        assert!(ran_within(Some(now), now, window));
-        assert!(ran_within(Some(now - Duration::from_secs(59)), now, window));
-        assert!(!ran_within(
-            Some(now - Duration::from_secs(60)),
-            now,
-            window
-        ));
-    }
-
-    #[test]
-    fn a_decode_stopped_for_repeating_keeps_its_text_and_truncation_still_fails() {
-        let transcript = |text: &str| {
-            Some(Box::new(transcribe_cpp::Transcript {
-                text: text.into(),
-                ..Default::default()
-            }))
-        };
-        let repeated = keep_repetition_partial(Err(transcribe_cpp::Error::OutputRepetition {
-            message: "loop".into(),
-            partial: transcript("send it now"),
-        }));
-        assert_eq!(repeated.unwrap().text, "send it now");
-        let truncated = keep_repetition_partial(Err(transcribe_cpp::Error::OutputTruncated {
-            message: "budget".into(),
-            partial: transcript("send it"),
-        }));
-        assert!(matches!(
-            truncated,
-            Err(transcribe_cpp::Error::OutputTruncated { .. })
-        ));
-    }
-
-    #[test]
-    fn a_warmup_leaves_the_vocabulary_out_and_counts_when_truncated() {
-        assert!(
-            RunKind::Transcript.takes_vocabulary(),
-            "a transcript still gets the vocabulary"
-        );
-        assert!(
-            !RunKind::Warmup.takes_vocabulary(),
-            "silence plus a term list makes Qwen3-ASR read the list back (#1568)"
-        );
-        assert!(!RunKind::Transcript.counts_when_truncated());
-        assert!(RunKind::Warmup.counts_when_truncated());
-    }
-
-    #[test]
-    fn a_decode_stopped_at_its_output_limit_is_recognised_through_its_context() {
-        let truncated: Result<()> = Err(transcribe_cpp::Error::OutputTruncated {
-            message: "budget".into(),
-            partial: None,
-        })
-        .wrap_err("transcription failed");
-        assert!(output_truncated(&truncated.unwrap_err()));
-        let repeating: Result<()> = Err(transcribe_cpp::Error::OutputRepetition {
-            message: "loop".into(),
-            partial: None,
-        })
-        .wrap_err("transcription failed");
-        assert!(!output_truncated(&repeating.unwrap_err()));
-    }
-
-    #[test]
-    fn a_whisper_clip_is_trimmed_to_its_speech_plus_a_margin() {
-        // 10 s clip, speech from 5 s to 9 s.
-        assert_eq!(
-            whisper_span(160_000, "whisper", Some(80_000..144_000)),
-            72_000..152_000
-        );
-        // Speech up to an edge keeps that edge.
-        assert_eq!(
-            whisper_span(160_000, "whisper", Some(0..100_000)),
-            0..108_000
-        );
-        assert_eq!(
-            whisper_span(160_000, "whisper", Some(60_000..160_000)),
-            52_000..160_000
-        );
-        // Only Whisper trims, and only with speech bounds from the detector.
-        assert_eq!(
-            whisper_span(160_000, "cohere_asr", Some(80_000..144_000)),
-            0..160_000
-        );
-        assert_eq!(whisper_span(160_000, "whisper", None), 0..160_000);
-    }
-
-    #[test]
-    fn a_whisper_clip_is_trimmed_and_padded_to_a_chunks_minimum() {
-        // 10 s clip, speech from 9.0 s to 9.2 s. The 500 ms margin leaves
-        // 1.2 s, which every chunk pads to the 1.5 s minimum.
-        let samples = vec![0.25_f32; 160_000];
-        let (audio, start) = trimmed_audio(&samples, "whisper", Some(144_000..147_200));
-        assert_eq!(start, 136_000);
-        assert_eq!(audio.len(), 24_000);
-        assert!(audio[..19_200].iter().all(|&sample| sample == 0.25));
-        assert!(audio[19_200..].iter().all(|&sample| sample == 0.0));
-        // Another model, no detector, or speech reaching both edges: the clip
-        // is borrowed unchanged, with no copy or padding.
-        for (architecture, bounds) in [
-            ("cohere_asr", Some(144_000..147_200)),
-            ("whisper", None),
-            ("whisper", Some(0..160_000)),
-        ] {
-            let label = format!("{architecture} {bounds:?}");
-            let (audio, start) = trimmed_audio(&samples, architecture, bounds);
-            assert!(matches!(audio, Cow::Borrowed(_)), "{label}");
-            assert_eq!((start, audio.len()), (0, samples.len()));
-        }
-    }
-
-    #[test]
-    fn a_trimmed_chunks_times_stay_on_the_clips_timeline() {
-        // `transcribe_chunked_timed` asks `chunk_offset_ms` for the whole clip
-        // and for each chunk of the trimmed audio; this clip starts 8.5 s in,
-        // so its first chunk reports 8.5 s. The end-to-end timed run needs a
-        // model and is not run here.
-        let samples = vec![0.1_f32; 160_000];
-        let (audio, start) = trimmed_audio(&samples, "whisper", Some(144_000..147_200));
-        assert_eq!(start, 136_000);
-        assert_eq!(chunk_offset_ms(start, 0), 8_500);
-        let ranges = chunk_ranges(&audio, 16_000);
-        assert_eq!(ranges.len(), 2, "the padded clip is cut into two windows");
-        for range in &ranges {
-            assert_eq!(
-                chunk_offset_ms(start, range.start),
-                8_500 + sample_offset_ms(range.start),
-                "{range:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_long_clip_skips_only_chunks_the_detector_hears_no_speech_in() {
-        use crate::transcription::speech_detector::override_for_test;
-        let chunk = [0.0; 16_000];
-        {
-            let _silent = override_for_test(Some(false));
-            assert!(!chunk_may_hold_speech(&chunk));
-        }
-        {
-            let _speech = override_for_test(Some(true));
-            assert!(chunk_may_hold_speech(&chunk));
-        }
-        let _unavailable = override_for_test(None);
-        assert!(
-            chunk_may_hold_speech(&chunk),
-            "no detector keeps every chunk"
-        );
-    }
-
-    #[test]
-    fn gpu_sessions_bound_decoder_threads_and_cpu_sessions_keep_library_default() {
-        use transcribe_cpp::DeviceType;
-        assert_eq!(session_options(DeviceType::Gpu).n_threads, 1);
-        assert_eq!(session_options(DeviceType::Igpu).n_threads, 1);
-        assert_eq!(session_options(DeviceType::Cpu).n_threads, 0);
-        assert_eq!(session_options(DeviceType::Accel).n_threads, 0);
-    }
-
-    fn segment(text: &str, first_word: i32, n_words: i32) -> transcribe_cpp::Segment {
-        transcribe_cpp::Segment {
-            text: text.into(),
-            first_word,
-            n_words,
-            ..Default::default()
-        }
-    }
-
-    fn transcript(segments: &[&str]) -> transcribe_cpp::Transcript {
-        let mut transcript = transcribe_cpp::Transcript::default();
-        let mut first_word = 0;
-        for text in segments {
-            let n_words = text.split_whitespace().count() as i32;
-            transcript.segments.push(segment(text, first_word, n_words));
-            for word in text.split_whitespace() {
-                transcript.words.push(transcribe_cpp::Word {
-                    text: word.into(),
-                    ..Default::default()
-                });
-            }
-            first_word += n_words;
-        }
-        transcript.text = segments.join(" ");
-        transcript
-    }
-
-    fn words(transcript: &transcribe_cpp::Transcript) -> Vec<&str> {
-        transcript
-            .words
-            .iter()
-            .map(|word| word.text.as_str())
-            .collect()
-    }
-
-    #[test]
-    fn prompt_echo_is_dropped() {
-        let mut echo = transcript(&["T3 Code, Ottobit."]);
-        drop_prompt_echo(&mut echo, "t3 code, ottobit");
-        assert_eq!(echo.text, "");
-        assert!(echo.segments.is_empty());
-        assert!(echo.words.is_empty());
-
-        let mut unsegmented = transcribe_cpp::Transcript {
-            text: " T3 Code, Ottobit. ".into(),
-            ..Default::default()
-        };
-        drop_prompt_echo(&mut unsegmented, "T3 Code, Ottobit");
-        assert_eq!(unsegmented.text, "");
-    }
-
-    #[test]
-    fn speech_containing_the_hints_is_kept() {
-        let mut speech = transcript(&["We shipped T3 Code today"]);
-        let before = speech.clone();
-        drop_prompt_echo(&mut speech, "T3 Code");
-        assert_eq!(speech, before);
-    }
-
-    #[test]
-    fn only_the_echo_segment_is_removed() {
-        let mut mixed = transcript(&["Let's ship it.", "T3 Code, Ottobit."]);
-        drop_prompt_echo(&mut mixed, "T3 Code, Ottobit");
-        assert_eq!(mixed.text, "Let's ship it.");
-        assert_eq!(mixed.segments.len(), 1);
-        assert_eq!(words(&mixed), ["Let's", "ship", "it."]);
-
-        let mut leading = transcript(&["T3 Code, Ottobit.", "Let's ship it."]);
-        drop_prompt_echo(&mut leading, "T3 Code, Ottobit");
-        assert_eq!(leading.text, "Let's ship it.");
-        assert_eq!(words(&leading), ["Let's", "ship", "it."]);
-        assert_eq!(
-            (leading.segments[0].first_word, leading.segments[0].n_words),
-            (0, 3)
-        );
-    }
-
-    #[test]
-    fn single_hint_dictation_is_kept() {
-        let mut dictation = transcript(&["Ottobit."]);
-        let before = dictation.clone();
-        drop_prompt_echo(&mut dictation, "Ottobit");
-        assert_eq!(dictation, before);
-
-        let mut spaced = transcript(&["T3 Code Ottobit"]);
-        let before = spaced.clone();
-        drop_prompt_echo(&mut spaced, "T3 Code Ottobit");
-        assert_eq!(spaced, before);
-    }
-
-    #[test]
-    fn hints_without_spaces_after_commas_are_matched() {
-        let mut echo = transcript(&["T3 Code, Ottobit."]);
-        drop_prompt_echo(&mut echo, "T3 Code,Ottobit");
-        assert_eq!(echo.text, "");
-
-        let mut joined = transcript(&["T3 Code;Ottobit"]);
-        drop_prompt_echo(&mut joined, "T3 Code\nOttobit");
-        assert_eq!(joined.text, "");
-    }
-
-    #[test]
-    fn a_trailing_subtitle_credit_is_dropped_from_text_segments_and_words() {
-        let mut own = transcript(&["On se voit demain.", "Sous-titrage Société Radio-Canada"]);
-        drop_subtitle_credit(&mut own);
-        assert_eq!(own.text, "On se voit demain.");
-        assert_eq!(own.segments.len(), 1);
-        assert_eq!(words(&own), ["On", "se", "voit", "demain."]);
-
-        let mut joined = transcript(&["On se voit demain. Sous-titrage Société Radio-Canada"]);
-        drop_subtitle_credit(&mut joined);
-        assert_eq!(joined.text, "On se voit demain.");
-        assert_eq!(joined.segments[0].text, "On se voit demain.");
-        assert_eq!(joined.segments[0].n_words, 4);
-        assert_eq!(words(&joined), ["On", "se", "voit", "demain."]);
-
-        let mut speech = transcript(&["Sous-titrage Société Radio-Canada, c'est la fin."]);
-        let before = speech.clone();
-        drop_subtitle_credit(&mut speech);
-        assert_eq!(speech, before);
-    }
-
-    #[test]
-    fn an_empty_prompt_drops_nothing() {
-        let mut silence = transcribe_cpp::Transcript::default();
-        drop_prompt_echo(&mut silence, "  ");
-        assert_eq!(silence, transcribe_cpp::Transcript::default());
-    }
-
-    fn validate_auto(
-        model: crate::transcription::models::TranscriptionModelId,
-        supports_language_detect: bool,
-    ) -> Result<Option<String>> {
-        let definition = crate::transcription::models::definition(model);
-        let ModelRuntime::Gguf(artifact) = definition.runtime else {
-            panic!("{} is not a GGUF model", definition.name);
-        };
-        validate_gguf_artifact(
-            Path::new("catalog.gguf"),
-            definition,
-            artifact.architecture,
-            artifact.variant,
-            &TranscriptionSelection {
-                model,
-                language: AUTO_LANGUAGE.into(),
-            },
-            supports_language_detect,
-        )
-    }
-
-    #[test]
-    fn auto_needs_detection_only_from_models_that_take_a_language_hint() {
-        use crate::transcription::models::TranscriptionModelId;
-
-        // Parakeet v2 takes the language as a hint and its file detects none.
-        assert!(validate_auto(TranscriptionModelId::ParakeetV2, false).is_err());
-        // A no-hint model never receives Auto as a hint, so the file's
-        // lang_detect metadata does not gate it (Granite's pinned file says 0).
-        for model in [
-            TranscriptionModelId::ParakeetV3,
-            TranscriptionModelId::ParakeetUltra,
-            TranscriptionModelId::Orukeet,
-            TranscriptionModelId::FluidSpeechPro,
-            TranscriptionModelId::GraniteSpeech5,
-        ] {
-            assert_eq!(validate_auto(model, false).unwrap(), None, "{model:?}");
-        }
-        // A hint-taking model that detects still runs Auto with no hint.
-        assert_eq!(
-            validate_auto(TranscriptionModelId::WhisperLargeV3Turbo, true).unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn a_job_cancel_token_is_installed_only_inside_its_scope() {
-        let outer = transcribe_cpp::CancelToken::new();
-        let inner = transcribe_cpp::CancelToken::new();
-        assert!(job_cancel().is_none());
-        with_job_cancel(&outer, || {
-            with_job_cancel(&inner, || {
-                inner.cancel();
-                assert!(job_cancel().unwrap().is_cancelled());
-            });
-            assert!(
-                !job_cancel().unwrap().is_cancelled(),
-                "the outer job is restored"
-            );
-        });
-        assert!(job_cancel().is_none());
-        let _ = std::panic::catch_unwind(|| with_job_cancel(&outer, || panic!("run failed")));
-        assert!(
-            job_cancel().is_none(),
-            "a panicking run still uninstalls its token"
-        );
-    }
-}
+#[path = "gguf_session_tests.rs"]
+mod tests;

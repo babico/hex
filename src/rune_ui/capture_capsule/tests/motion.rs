@@ -16,7 +16,7 @@ fn scripts() -> Vec<Script> {
             name: "picker",
             beats: vec![
                 (0.2, stage(Stage::Recording)),
-                (0.2, In(Input::Chips)),
+                (0.2, Click(Id::Source)),
                 (1.2, Click(Id::Mode(Mode::Area))),
                 (2.0, Click(Id::Mode(Mode::Window))),
                 (2.8, Click(Id::Mode(Mode::Screen))),
@@ -29,7 +29,7 @@ fn scripts() -> Vec<Script> {
             name: "record-window",
             beats: vec![
                 (0.2, stage(Stage::Recording)),
-                (0.2, In(Input::Chips)),
+                (0.2, Click(Id::Source)),
                 (1.2, Click(Id::Mode(Mode::Window))),
                 // The pick's own recording: a window, so no chips.
                 (2.2, stage(Stage::Recording)),
@@ -45,7 +45,7 @@ fn scripts() -> Vec<Script> {
             beats: vec![
                 (0.1, In(Input::Phone(true))),
                 (0.2, stage(Stage::Recording)),
-                (0.2, In(Input::Chips)),
+                (0.2, Click(Id::Source)),
                 (1.6, Click(Id::Mode(Mode::Iphone))),
                 // The phone's capture takes the capsule over.
                 (1.9, stage(Stage::Recording)),
@@ -69,7 +69,7 @@ fn scripts() -> Vec<Script> {
         },
         Script {
             name: "chips-close",
-            beats: vec![(0.2, stage(Stage::Recording)), (1.0, In(Input::Chips))],
+            beats: vec![(0.2, stage(Stage::Recording)), (1.0, Click(Id::Source))],
             end: 5.6,
         },
         // Escape ends nothing while recording; ✕ asks, and Discard ends it.
@@ -108,7 +108,7 @@ fn scripts() -> Vec<Script> {
                 (0.2, stage(Stage::Transcribing)),
                 (1.2, In(Input::Routed(rule()))),
                 (2.4, stage(Stage::Recording)),
-                (2.6, In(Input::Chips)),
+                (2.6, Click(Id::Source)),
                 (3.4, Click(Id::Mode(Mode::Area))),
             ],
             end: 5.0,
@@ -168,10 +168,9 @@ fn scripts() -> Vec<Script> {
             ],
             end: 5.4,
         },
-        // Every flow's whole path (`HEX_CAPSULE_FLOW`): a recording that
-        // ⌥⇧S stops (the host's stages), the guesses come, one is picked (the toast's ⇥ then ⏎,
-        // the rest a digit), Sent with Undo, gone; then a saved rule sends
-        // on its own and leaves by itself.
+        // The whole path: a recording that ⌥⇧S stops (the host's stages),
+        // the guesses come, one is picked, Sent with Undo, gone; then a
+        // saved rule sends on its own and leaves by itself.
         Script {
             name: "flow",
             beats: flow_beats(),
@@ -187,20 +186,14 @@ fn scripts() -> Vec<Script> {
 
 fn flow_beats() -> Vec<(f64, Beat)> {
     let stage = |s| In(Input::Stage(s));
-    let toast = super::tuning::get().flow == super::tuning::CapsuleFlow::Toast;
     let mut beats = vec![
         (0.2, stage(Stage::Recording)),
         (1.6, stage(Stage::Stopping)),
         (1.8, stage(Stage::Transcribing)),
         (2.4, stage(Stage::Done)),
         (2.4, In(Input::Routed(guess()))),
+        (3.8, In(Input::SendRow(0))),
     ];
-    if toast {
-        beats.push((3.1, In(Input::Cycle(1))));
-        beats.push((3.8, In(Input::Send { always: false })));
-    } else {
-        beats.push((3.8, In(Input::SendRow(0))));
-    }
     beats.extend([
         (6.4, stage(Stage::Transcribing)),
         (7.0, stage(Stage::Done)),
@@ -254,7 +247,7 @@ fn play(
         crate::rune_ui::offscreen::runtime(state, view, (PANEL_W, PANEL_H), env(dark), text());
     rt.poll = Some(poll);
     rt.set_system_reduced_motion(variant == Variant::Reduced);
-    rt.scene.set_trace(trace);
+    rt.set_trace(trace);
     rt.frame(0.0);
     let mut next = 0;
     let mut samples = Vec::new();
@@ -298,7 +291,7 @@ fn play(
         });
         frame(&mut rt, index);
     }
-    if let Some(mut trace) = rt.scene.take_trace() {
+    if let Some(mut trace) = rt.take_trace() {
         trace.flush().unwrap();
     }
     let actions = actions.lock().unwrap().clone();
@@ -587,30 +580,37 @@ fn capture_capsule_hover_snapshots() {
     }
 }
 
-/// Clicking any of the capsule's choices does what it says, in every flow:
-/// a suggestion, a search result, Search, Undo and the list it brings
-/// back, ✕, and each flow's picks. The tap's press
-/// arrives before the click, so a click on the list must not read as a
-/// click away from it.
+/// Clicking any of the capsule's choices does what it says: a suggestion,
+/// a search result, Search, Undo and the list it brings back, and ✕. The
+/// tap's press arrives before the click, so a click on the list must not
+/// read as a click away from it.
 #[test]
 fn clicks_on_the_capsule_do_what_they_say() {
-    use super::tuning::{self, CapsuleFlow};
     let routed = |route: Route| vec![processing_input(), Input::Routed(route)];
     let send = |to: &str| Action::Send {
         to: to.into(),
         always: None,
     };
-    tuning::with_flow(CapsuleFlow::List, || {
+    {
         let written = Input::Written {
             bundle: "marked.scrawl".into(),
             routing: true,
         };
-        let (mut rt, actions) = live(vec![written.clone(), Input::Routed(guess())]);
+        // Without suggestions, Paste acts directly on the saved capture.
+        let (mut rt, actions) = live(vec![Input::Written {
+            bundle: "marked.scrawl".into(),
+            routing: false,
+        }]);
         click_on(&mut rt, "paste", 0);
         assert_eq!(
             *actions.lock().unwrap(),
             [Action::Paste("marked.scrawl".into())]
         );
+
+        // With a suggestion, clicking the left half of the split chip sends at once.
+        let (mut rt, actions) = live(vec![written.clone(), Input::Routed(guess())]);
+        click_on(&mut rt, "send", 0);
+        assert_eq!(*actions.lock().unwrap(), [send("SEER")]);
 
         // Return in the explicitly opened search confirms its selected row once.
         let (mut rt, actions) = live(vec![written, Input::Routed(guess()), Input::OpenList]);
@@ -619,22 +619,19 @@ fn clicks_on_the_capsule_do_what_they_say() {
         tap(&mut rt, Input::Send { always: false });
         assert_eq!(*actions.lock().unwrap(), [send("HEX")]);
 
-        // A suggestion in the list under the capsule.
+        // Clicking ⌄ opens the Send-to list without sending; clicking a row sends there.
         let (mut rt, actions) = live(routed(guess()));
+        click_on(&mut rt, "more", 0);
+        assert!(keys(&rt).iter().any(|k| k == "field"), "{:?}", keys(&rt));
         click_on(&mut rt, "row-HEX", 0);
         assert_eq!(*actions.lock().unwrap(), vec![send("HEX")]);
 
-        // A search result, opened over the suggestions.
+        // A search result in the opened list.
         let mut inputs = routed(guess());
         inputs.push(Input::OpenList);
         let (mut rt, actions) = live(inputs);
         click_on(&mut rt, "row-RUNE", 0);
         assert_eq!(*actions.lock().unwrap(), vec![send("RUNE")]);
-
-        // The magnifier opens the search without picking a destination.
-        let (mut rt, _) = live(routed(guess()));
-        click_on(&mut rt, "search", 0);
-        assert!(keys(&rt).iter().any(|k| k == "field"), "{:?}", keys(&rt));
 
         // A rule's send: pointing at Undo holds it, Undo takes it back and
         // offers the list again, where a click redirects it.
@@ -656,17 +653,6 @@ fn clicks_on_the_capsule_do_what_they_say() {
         let (mut rt, _) = live(routed(rule()));
         click_on(&mut rt, "close", 0);
         assert_eq!(rt.state.surface.pres, Pres::Hidden);
-    });
-    for flow in [
-        CapsuleFlow::Cursor,
-        CapsuleFlow::Notch,
-        CapsuleFlow::MenuBar,
-    ] {
-        tuning::with_flow(flow, || {
-            let (mut rt, actions) = live(routed(guess()));
-            click_on(&mut rt, "pick", 1);
-            assert_eq!(*actions.lock().unwrap(), vec![send("HEX")], "{flow:?}");
-        });
     }
 }
 
@@ -676,7 +662,6 @@ fn clicks_on_the_capsule_do_what_they_say() {
 /// and in the search.
 #[test]
 fn shift_marks_and_saves_the_row_under_the_pointer() {
-    use super::tuning::{self, CapsuleFlow};
     let always = |rt: &Runtime<CapsuleState>| -> Vec<String> {
         let Pres::Done(super::flow::Done {
             open: Some((_, list)),
@@ -690,13 +675,15 @@ fn shift_marks_and_saves_the_row_under_the_pointer() {
             .map(|dest| dest.name.clone())
             .collect()
     };
-    tuning::with_flow(CapsuleFlow::List, || {
+    {
         for search in [false, true] {
-            let mut inputs = vec![processing_input(), Input::Routed(guess())];
-            if search {
-                inputs.push(Input::OpenList);
-            }
+            let inputs = if search {
+                vec![processing_input(), Input::Routed(guess()), Input::OpenList]
+            } else {
+                vec![processing_input(), Input::Routed(rule()), Input::Undo]
+            };
             let (mut rt, actions) = live(inputs);
+            actions.lock().unwrap().clear();
             point_at(&mut rt, "row-HOME");
             tap(&mut rt, Input::Shift(true));
             assert_eq!(always(&rt), ["HOME"], "search: {search}");
@@ -712,7 +699,7 @@ fn shift_marks_and_saves_the_row_under_the_pointer() {
                 "search: {search}"
             );
         }
-    });
+    }
 }
 
 fn processing_input() -> Input {
@@ -747,7 +734,7 @@ fn capture_capsule_motion() {
     let only = std::env::var("HEX_CAPSULE_SCRIPTS").ok();
     // `HEX_CAPSULE_FRAMES=all` writes Reduce Motion's frames too.
     let reduced_frames = std::env::var("HEX_CAPSULE_FRAMES").is_ok_and(|v| v == "all");
-    top_line_from_env();
+    undo_from_env();
     let mut report = Vec::new();
     for script in scripts() {
         if only
@@ -1124,7 +1111,7 @@ fn play_picker(
     );
     rt.poll = Some(picker::poll);
     rt.set_system_reduced_motion(variant == Variant::Reduced);
-    rt.scene.set_trace(trace);
+    rt.set_trace(trace);
     rt.frame(0.0);
     let mut pointer = script.start.pointer.unwrap_or([0.0, 0.0]);
     let mut glide: Option<Glide> = None;
@@ -1192,7 +1179,7 @@ fn play_picker(
         });
         frame(&mut rt, index);
     }
-    if let Some(mut trace) = rt.scene.take_trace() {
+    if let Some(mut trace) = rt.take_trace() {
         trace.flush().unwrap();
     }
     let actions = actions.lock().unwrap().clone();
@@ -1299,8 +1286,8 @@ fn run_for(rt: &mut Runtime<PickerState>, secs: f64) {
 }
 
 /// A second display may sit left of or above the primary, at a negative
-/// origin. The picker's rect is global, so it targets the primary display;
-/// targeting the one under the pointer would add that origin twice.
+/// origin. The picker's rect is read from its display's top-left: on the
+/// Mac, the primary display's, the global origin.
 #[test]
 fn the_picker_covers_the_display_under_the_pointer_wherever_it_sits() {
     assert_eq!(picker::DISPLAY, rune::DisplayTarget::Primary);
@@ -1386,6 +1373,7 @@ fn a_pick_that_goes_nowhere_brings_the_picker_back() {
 /// calm frames in `<folder>/frames/<script>-calm-<theme>/`.
 #[test]
 fn picker_stills_and_motion() {
+    recording_dim_stills();
     let snaps = std::env::var_os("HEX_CAPSULE_SNAPS").map(std::path::PathBuf::from);
     let motion = std::env::var_os("HEX_CAPSULE_MOTION").map(std::path::PathBuf::from);
     if snaps.is_none() && motion.is_none() {
@@ -1496,4 +1484,225 @@ fn picker_stills_and_motion() {
         }
     }
     std::fs::write(folder.join("onscreen-report.txt"), report.join("\n") + "\n").unwrap();
+}
+
+/// `HEX_CAPSULE_SNAPS=<folder>` also writes the recording dim over the
+/// picker's desktop, as an area and a window record, light and dark: the
+/// picker's own dim and outline, untinted.
+#[cfg(target_os = "macos")]
+fn recording_dim_stills() {
+    use super::recording_dim::{self, DimState};
+    let Some(folder) = std::env::var_os("HEX_CAPSULE_SNAPS").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let Ok(gpu) = rune::render::Gpu::try_new(rune::render::Gpu::instance(), None) else {
+        return;
+    };
+    std::fs::create_dir_all(&folder).unwrap();
+    let display = [0.0, 0.0, DISPLAY[0], DISPLAY[1]];
+    let window = picker::tests::windows()[0].frame;
+    for (name, kind, target) in [
+        (
+            "recording-dim-area",
+            picker::Kind::Area,
+            [340.0, 200.0, 300.0, 180.0],
+        ),
+        ("recording-dim-window", picker::Kind::Window, window),
+    ] {
+        for dark in [false, true] {
+            let theme = if dark { "dark" } else { "light" };
+            let mut rt = crate::rune_ui::offscreen::runtime(
+                DimState::still(display, kind, target),
+                recording_dim::view,
+                (DISPLAY[0], DISPLAY[1]),
+                env(dark),
+                text(),
+            );
+            let (w, h) = ((DISPLAY[0] * 2.0) as u32, (DISPLAY[1] * 2.0) as u32);
+            let pixels = crate::rune_ui::offscreen::draw(&gpu, &mut rt, w, h);
+            rune::render::write_png(&folder.join(format!("{name}-{theme}.png")), w, h, &pixels)
+                .unwrap();
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn recording_dim_stills() {}
+
+/// The Undo ring's drawn length: every stroke as wide as its line. The
+/// faint track under it stands still, so only the line changes it.
+fn ring_length(rt: &Runtime<CapsuleState>) -> f32 {
+    rt.instances
+        .iter()
+        .filter(|q| q.params[1] == rune::render::KIND_SEGMENT && (q.params[0] - 1.5).abs() < 0.01)
+        .map(|q| (q.radii[2] - q.radii[0]).hypot(q.radii[3] - q.radii[1]))
+        .sum()
+}
+
+/// The Undo ring drains by about the same small step every frame, stands
+#[test]
+fn the_live_search_caret_blinks_resets_on_typing_and_keeps_focus_on_list_press() {
+    let (mut rt, _) = live(vec![processing_input(), Input::Routed(guess())]);
+    rt.update(|s, tx| {
+        s.inbox.push(Input::OpenList);
+        tx.wake_after(std::time::Duration::ZERO);
+    });
+    for _ in 0..12 {
+        rt.frame(1.0 / FPS);
+    }
+    assert!(
+        search_caret_x(&rt).is_some(),
+        "caret starts solid when search opens"
+    );
+    // Advance into the off half of the 0.53 s blink cycle (settle ran 1.0 s from t=0,
+    // wait 0.6 s past the latest reset).
+    let mut saw_off = false;
+    let mut saw_on_again = false;
+    for _ in 0..80 {
+        rt.frame(1.0 / FPS);
+        match (saw_off, search_caret_x(&rt).is_some()) {
+            (false, false) => saw_off = true,
+            (true, true) => {
+                saw_on_again = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_off && saw_on_again, "caret blinks off and back on");
+
+    // Advance until caret is in its off phase, then type: it must light immediately.
+    while search_caret_x(&rt).is_some() {
+        rt.frame(1.0 / FPS);
+    }
+    rt.update(|s, tx| {
+        s.inbox.push(Input::Type("s".into()));
+        tx.wake_after(std::time::Duration::ZERO);
+    });
+    rt.frame(1.0 / FPS);
+    assert!(
+        search_caret_x(&rt).is_some(),
+        "typing immediately lights the caret"
+    );
+
+    // Pressing inside the list panel (without releasing on a row) preserves field focus.
+    let [lx, ly, _, _] = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("footer"))
+        .unwrap()
+        .rect;
+    rt.pointer_move(lx + 4.0, ly + 4.0);
+    rt.frame(1.0 / FPS);
+    rt.pointer_down(lx + 4.0, ly + 4.0);
+    rt.frame(1.0 / FPS);
+    rt.pointer_up(lx + 4.0, ly + 4.0);
+    rt.frame(1.0 / FPS);
+    assert!(
+        search_caret_x(&rt).is_some(),
+        "pressing on the list panel does not blur the search field"
+    );
+}
+
+#[test]
+fn the_undo_ring_drains_every_frame_holds_under_the_pointer_and_rests() {
+    let stage = |s| In(Input::Stage(s));
+    let script = Script {
+        name: "undo-ring",
+        beats: vec![
+            (0.2, stage(Stage::Transcribing)),
+            (1.2, In(Input::Routed(rule()))),
+        ],
+        end: 6.6,
+    };
+    // On the capsule from 2 s, off it at 2.8 s.
+    let (on, off) = (120, 168);
+    for variant in [Variant::Calm, Variant::Reduced] {
+        let mut frames = Vec::new();
+        let (samples, _) = play(&script, variant, true, None, |rt, index| {
+            frames.push((ring_length(rt), rt.stats.commits));
+            let shell = rt
+                .elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("shell"))
+                .map(|e| e.rect);
+            if let Some([x, y, w, h]) = shell {
+                match index {
+                    // A move onto it, then a step on it, as a pointer comes.
+                    _ if (on..on + 3).contains(&index) => {
+                        let dx = (on + 2 - index) as f32 * 3.0;
+                        rt.pointer_move(x + w * 0.5 - dx, y + h * 0.5)
+                    }
+                    _ if index == off => rt.pointer_move(2.0, PANEL_H - 2.0),
+                    _ => {}
+                }
+            }
+        });
+        let name = variant.name();
+        let window = |s: &Sample| match &s.pres {
+            Pres::Done(done) if done.undo => done.countdown.map(|end| (end, done.held)),
+            _ => None,
+        };
+        let shown = samples
+            .iter()
+            .position(|s| window(s).is_some())
+            .expect("an Undo window");
+        let (mut drains, mut holds) = (Vec::new(), 0);
+        for k in shown + 1..samples.len() {
+            let (Some((end, held)), Some(was)) = (window(&samples[k]), window(&samples[k - 1]))
+            else {
+                continue;
+            };
+            // Past the chip's entrance, and short of the last moment, where
+            // the head runs into the top.
+            let t = samples[k].t;
+            if (end, held) != was || t < samples[shown].t + 0.4 || t > end - 0.15 {
+                continue;
+            }
+            let step = frames[k].0 - frames[k - 1].0;
+            if held.is_some() {
+                holds += 1;
+                assert!(
+                    step.abs() < 1e-3,
+                    "{name} at {t:.3} s: a held ring moved {step}"
+                );
+                assert!(
+                    !samples[k].animating,
+                    "{name} at {t:.3} s: a held ring asked for a frame"
+                );
+            } else {
+                drains.push((t, step, end));
+            }
+        }
+        assert!(
+            holds > 30,
+            "{name}: the pointer held the ring for {holds} frames"
+        );
+        let ends: std::collections::BTreeSet<_> = drains.iter().map(|d| d.2.to_bits()).collect();
+        assert_eq!(
+            ends.len(),
+            2,
+            "{name}: it drains before the hold and after it"
+        );
+        let mut steps: Vec<f32> = drains.iter().map(|d| -d.1).collect();
+        steps.sort_by(f32::total_cmp);
+        let typical = steps[steps.len() / 2];
+        assert!(typical > 0.5, "{name}: the ring drains {typical} a frame");
+        for (t, step, _) in &drains {
+            assert!(
+                (-step) > typical * 0.6 && (-step) < typical * 1.4,
+                "{name} at {t:.3} s: the ring stepped {step}, not about {typical}"
+            );
+        }
+        // Long after the window, nothing redraws.
+        let rest = &frames[frames.len() - 40..];
+        assert!(
+            rest.iter().all(|f| f.1 == rest[0].1),
+            "{name}: commits at rest"
+        );
+        assert!(
+            samples[samples.len() - 40..].iter().all(|s| !s.animating),
+            "{name}: frames asked for at rest"
+        );
+    }
 }

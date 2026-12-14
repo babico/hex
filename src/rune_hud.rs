@@ -11,17 +11,28 @@
 //!
 //! The Sounds sheet draws its preview of the HUD with the same [`Painter`].
 
+pub(crate) mod classic;
+/// Where the HUD sits beside the meeting capsules and Annotate's surfaces.
+mod dock;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) mod dot_scope;
+mod hover_lock;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use hover_lock::pointer_over_hud;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) mod hud_placement;
+mod painter;
+pub(crate) use painter::Painter;
+use painter::clear_pass;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{activation_policy_changed, pointer_screen};
+pub(crate) use macos::{activation_policy_changed, pointer_screen, screen_by_id, screen_number};
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) mod rehome;
 pub(crate) mod spring;
+/// Windows' first-frame watch and its failure backoff; see its module docs.
+mod watch;
 /// Windows' own HUD frame pacing; see its module docs.
 #[cfg(any(target_os = "windows", test))]
 mod windows_pacing;
@@ -31,16 +42,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rune::compose::{Compositor, Frame};
-use rune::{Cx, El, LiveRegion, OverlayHandle, OverlayOptions, OverlaySpec, ScreenEdge, el};
+use rune::{OverlayHandle, OverlayOptions, OverlaySpec, ScreenEdge};
 
 use crate::app_settings::IndicatorPosition;
-use crate::desktop::i18n::tr;
 use crate::dictation::indicator::{DictationIndicatorEvent, DotFrame, IndicatorModel};
 use crate::rune_hud::dot_scope::MAX_DOTS;
-#[cfg(not(target_os = "macos"))]
-use crate::rune_hud::dot_scope::PLATE_HEIGHT;
 use crate::rune_hud::hud_placement::{ISLAND_INSET, ISLAND_PAD, Island, Layout};
 use crate::rune_ui::live_text::Spot;
+#[cfg(target_os = "windows")]
+use watch::{FirstFrameCheck, Watch};
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::DictationIndicatorUi;
@@ -48,7 +58,9 @@ pub(crate) use macos::DictationIndicatorUi;
 pub(crate) type HudEvent = DictationIndicatorEvent;
 
 /// The window's margin from the top or bottom edge on Linux and Windows.
+#[cfg(not(target_os = "macos"))]
 pub(crate) const TOP_OFFSET: f32 = 12.0;
+#[cfg(not(target_os = "macos"))]
 pub(crate) const BOTTOM_OFFSET: f32 = 24.0;
 /// The HUD window: room for Dot scope's widest plate and drop shadow, and
 /// on macOS for an island grown out of the widest notch.
@@ -80,6 +92,14 @@ fn set_live_text(spot: Spot) {
     *LIVE_TEXT.lock().unwrap_or_else(|error| error.into_inner()) = Some(spot);
 }
 
+pub(super) fn plate_height() -> f32 {
+    if crate::labs::classic_indicator() {
+        classic::CAPSULE_HEIGHT
+    } else {
+        dot_scope::PLATE_HEIGHT
+    }
+}
+
 /// How a listener reports to the HUD; sending never waits.
 #[derive(Clone)]
 pub(crate) struct HudSender {
@@ -96,141 +116,6 @@ pub(crate) struct HudSender {
     shown: Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
     watch: Arc<Mutex<Watch>>,
-}
-
-/// What Windows checks of the HUD: Rune can show the overlay without
-/// Windows ever drawing it (#510), so a show must also present a frame.
-#[cfg(target_os = "windows")]
-#[derive(Default)]
-struct Watch {
-    position: IndicatorPosition,
-    /// The overlay failure last logged, so each is logged once.
-    logged: Option<String>,
-    described: bool,
-    first_frame: FirstFrame,
-}
-
-/// The first-frame watch behind a Windows HUD show: each start opens one
-/// attempt, which resolves once and asks for at most one recovery hide. It
-/// is pure so its decisions are unit-tested on every OS; [`HudSender`] wires
-/// it to Rune only on Windows.
-#[cfg(any(target_os = "windows", test))]
-#[derive(Default)]
-struct FirstFrame {
-    /// The attempt a start began: when, and the presents before it.
-    attempt: Option<Attempt>,
-    /// How many attempts have begun. The newest one's number tags its
-    /// recovery hide, so a hide decided for an older attempt never runs against
-    /// a HUD a later start showed (#1793).
-    attempts: u64,
-    /// The last attempt that presented nothing: why, for Settings and the log.
-    unpresented: Option<String>,
-    /// This attempt asked for its recovery hide.
-    released: bool,
-}
-
-#[cfg(any(target_os = "windows", test))]
-struct Attempt {
-    started: Instant,
-    presents: u64,
-}
-
-/// A recovery hide a [`FirstFrame`] poll decided for, and the presents it read.
-/// Both are rechecked where the hide lands, because that is a queued update: a
-/// frame may have presented since, and a later start may have taken the HUD
-/// over (#1793).
-#[cfg(any(target_os = "windows", test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HideAttempt {
-    /// The attempt this hide was decided for, as `FirstFrame::attempts` numbered
-    /// it.
-    attempt: u64,
-    /// `surface_stats().totals.presents` when the poll resolved.
-    presents: u64,
-}
-
-/// What one poll of a [`FirstFrame`] found.
-#[cfg(any(target_os = "windows", test))]
-struct FirstFrameCheck {
-    /// Why the HUD can't show, for Settings and the log, when it can't.
-    reason: Option<String>,
-    /// This attempt's one recovery hide is due:
-    /// [`FirstFrame::should_apply_hide`] says whether it still applies where it
-    /// lands.
-    hide: Option<HideAttempt>,
-}
-
-/// How long a started HUD has to present its first frame.
-#[cfg(any(target_os = "windows", test))]
-const FIRST_FRAME: std::time::Duration = std::time::Duration::from_millis(1500);
-
-#[cfg(any(target_os = "windows", test))]
-impl FirstFrame {
-    /// A non-Hidden start begins a fresh attempt: its own present baseline and
-    /// clock, its own hide, and no inherited no-frame decision. A second start
-    /// while the last attempt still runs restarts it.
-    fn start(&mut self, at: Instant, presents: u64) {
-        self.attempts += 1;
-        self.attempt = Some(Attempt {
-            started: at,
-            presents,
-        });
-        self.released = false;
-    }
-
-    /// Whether a recovery hide still applies where it lands: no start has opened
-    /// a later attempt since the poll (that start's `show` owns the HUD now), and
-    /// no frame has presented since it (the HUD is drawing, only late). Either
-    /// one means the hide would take away a HUD that is up or on its way
-    /// (#1793).
-    fn should_apply_hide(&self, hide: HideAttempt, presents: u64) -> bool {
-        hide.attempt == self.attempts && hide.presents == presents
-    }
-
-    /// One poll: resolves the attempt once `FIRST_FRAME` has passed, then
-    /// decides its one hide. Only this attempt's own frame-less resolve hides:
-    /// Rune's overlay failure is a reason for Settings and the log, never a
-    /// hide of its own, since a failed overlay presents nothing and the
-    /// frame-less resolve covers it. A previous attempt's `unpresented` reason
-    /// is still returned for Settings and the log, but never hides anything.
-    /// `surface` names what draws the HUD, for the reason.
-    fn poll(
-        &mut self,
-        now: Instant,
-        presents: u64,
-        failure: Option<&str>,
-        surface: Option<&str>,
-    ) -> FirstFrameCheck {
-        let resolved = self
-            .attempt
-            .as_ref()
-            .is_some_and(|attempt| now.saturating_duration_since(attempt.started) >= FIRST_FRAME);
-        let attempt = if resolved { self.attempt.take() } else { None };
-        let mut presented_nothing = false;
-        if let Some(attempt) = attempt {
-            presented_nothing = presents == attempt.presents;
-            self.unpresented = presented_nothing.then(|| {
-                format!(
-                    "shown but presented no frame in {} ms; surface: {}",
-                    FIRST_FRAME.as_millis(),
-                    surface.unwrap_or("none")
-                )
-            });
-        }
-        let hide = (!self.released && presented_nothing).then_some(HideAttempt {
-            attempt: self.attempts,
-            presents,
-        });
-        if hide.is_some() {
-            self.released = true;
-        }
-        FirstFrameCheck {
-            reason: failure
-                .map(str::to_owned)
-                .or_else(|| self.unpresented.clone()),
-            hide,
-        }
-    }
 }
 
 impl HudSender {
@@ -276,6 +161,44 @@ impl HudSender {
                 .update_if(move |hud, _| windows_pacing::meter_update(hud, event));
             return;
         }
+        // With Labs › Liquid Glass HUD on (macOS), 100 Hz audio meters and
+        // hold-state flips drive the 120 Hz Metal compositor directly without
+        // dirtying `view()`. With the lab off, run the exact stock path.
+        #[cfg(target_os = "macos")]
+        if crate::labs::liquid_glass_hud() {
+            if matches!(&event, HudEvent::Meter { .. }) {
+                self.overlay.update_if(move |hud, _| {
+                    let was_animating = hud.animating.load(Ordering::Acquire);
+                    hud.handle(event);
+                    !was_animating
+                });
+                return;
+            }
+            if matches!(&event, HudEvent::Holding(_)) {
+                self.overlay.update_if(move |hud, _| {
+                    let was_can_hover = hud.can_hover_lock();
+                    let had_hover =
+                        hud.hover.hovered || hud.hover.input_mode != rune::OverlayInput::None;
+                    hud.handle(event);
+                    let now_can_hover = hud.can_hover_lock();
+                    // Locked hands-free, hover stays armed and Lock becomes
+                    // Submit; leaving recording disarms OverlayInput::Regions.
+                    if now_can_hover {
+                        hud.hover
+                            .set_input(rune::OverlayInput::Regions, hud.this.as_ref());
+                    } else if had_hover {
+                        hud.hover.disarm(hud.this.as_ref());
+                    }
+                    if hud.hover.hovered || was_can_hover != now_can_hover {
+                        hud.animating.store(true, Ordering::Release);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                return;
+            }
+        }
         self.overlay.update(move |hud, _| hud.handle(event));
     }
 
@@ -313,12 +236,25 @@ impl HudSender {
             watch.described = true;
         }
         let failure = self.overlay.failure();
-        let FirstFrameCheck { reason, hide } = watch.first_frame.poll(
+        let FirstFrameCheck {
+            reason,
+            hide,
+            backoff,
+        } = watch.first_frame.poll(
             Instant::now(),
             self.overlay.surface_stats().totals.presents,
             failure.as_deref(),
             surface.as_deref(),
         );
+        if let Some(cooldown) = backoff {
+            // One line per failed attempt: the HUD stops showing, and is not
+            // rebuilt, until the cooldown ends (#2175).
+            tracing::warn!(
+                cooldown_secs = cooldown.as_secs(),
+                failures = watch.first_frame.failed_attempts(),
+                "the dictation HUD is backing off after a show presented no frame"
+            );
+        }
         if let Some(reason) = &reason
             && watch.logged.as_deref() != Some(reason.as_str())
         {
@@ -348,11 +284,10 @@ impl HudSender {
                     drop(watch);
                     hud.hide();
                     // This hide is the one recovery a frame-less show gets, and
-                    // it frees the recording's one re-ask: exactly one rebuild
-                    // follows the hide (one hide per attempt), and the clock it
-                    // restarts keeps the meter right after it from asking
-                    // (#1793).
-                    hud.reshown = false;
+                    // the recording that asked for it gets no further show: a
+                    // HUD that backs off must not be rebuilt by its own meters
+                    // (#1793, #2175).
+                    hud.reshown = true;
                     hud.last_drawn = Some(Instant::now());
                 }
             });
@@ -379,35 +314,67 @@ impl HudSender {
 /// Whether the HUD wants another frame: it is on screen and something still
 /// moves, its own exit included. A hidden HUD draws nothing, so a timer there
 /// would only turn the loop for nothing.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 fn wants_frame(animating: bool, shown: bool) -> bool {
     animating && shown
+}
+
+/// What Hex last asked Rune for, together with the placement that only exists
+/// while the overlay is up. Rune can still hide the overlay underneath Hex
+/// (display unplug, GPU device loss), so each capture's start calls
+/// `overlay.show()` again (`Hud::reveal`) instead of trusting `Shown`.
+#[derive(Default)]
+pub(super) enum HudPresence {
+    #[default]
+    Hidden,
+    Shown {
+        #[cfg(target_os = "macos")]
+        placed: Option<crate::rune_hud::hud_placement::Placed>,
+        /// The position and margin the overlay was last placed for, while it
+        /// stays on that display; a capture's start or a hide picks the
+        /// display again.
+        #[cfg(not(target_os = "macos"))]
+        edge_placed: Option<(IndicatorPosition, f32)>,
+    },
+}
+
+impl HudPresence {
+    fn shown() -> Self {
+        Self::Shown {
+            #[cfg(target_os = "macos")]
+            placed: None,
+            #[cfg(not(target_os = "macos"))]
+            edge_placed: None,
+        }
+    }
 }
 
 /// The overlay's state: the model and what it last drew.
 pub(crate) struct Hud {
     model: IndicatorModel,
+    classic: classic::ClassicModel,
+    in_classic: bool,
+    #[cfg(target_os = "macos")]
+    was_classic: bool,
     drawn: Option<DotFrame>,
     /// Where the plate sits in the window (macOS placements).
     layout: Layout,
     position: IndicatorPosition,
     /// The overlay itself, to show and hide it.
     this: Option<OverlayHandle<Hud>>,
-    /// Whether a show is requested. It flips before Rune applies the queued
-    /// show or hide, so the pump's macOS Space check guards on the panel's
-    /// `isVisible` for that gap.
+    presence: HudPresence,
+    /// Lock-free mirror of `presence` for the macOS main-thread pump's Space
+    /// check. Updated only through `set_presence`; the pump also checks
+    /// `panel.isVisible()` for the gap before Rune applies a queued show/hide.
+    #[cfg(target_os = "macos")]
     shown: Arc<AtomicBool>,
+    /// Hover Lock -> Submit spring, hover flag, and overlay input mode.
+    hover: hover_lock::HoverState,
     /// Rune's Reduce Motion, as of the last frame.
     reduce: bool,
     /// Whether the HUD still moves. The compositor reads it everywhere but
     /// Windows, where the overlay's `poll` asks for the next frame instead.
     animating: Arc<AtomicBool>,
-    #[cfg(target_os = "macos")]
-    placed: Option<crate::rune_hud::hud_placement::Placed>,
-    /// The position the overlay was last placed for, while it stays on that
-    /// display; a capture's start or a hide picks the display again.
-    #[cfg(not(target_os = "macos"))]
-    edge_placed: Option<IndicatorPosition>,
     /// The compositor's painter, so a hide that Rune never draws again still
     /// lets go of it (`release_painter`).
     #[cfg(not(target_os = "macos"))]
@@ -415,6 +382,8 @@ pub(crate) struct Hud {
     /// Windows' first-frame watch, shared with [`HudSender`]: a start opens its
     /// attempt here, where the show is requested, and tags it so the watchdog's
     /// recovery hide can tell whether a later start took the HUD over (#1793).
+    /// A failed attempt also backs shows off, so the HUD's window, swapchain
+    /// and device are not rebuilt on every dictation (#2175).
     #[cfg(target_os = "windows")]
     watch: Arc<Mutex<Watch>>,
     /// When a frame last drew, or this recording's start opened the clock: a
@@ -461,54 +430,69 @@ fn reshow_due(since_frame: Option<Duration>, already: bool) -> bool {
     !already && since_frame.is_some_and(|since| since >= RESHOW_AFTER)
 }
 
+/// Whether a blocked show (the HUD is backing off a failed show, or this
+/// recording's own attempt already presented nothing) hides the HUD: always on
+/// a fresh capture's start (tearing down what an older recording left, while
+/// building nothing), otherwise only when none is up. A first frame that
+/// arrives after its attempt resolved frame-less keeps its backoff for later
+/// dictations, but must not take the HUD away from the recording watching it
+/// (#2175).
+#[cfg(any(target_os = "windows", test))]
+fn blocked_show_hides(fresh_start: bool, shown: bool) -> bool {
+    fresh_start || !shown
+}
+
 impl Hud {
+    pub(super) fn is_shown(&self) -> bool {
+        matches!(self.presence, HudPresence::Shown { .. })
+    }
+
+    fn set_presence(&mut self, presence: HudPresence) {
+        #[cfg(target_os = "macos")]
+        self.shown.store(
+            matches!(presence, HudPresence::Shown { .. }),
+            Ordering::Release,
+        );
+        self.presence = presence;
+    }
+
+    fn clear_placement(&mut self) {
+        if self.is_shown() {
+            self.presence = HudPresence::shown();
+        }
+    }
+
     /// While shown, every `FOLLOW_EVERY`: the HUD and the live text move to
     /// the display under the pointer when it moved to another, at once and
     /// without focus. Windows and X11; a layer-shell surface stays on the
-    /// compositor's focused output, and GNOME and KDE on Wayland on the
-    /// primary.
+    /// compositor's focused output, and GNOME's XWayland HUD on the primary.
     #[cfg(not(target_os = "macos"))]
     fn follow_pointer(&mut self, now: Instant) {
-        if !self.shown.load(Ordering::Acquire)
-            || self.followed.is_some_and(|at| now < at + FOLLOW_EVERY)
-        {
+        if !self.is_shown() || self.followed.is_some_and(|at| now < at + FOLLOW_EVERY) {
             return;
         }
         self.followed = Some(now);
         if let Some(overlay) = &self.this {
             overlay.refollow_pointer();
         }
+        // The dock's surfaces may have moved, shown, or hidden since.
+        self.sync_placement();
         crate::rune_ui::live_text::refollow_pointer();
     }
 
     fn handle(&mut self, event: HudEvent) {
         let starts = matches!(&event, HudEvent::Started);
         let meter = matches!(&event, HudEvent::Meter { .. });
-        // A capture's start sends the display and placement to Rune again,
-        // so a placement Rune resolved wrong on another screen (#873)
-        // doesn't stick.
+        // A capture's start (or dot-scope change) sends the display and
+        // placement to Rune again, so a placement Rune resolved wrong on
+        // another screen (#873) doesn't stick.
         #[cfg(target_os = "macos")]
         if matches!(&event, HudEvent::ConfigureDotScope(_) | HudEvent::Started) {
-            self.placed = None;
+            self.clear_placement();
         }
         #[cfg(not(target_os = "macos"))]
         if starts {
-            self.edge_placed = None;
-        }
-        // Rune can take the HUD away without telling Hex: it drops an overlay
-        // whose layer surface the compositor closed (a monitor unplugged, or a
-        // KVM switching away and back, #1663), hides one whose surface won't
-        // reconfigure or whose GPU device was lost, and `show_fading` gives up
-        // when the window or surface it has to make fails (#1793). Ask Rune
-        // for the HUD at each capture's start instead of trusting `shown`: it
-        // is Hex's record of a request, not of Rune's state. A cloaked
-        // `ShowWindow` is why: Rune still counts the overlay shown then, so it
-        // ignores a show and only the first-frame recovery hide gets it back.
-        // The start's ask also brings back an overlay Rune hid itself,
-        // re-applying the panel's Space behavior as it shows. Rune's show is a
-        // no-op while the overlay is visible, and it cancels an exit fade.
-        if starts {
-            self.shown.store(false, Ordering::Release);
+            self.clear_placement();
         }
         // A start's own first frame has to arrive before a recovery re-ask can
         // call it late: the frame the previous dictation left is not this one's,
@@ -532,15 +516,38 @@ impl Hud {
         #[cfg(target_os = "windows")]
         if starts && let Some(overlay) = &self.this {
             let presents = overlay.surface_stats().totals.presents;
+            // A HUD whose GPU device was dropped while idle has no surface
+            // yet: its first-frame clock waits for one (#3847).
+            let surfaced = overlay.surface_description().is_some();
             let mut watch = self.watch.lock().unwrap_or_else(|error| error.into_inner());
             if watch.position != IndicatorPosition::Hidden {
-                // Every start is a fresh attempt: its own baseline, clock and
-                // hide, even when the last one never resolved.
-                watch.first_frame.start(Instant::now(), presents);
+                // Every start opens a fresh attempt: its own baseline, clock
+                // and hide, even when the last one never resolved. A refused
+                // start (the HUD is backing off) opens none, so there is no
+                // first frame to wait for: its recording spends its one re-ask
+                // up front, and the show below builds nothing (#2175).
+                if !watch.first_frame.start(Instant::now(), presents, surfaced) {
+                    self.reshown = true;
+                }
             }
         }
-        self.model.handle(event, Instant::now(), self.reduce);
-        self.animating.store(true, Ordering::Release);
+        let now = Instant::now();
+        let classic_on = crate::labs::classic_indicator();
+        if classic_on {
+            self.classic.handle(&event, now, self.reduce);
+        } else if self.in_classic || self.classic.active() {
+            self.in_classic = false;
+            self.classic.reset();
+        }
+        self.model.handle(event, now, self.reduce);
+        let active = if classic_on {
+            self.classic.active()
+        } else {
+            self.model.active()
+        };
+        if (!crate::labs::liquid_glass_hud() && !classic_on) || active || self.hover.animating() {
+            self.animating.store(true, Ordering::Release);
+        }
         // A recording's own events are meters (the listener sends `Started`
         // once, then one per chunk), so a HUD lost after its start has nothing
         // left that would ask for it again. Ask once, after its frames stop:
@@ -548,78 +555,145 @@ impl Hud {
         // can't rebuild the window and surface on every meter for a HUD that
         // can never show (#1793).
         #[cfg(target_os = "windows")]
+        let recording = if classic_on {
+            self.classic.recording()
+        } else {
+            self.model.recording()
+        };
+        #[cfg(target_os = "windows")]
         if meter
-            && self.model.recording()
+            && recording
             && reshow_due(
                 self.last_drawn
                     .map(|at| Instant::now().saturating_duration_since(at)),
                 self.reshown,
             )
+            && !self.show_blocked(Instant::now())
         {
             self.reshown = true;
-            self.shown.store(false, Ordering::Release);
-            self.show();
+            self.reveal(false);
         }
-        if starts || (self.shown.load(Ordering::Acquire) && !meter) {
-            self.show();
+        if starts {
+            self.reveal(true);
+        } else if !meter {
+            self.sync_placement();
         }
     }
 
     #[cfg(not(target_os = "macos"))]
     fn set_position(&mut self, position: IndicatorPosition) {
         self.position = position;
-        if self.shown.load(Ordering::Acquire) {
-            self.show();
-        }
+        self.sync_placement();
     }
 
-    /// Shows the overlay where the HUD belongs, unless it is set to Hidden.
-    fn show(&mut self) {
-        let Some(overlay) = self.this.clone() else {
-            return;
-        };
+    /// Whether the HUD must not be shown: it is backing off a failed show, or
+    /// this recording's own attempt already presented nothing. A show then only
+    /// builds another window, swapchain and device for a HUD that never
+    /// presents, on the thread that pumps Windows' messages (#2175).
+    #[cfg(target_os = "windows")]
+    fn show_blocked(&self, now: Instant) -> bool {
+        let watch = self.watch.lock().unwrap_or_else(|error| error.into_inner());
+        watch.first_frame.backing_off(now) || watch.first_frame.failed()
+    }
+
+    /// Resolves where the HUD should sit, or `None` when Hidden (after placing
+    /// live text where the plate would be).
+    fn visible_position(&mut self) -> Option<IndicatorPosition> {
         #[cfg(target_os = "macos")]
         {
             self.position = crate::app_settings::indicator_position();
         }
-        if self.position == IndicatorPosition::Hidden {
+        // Its edge is the person's; the overlay dock moves it along that edge
+        // past the meeting capsules and Annotate's surfaces (`dock`).
+        let position = self.position;
+        if position == IndicatorPosition::Hidden {
             #[cfg(target_os = "macos")]
             self.place_live_text_without_hud();
             #[cfg(not(target_os = "macos"))]
             {
-                let plate_start = TOP_OFFSET + (WINDOW.1 - PLATE_HEIGHT) / 2.0;
+                let plate_start = TOP_OFFSET + (WINDOW.1 - plate_height()) / 2.0;
                 set_live_text(Spot::Edge(ScreenEdge::Top, plate_start));
             }
-            // A start clears `shown` before `show`, so `hide` alone can think
-            // the overlay is already gone and leave Rune's panel up. Rune's
-            // hide on a hidden overlay is harmless (`overlay/presence.rs`).
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.position = position;
+        }
+        Some(position)
+    }
+
+    fn apply_placement(&mut self, overlay: &OverlayHandle<Hud>, position: IndicatorPosition) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = position;
+            self.place_on_pointer_screen(overlay);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (edge, margin) = dock::edge_margin(position);
+            // Placing picks the display again (`display`); while shown, the
+            // HUD follows the pointer to another display at its own pace
+            // (`follow_pointer`), and the dock's surfaces as they move.
+            if let HudPresence::Shown { edge_placed } = &mut self.presence
+                && *edge_placed != Some((position, margin))
+            {
+                overlay.place(edge, margin);
+                *edge_placed = Some((position, margin));
+            }
+            // The plate sits in the middle of the window.
+            let past_plate = margin + (WINDOW.1 + plate_height()) / 2.0 + LIVE_TEXT_GAP;
+            set_live_text(Spot::Edge(edge, past_plate));
+        }
+    }
+
+    /// Asks Rune to show the overlay where the HUD belongs, unless Hidden or
+    /// blocked on Windows. Calls `overlay.show()` unconditionally instead of
+    /// trusting `self.presence`: Rune can take the overlay away underneath Hex
+    /// (display unplug, GPU device loss, #1663, #1793), and Rune's own `show()`
+    /// is a no-op when already shown and cancels an exit fade.
+    fn reveal(&mut self, fresh_start: bool) {
+        let Some(overlay) = self.this.clone() else {
+            return;
+        };
+        let Some(position) = self.visible_position() else {
             overlay.hide();
             self.hide();
             return;
-        }
-        #[cfg(target_os = "macos")]
-        self.place_on_pointer_screen(&overlay);
-        #[cfg(not(target_os = "macos"))]
-        {
-            let (edge, margin) = match self.position {
-                IndicatorPosition::Bottom => (ScreenEdge::Bottom, BOTTOM_OFFSET),
-                _ => (ScreenEdge::Top, TOP_OFFSET),
-            };
-            // Placing picks the display again (`display`); while shown, the
-            // HUD follows the pointer to another display at its own pace
-            // (`follow_pointer`).
-            if self.edge_placed != Some(self.position) {
-                overlay.place(edge, margin);
-                self.edge_placed = Some(self.position);
+        };
+        #[cfg(target_os = "windows")]
+        if self.show_blocked(Instant::now()) {
+            // Blocked, the HUD makes nothing: no `overlay.show()`, and with it
+            // no window, swapchain or device to build while a saturated GPU
+            // keeps the last one from presenting (#2175).
+            if blocked_show_hides(fresh_start, self.is_shown()) {
+                overlay.hide();
+                self.hide();
             }
-            // The plate sits in the middle of the window.
-            let past_plate = margin + (WINDOW.1 + PLATE_HEIGHT) / 2.0 + LIVE_TEXT_GAP;
-            set_live_text(Spot::Edge(edge, past_plate));
+            return;
         }
-        if !self.shown.load(Ordering::Acquire) {
-            overlay.show();
-            self.shown.store(true, Ordering::Release);
+        if fresh_start || !self.is_shown() {
+            self.set_presence(HudPresence::shown());
         }
+        self.apply_placement(&overlay, position);
+        overlay.show();
+    }
+
+    /// Updates a shown HUD's placement (or hides it if Settings switched to
+    /// Hidden) without asking Rune to show again.
+    pub(super) fn sync_placement(&mut self) {
+        if !self.is_shown() {
+            return;
+        }
+        let Some(overlay) = self.this.clone() else {
+            return;
+        };
+        let Some(position) = self.visible_position() else {
+            overlay.hide();
+            self.hide();
+            return;
+        };
+        self.apply_placement(&overlay, position);
     }
 
     /// Hides the overlay once its exit has settled, fading the window out
@@ -627,7 +701,14 @@ impl Hud {
     /// for the screen reach it before the window and its GPU surface go
     /// (#1359).
     fn fade_out(&mut self) {
-        self.unplace();
+        self.dismiss(true);
+    }
+
+    fn hide(&mut self) {
+        self.dismiss(false);
+    }
+
+    fn dismiss(&mut self, fade: bool) {
         #[cfg(target_os = "windows")]
         {
             // The next show starts a new step, not one from the frame before
@@ -636,44 +717,27 @@ impl Hud {
             self.polled_at = None;
             self.stepped_at = None;
         }
-        if self.shown.swap(false, Ordering::AcqRel) {
+        self.hover.reset(self.this.as_ref());
+        let was_shown = self.is_shown();
+        self.set_presence(HudPresence::Hidden);
+        self.animating.store(false, Ordering::Release);
+        dock::release();
+        if was_shown {
             if let Some(overlay) = &self.this {
                 #[cfg(target_os = "windows")]
-                overlay.fade_out(EXIT_FADE);
+                if fade {
+                    overlay.fade_out(EXIT_FADE);
+                } else {
+                    overlay.hide();
+                }
                 #[cfg(not(target_os = "windows"))]
-                overlay.hide();
+                {
+                    let _ = fade;
+                    overlay.hide();
+                }
             }
             #[cfg(not(target_os = "macos"))]
             release_painter(&self.gpu);
-        }
-    }
-
-    fn hide(&mut self) {
-        self.unplace();
-        #[cfg(target_os = "windows")]
-        {
-            self.armed = false;
-            self.polled_at = None;
-            self.stepped_at = None;
-        }
-        if self.shown.swap(false, Ordering::AcqRel) {
-            if let Some(overlay) = &self.this {
-                overlay.hide();
-            }
-            #[cfg(not(target_os = "macos"))]
-            release_painter(&self.gpu);
-        }
-    }
-
-    /// The next show places the overlay again.
-    fn unplace(&mut self) {
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.edge_placed = None;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            self.placed = None;
         }
     }
 }
@@ -721,7 +785,7 @@ pub(crate) fn prepare_gpu(device: &wgpu::Device) {
     if lock().as_ref().is_some_and(|(made, _)| made == device) {
         return;
     }
-    let painter = Painter::new(device, HUD_FORMAT);
+    let painter = Painter::with_color_space(device, HUD_FORMAT, false);
     *lock() = Some((device.clone(), painter));
     let device = device.clone();
     let _ = std::thread::Builder::new()
@@ -735,11 +799,13 @@ pub(crate) fn prepare_gpu(device: &wgpu::Device) {
         });
 }
 
-/// `prepare_gpu`'s painter, when it was made on `device` for `format`.
-fn prebuilt(device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<Painter> {
+/// `prepare_gpu`'s painter, when it was made on `device` for `format` and `linear`.
+fn prebuilt(device: &wgpu::Device, format: wgpu::TextureFormat, linear: bool) -> Option<Painter> {
     let mut slot = PREBUILT.lock().unwrap_or_else(|error| error.into_inner());
     slot.as_ref()
-        .is_some_and(|(made, painter)| made == device && painter.format == format)
+        .is_some_and(|(made, painter)| {
+            made == device && painter.format == format && painter.linear == linear
+        })
         .then(|| slot.take().map(|(_, painter)| painter))
         .flatten()
 }
@@ -748,6 +814,7 @@ fn prebuilt(device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<Painte
 /// sender.
 pub(crate) fn install<S: 'static>(app: &mut rune::App<S>) -> HudSender {
     let animating = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "macos")]
     let shown = Arc::new(AtomicBool::new(false));
     let now = Instant::now();
     let model = IndicatorModel::new(dot_scope::lab(), now);
@@ -759,30 +826,26 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>) -> HudSender {
     // tags it, and the sender polls it from the runtime thread (#1793).
     #[cfg(target_os = "windows")]
     let watch: Arc<Mutex<Watch>> = Arc::default();
-    let configured = OverlaySpec {
-        name: "hex-hud",
-        size: WINDOW,
-        edge: ScreenEdge::Top,
-        margin: 0.0,
-        align: rune::Align::Center,
-        inset: 0.0,
-        interactive: false,
-        view,
-    }
-    .options(OverlayOptions {
-        // The first press never waits on the window: macOS keeps the
-        // panel drawn at alpha zero; elsewhere only the window waits,
-        // and its GPU surface comes with the show (`release_gpu_after`).
-        prewarm: true,
-        #[cfg(not(target_os = "macos"))]
-        display: display(),
-        ..OverlayOptions::default()
-    })
-    // The shaders write display (sRGB-encoded) values.
-    .srgb_blend(true)
-    // On Linux a burst of dictations keeps the GPU surface, so each HUD
-    // shows at once; a Hex at rest gives the GPU device back.
-    .release_gpu_after(GPU_IDLE);
+    let configured = OverlaySpec::new("hex-hud", WINDOW, hover_lock::view)
+        .edge(ScreenEdge::Top)
+        .margin(0.0)
+        .align(rune::Align::Center)
+        .inset(0.0)
+        .interactive(false)
+        .options(OverlayOptions {
+            // The first press never waits on the window: macOS keeps the
+            // panel drawn at alpha zero; elsewhere only the window waits,
+            // and its GPU surface comes with the show (`release_gpu_after`).
+            prewarm: true,
+            #[cfg(not(target_os = "macos"))]
+            display: display(),
+            ..OverlayOptions::default()
+        })
+        // The shaders write display (sRGB-encoded) values.
+        .srgb_blend(true)
+        // On Linux a burst of dictations keeps the GPU surface, so each HUD
+        // shows at once; a Hex at rest gives the GPU device back.
+        .release_gpu_after(GPU_IDLE);
     // Windows' overlay has no display link: Hex caps the HUD at ~60 Hz on top
     // of Rune's swap-chain slot wait (`windows_pacing`).
     #[cfg(target_os = "windows")]
@@ -798,17 +861,20 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>) -> HudSender {
         }),
         Hud {
             model,
+            classic: classic::ClassicModel::new(now),
+            in_classic: false,
+            #[cfg(target_os = "macos")]
+            was_classic: false,
             drawn: None,
             layout: Layout::default(),
             position: IndicatorPosition::Top,
             this: None,
+            presence: HudPresence::Hidden,
+            #[cfg(target_os = "macos")]
             shown: shown.clone(),
+            hover: hover_lock::HoverState::default(),
             reduce: false,
             animating: animating.clone(),
-            #[cfg(target_os = "macos")]
-            placed: None,
-            #[cfg(not(target_os = "macos"))]
-            edge_placed: None,
             #[cfg(not(target_os = "macos"))]
             followed: None,
             #[cfg(not(target_os = "macos"))]
@@ -843,48 +909,19 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>) -> HudSender {
 
 /// The display the HUD and live text appear on, picked at each capture's
 /// start: the one under the pointer, as on macOS (#486). Windows and X11 read
-/// the pointer and pick its monitor; a layer-shell surface pins no output, so
-/// the compositor puts it on the focused one. GNOME (whose HUD runs on
-/// XWayland, blind to the pointer over Wayland windows) and KDE keep the
-/// primary display on Wayland; their X11 sessions follow the pointer (#1200).
+/// the pointer and pick its monitor. Every Wayland session asks for the
+/// primary display: on layer-shell that pins no output, so the compositor
+/// puts the HUD on the focused one (#3828; Rune's `UnderPointer` would pin
+/// the output where a Rune surface last saw the pointer, i.e. the window's).
+/// GNOME's HUD runs on XWayland, blind to the pointer over Wayland windows,
+/// and stays on the primary monitor; X11 sessions follow the pointer (#1200).
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn display() -> rune::DisplayTarget {
     #[cfg(target_os = "linux")]
-    if keeps_primary_display(
-        std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
-        crate::linux::session::LinuxSession::detect().is_wayland(),
-    ) {
+    if crate::linux::session::LinuxSession::detect().is_wayland() {
         return rune::DisplayTarget::Primary;
     }
     rune::DisplayTarget::UnderPointer
-}
-
-/// Whether the HUD stays on the primary display: GNOME and KDE on Wayland
-/// only. On X11 the pointer is readable on every desktop.
-#[cfg(any(target_os = "linux", test))]
-fn keeps_primary_display(desktops: Option<&str>, wayland: bool) -> bool {
-    wayland
-        && desktops.is_some_and(|desktops| {
-            desktops.split(':').any(|desktop| {
-                ["GNOME", "KDE"]
-                    .iter()
-                    .any(|d| desktop.eq_ignore_ascii_case(d))
-            })
-        })
-}
-
-/// The HUD's one element, which the compositor draws over. Screen readers
-/// read it as a status that announces Recording and Transcribing as they
-/// begin; it takes no input, as the overlay is click-through.
-fn view(hud: &Hud, _: &mut Cx<Hud>) -> El {
-    let status = hud.model.status().map_or("", tr);
-    el().key("hud")
-        .w_full()
-        .h_full()
-        .role("status")
-        .label(status)
-        .description(tr("Dictation"))
-        .live_region(LiveRegion::Polite)
 }
 
 /// `DotUniforms` in `rune_hud.wgsl`.
@@ -917,42 +954,76 @@ pub(crate) struct DotUniforms {
     /// The notch indicator's done and failed, 0 to 1, then how far right
     /// of the plate's middle the dots' middle sits, pt.
     ears: [f32; 4],
+    /// The Liquid Glass capsule's rim, top glint, a spare, and shadow, 0–1
+    /// (Labs › Liquid Glass HUD).
+    glass: [f32; 4],
+    /// A plate widened by hover Lock -> Submit: where the dots' own plate
+    /// sits from the pill's middle (pt) and its half width; zero otherwise.
+    wing: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<DotUniforms>() == 208);
-const DOT_UNIFORM_BYTES: u32 = std::mem::size_of::<DotUniforms>() as u32;
-const DOT_BYTES: u64 = (MAX_DOTS * 4) as u64;
+// A whole number of 16-byte rows, as WGSL lays the struct out.
+const _: () = assert!(std::mem::size_of::<DotUniforms>() == 240);
+pub(super) const DOT_UNIFORM_BYTES: u32 = std::mem::size_of::<DotUniforms>() as u32;
+pub(super) const DOT_BYTES: u64 = (MAX_DOTS * 4) as u64;
 /// How `rune_hud.wgsl` declares `u` as a uniform buffer; with immediates it
 /// is declared `var<immediate>` instead.
-const DOT_UNIFORM_BINDING: &str = "@group(0) @binding(0) var<uniform> u: DotUniforms;";
+pub(super) const DOT_UNIFORM_BINDING: &str = "@group(0) @binding(0) var<uniform> u: DotUniforms;";
 
 impl DotUniforms {
+    #[cfg(test)]
     fn new(frame: &DotFrame, layout: Layout, target: Target) -> Self {
+        Self::new_with_hud(frame, layout, target, false, 0.0)
+    }
+
+    pub(super) fn new_with_hud(
+        frame: &DotFrame,
+        layout: Layout,
+        target: Target,
+        glass_hud: bool,
+        right_ext: f32,
+    ) -> Self {
         let pose = &frame.pose;
+        let tuning = &frame.tuning;
         // The HUD is always a dark surface, including inside a light preview.
-        let mut colors = dot_scope::palette(true, pose, frame.tuning.saturation);
+        let mut colors = dot_scope::palette(true, pose, tuning.saturation);
         if layout.island.is_some() {
             for color in [&mut colors.plate, &mut colors.rim, &mut colors.shadow] {
                 color[3] = 0.0;
             }
+        } else if glass_hud {
+            // The floating surfaces' smoked body (`rune_ui::glass::GLASS`).
+            let [r, g, b] = crate::rune_ui::glass::GLASS.tint;
+            colors.plate = [r, g, b, tuning.glass_tint.clamp(0.0, 1.0)];
         }
+        let widened = glass_hud && right_ext > 1e-3;
+        let pill_dx = if widened { right_ext * 0.5 } else { 0.0 };
+        let scale = pose.scale.max(0.001) * layout.fit.max(0.01);
         let mut center = layout.center;
         if layout.anchor_left {
             center[0] += pose.width * layout.fit / 2.0;
+        }
+        if widened {
+            center[0] += pill_dx * scale;
         }
         let rgba = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
         Self {
             resolution: [target.viewport[2], target.viewport[3]],
             backing_scale: target.scale,
-            width: pose.width,
+            width: if widened {
+                pose.width + right_ext
+            } else {
+                pose.width
+            },
             height: pose.height,
             opacity: pose.opacity,
             scale: pose.scale,
             softness: pose.softness,
-            pitch: frame.tuning.spacing,
+            pitch: tuning.spacing,
             columns: frame.columns as f32,
             rows: frame.rows as f32,
-            glow: pose.glow,
+            // Glass keeps its body one calm colour: no glow behind the dots.
+            glow: if glass_hud { 0.0 } else { pose.glow },
             grid: pose.grid,
             live: pose.live,
             cool: pose.cool,
@@ -972,12 +1043,29 @@ impl DotUniforms {
                 .island
                 .map_or([0.0; 4], |island| island_shape(island, pose)),
             // The ears draw glyphs, not the field: the notch's half width,
-            // the mode, the voice, and the stage's clock.
+            // the mode, the voice, and the stage's clock. Otherwise carry
+            // the Liquid Glass capsule's gate in `w`, zero when off.
             field: match layout.island {
                 Some(island) if island.ears => [island.notch[0] / 2.0, 1.0, pose.level, pose.clock],
+                _ if glass_hud => [field_radius(layout, pose), 0.0, pose.level, 1.0],
                 _ => [field_radius(layout, pose), 0.0, 0.0, 0.0],
             },
-            ears: [pose.done, pose.fail, pose.shift, 0.0],
+            ears: [pose.done, pose.fail, pose.shift - pill_dx, 0.0],
+            glass: if glass_hud {
+                [
+                    tuning.glass_rim,
+                    tuning.glass_glint,
+                    0.0,
+                    tuning.glass_shadow,
+                ]
+            } else {
+                [0.0; 4]
+            },
+            wing: if widened {
+                [-pill_dx, pose.width * 0.5, 0.0, 0.0]
+            } else {
+                [0.0; 4]
+            },
         }
     }
 }
@@ -1028,13 +1116,13 @@ fn field_radius(layout: Layout, pose: &dot_scope::Pose) -> f32 {
     }
 }
 
-fn bytes<T: Copy>(value: &T) -> &[u8] {
+pub(super) fn bytes<T: Copy>(value: &T) -> &[u8] {
     // SAFETY: `T` is a `repr(C)` struct of `f32`s with no padding, so every
     // byte is initialized.
     unsafe { std::slice::from_raw_parts((value as *const T).cast(), std::mem::size_of::<T>()) }
 }
 
-fn packed_dots(frame: &DotFrame) -> Vec<u8> {
+pub(super) fn packed_dots(frame: &DotFrame) -> Vec<u8> {
     frame
         .dots
         .iter()
@@ -1098,19 +1186,19 @@ struct GpuSlot {
     releasing: Option<u64>,
 }
 
-/// The painter that draws `f`, made on its device and format when `gpu` has
-/// none for them.
+/// The painter that draws `f`, made on its device, format, and blend space
+/// when `gpu` has none for them.
 fn painter<'a>(
     gpu: &'a mut Option<(rune::compose::DeviceKey, Painter)>,
     f: &Frame<'_, Hud>,
 ) -> &'a Painter {
-    if gpu
-        .as_ref()
-        .is_none_or(|(device, painter)| *device != f.device_key() || painter.format != f.format)
-    {
+    let linear = !f.srgb_blend();
+    if gpu.as_ref().is_none_or(|(device, painter)| {
+        *device != f.device_key() || painter.format != f.format || painter.linear != linear
+    }) {
         tracing::info!(gpu = %rune::describe_gpu(f.device), "HUD draws");
-        let painter =
-            prebuilt(f.device, f.format).unwrap_or_else(|| Painter::new(f.device, f.format));
+        let painter = prebuilt(f.device, f.format, linear)
+            .unwrap_or_else(|| Painter::with_color_space(f.device, f.format, linear));
         *gpu = Some((f.device_key(), painter));
     }
     &gpu.as_ref().expect("created above").1
@@ -1191,302 +1279,198 @@ impl Compositor<Hud> for HudCompositor {
         }
     }
 
-    /// The view is empty, so Rune's UI pass is skipped: Hex's own pass
-    /// clears the target.
     fn render(&mut self, f: &mut Frame<'_, Hud>) {
-        let reduce = f.rt.reduced_motion;
-        let target = Target::whole(f.size, f.rt.env.scale);
-        let hud = &mut f.rt.state;
-        hud.reduce = reduce;
-        let now = Instant::now();
-        if hud.model.active() {
-            // Windows paces the HUD with its own timer, and Rune caps the `dt`
-            // it hands a compositor at one resume step, so `f.dt` is not the
-            // real gap there (`wall_dt`).
-            #[cfg(target_os = "windows")]
-            let dt = windows_pacing::wall_dt(hud.stepped_at, now, f.dt as f32);
-            #[cfg(not(target_os = "windows"))]
-            let dt = f.dt as f32;
-            hud.drawn = Some(hud.model.step(now, dt, reduce));
-            #[cfg(target_os = "windows")]
+        let reduce = f.rt.reduced_motion();
+        let target = Target::whole(f.size, f.rt.env().scale);
+        if crate::labs::classic_indicator() {
+            #[cfg(target_os = "macos")]
+            if f.rt.state.hover.zone_mounted()
+                || f.rt.state.hover.input_mode != rune::OverlayInput::None
             {
-                hud.stepped_at = Some(now);
+                let hud = &mut f.rt.state;
+                hud.hover.reset(hud.this.as_ref());
+                f.rt.invalidate();
+            }
+            classic::render(self, f, target);
+            return;
+        }
+        if f.rt.state.in_classic || f.rt.state.classic.active() {
+            f.rt.state.in_classic = false;
+            f.rt.state.classic.reset();
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let glass_hud = crate::labs::liquid_glass_hud();
+            if !glass_hud
+                && !f.rt.state.hover.ui_visible()
+                && !f.rt.state.hover.ui_built()
+                && !f.rt.state.hover.zone_mounted()
+                && f.rt.state.hover.input_mode == rune::OverlayInput::None
+            {
+                // Exact stock macOS path while Labs › Liquid Glass HUD is off.
+                let hud = &mut f.rt.state;
+                hud.reduce = reduce;
+                let now = Instant::now();
+                if hud.model.active() {
+                    hud.drawn = Some(hud.model.step(now, f.dt as f32, reduce));
+                }
+                let active = hud.model.active();
+                hud.animating.store(active, Ordering::Release);
+                if !active {
+                    hud.fade_out();
+                    drop(clear_pass(f.encoder, f.target));
+                    return;
+                }
+                let (Some(drawn), layout) = (hud.drawn.take(), hud.layout) else {
+                    drop(clear_pass(f.encoder, f.target));
+                    return;
+                };
+                paint(painter(&mut self.gpu, f), f, &drawn, layout, target);
+                f.rt.state.drawn = Some(drawn);
+                return;
+            }
+
+            let hud = &mut f.rt.state;
+            hud.reduce = reduce;
+            let now = Instant::now();
+            let dt = f.dt as f32;
+            if hud.model.active() {
+                hud.drawn = Some(hud.model.step_with_start(now, dt, reduce, glass_hud));
+            }
+            let can_hover = hud.can_hover_lock();
+            let was_hovered = hud.hover.hovered;
+            let hover_was_active = hud.hover.ui_visible();
+            let hover_step_changed =
+                hud.hover
+                    .step_spring(can_hover, dt, reduce, hud.this.as_ref());
+            let hover_is_active = hud.hover.ui_visible();
+            let active = hud.model.active() || hud.hover.animating();
+            hud.animating.store(active, Ordering::Release);
+            if !active {
+                let stale_ui = hud.hover.ui_built() || hud.hover.zone_mounted();
+                hud.fade_out();
+                if stale_ui {
+                    f.rt.invalidate();
+                }
+                drop(clear_pass(f.encoder, f.target));
+                return;
+            }
+            let (Some(drawn), layout, hover_progress, hovered, ui_built, zone_mounted) = (
+                hud.drawn.take(),
+                hud.layout,
+                hud.hover.progress(),
+                hud.hover.hovered,
+                hud.hover.ui_built(),
+                hud.hover.zone_mounted(),
+            ) else {
+                let stale = hud.hover.ui_built() || hud.hover.zone_mounted();
+                if stale {
+                    f.rt.invalidate();
+                }
+                drop(clear_pass(f.encoder, f.target));
+                return;
+            };
+            let submit_stale = hud.hover.view_submit_stale(hud.model.is_hands_free());
+            let geom =
+                hover_lock::WingGeom::compute(&drawn, layout, glass_hud, hover_progress, hovered);
+            let want_zone = glass_hud && can_hover && drawn.pose.opacity > 0.005;
+            let sensor_moved =
+                want_zone && zone_mounted && hud.hover.sensor_moved(geom.hover_sensor);
+            let uniforms = {
+                let p = painter(&mut self.gpu, f);
+                p.write_with_hud(
+                    &drawn,
+                    layout,
+                    target,
+                    glass_hud,
+                    geom.right_ext,
+                    |buffer, data| f.write_buffer(buffer, 0, data),
+                )
+            };
+            // Draw the pill (dots and the Liquid Glass capsule, widened for
+            // hover) directly into the drawable, then composite Lock / Submit
+            // over it when present.
+            if let Some((_, p)) = &self.gpu {
+                p.draw(f.encoder, f.target, &uniforms);
+            }
+            if ui_built {
+                f.ui.set_fade_stops(f.rt.fade_stops());
+                f.ui.prepare(
+                    f.device,
+                    f.queue,
+                    &mut f.rt.text.atlas,
+                    &f.rt.instances,
+                    f.size,
+                );
+                f.ui.encode_layers(f.encoder);
+                let count = f.rt.instances.len() as u32;
+                f.ui.draw_target_range_with(
+                    f.encoder,
+                    f.target,
+                    f.format,
+                    wgpu::LoadOp::Load,
+                    0..count,
+                    &mut |_, _| {},
+                );
+            }
+            let view_dirty = hover_step_changed
+                || hover_was_active != hover_is_active
+                || was_hovered != hovered
+                || zone_mounted != want_zone
+                || sensor_moved
+                || submit_stale
+                || (!glass_hud && ui_built);
+            f.rt.state.drawn = Some(drawn);
+            if view_dirty {
+                f.rt.invalidate();
             }
         }
-        let active = hud.model.active();
-        hud.animating.store(active, Ordering::Release);
+
         #[cfg(not(target_os = "macos"))]
-        if active {
-            hud.follow_pointer(Instant::now());
-        }
-        if !active {
-            hud.fade_out();
-            drop(clear_pass(f.encoder, f.target));
-            return;
-        }
-        let (Some(drawn), layout) = (hud.drawn.take(), hud.layout) else {
-            drop(clear_pass(f.encoder, f.target));
-            return;
-        };
-        // The frame clock a recording's HUD is judged by: see `reshow_due`, and
-        // the reference Windows' `poll` arms its timer from. `wall_dt` measures
-        // from `stepped_at`, which only a stepping frame sets.
-        #[cfg(target_os = "windows")]
         {
-            hud.last_drawn = Some(now);
-        }
-        #[cfg(target_os = "macos")]
-        paint(painter(&mut self.gpu, f), f, &drawn, layout, target);
-        #[cfg(not(target_os = "macos"))]
-        self.draw(f, &drawn, layout, target);
-        f.rt.state.drawn = Some(drawn);
-    }
-}
-
-/// The HUD's shaders, ready to draw into targets of one format.
-pub(crate) struct Painter {
-    pub(crate) format: wgpu::TextureFormat,
-    /// `None` when `DotUniforms` travel as immediates, set in the pass with
-    /// no buffer write.
-    dot_uniforms: Option<wgpu::Buffer>,
-    dots: wgpu::Buffer,
-    bind: wgpu::BindGroup,
-    pipeline: wgpu::RenderPipeline,
-}
-
-impl Painter {
-    /// What a compositor drawing with a `Painter` asks its device for.
-    pub(crate) const FEATURES: wgpu::Features = wgpu::Features::IMMEDIATES;
-
-    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Painter {
-        Self::with_color_space(device, format, format.is_srgb())
-    }
-
-    /// Rune's isolated layers may be linear float targets rather than sRGB
-    /// textures; the compositor supplies their blend space explicitly.
-    pub(crate) fn with_color_space(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        linear: bool,
-    ) -> Painter {
-        Self::pipeline(device, format, linear, false)
-    }
-
-    /// A field drawn directly in an existing surface. The dot geometry and
-    /// colour response are the HUD's; nothing paints between the dots.
-    pub(crate) fn dots_only(device: &wgpu::Device, format: wgpu::TextureFormat) -> Painter {
-        Self::pipeline(device, format, format.is_srgb(), true)
-    }
-
-    fn pipeline(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        linear: bool,
-        dots_only: bool,
-    ) -> Painter {
-        let immediates = device.features().contains(wgpu::Features::IMMEDIATES)
-            && device.limits().max_immediate_size >= DOT_UNIFORM_BYTES;
-        let source = include_str!("rune_hud.wgsl");
-        assert!(source.contains(DOT_UNIFORM_BINDING));
-        let source = if immediates {
-            source.replace(DOT_UNIFORM_BINDING, "var<immediate> u: DotUniforms;")
-        } else {
-            source.to_owned()
-        };
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("hex hud"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let buffer = |label, size: u64| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let dot_uniforms =
-            (!immediates).then(|| buffer("hex hud dot uniforms", u64::from(DOT_UNIFORM_BYTES)));
-        let dots = buffer("hex hud dots", DOT_BYTES);
-        let entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let mut entries = vec![entry(1)];
-        let mut bindings = vec![wgpu::BindGroupEntry {
-            binding: 1,
-            resource: dots.as_entire_binding(),
-        }];
-        if let Some(buffer) = &dot_uniforms {
-            entries.push(entry(0));
-            bindings.push(wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            });
-        }
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hex hud"),
-            entries: &entries,
-        });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hex hud"),
-            layout: &layout,
-            entries: &bindings,
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("hex hud"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: if immediates { DOT_UNIFORM_BYTES } else { 0 },
-        });
-        // Display values; a linear target decodes them.
-        let constants = [
-            ("linear_target", f64::from(linear)),
-            ("dots_only", f64::from(dots_only)),
-        ];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("dot_scope_fragment"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("indicator_vertex"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("dot_scope_fragment"),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &constants,
-                    ..Default::default()
-                },
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        Painter {
-            format,
-            dot_uniforms,
-            dots,
-            bind,
-            pipeline,
+            let hud = &mut f.rt.state;
+            hud.reduce = reduce;
+            let now = Instant::now();
+            if hud.model.active() {
+                // Windows paces the HUD with its own timer, and Rune caps the `dt`
+                // it hands a compositor at one resume step, so `f.dt` is not the
+                // real gap there (`wall_dt`).
+                #[cfg(target_os = "windows")]
+                let dt = windows_pacing::wall_dt(hud.stepped_at, now, f.dt as f32);
+                #[cfg(not(target_os = "windows"))]
+                let dt = f.dt as f32;
+                hud.drawn = Some(hud.model.step(now, dt, reduce));
+                #[cfg(target_os = "windows")]
+                {
+                    hud.stepped_at = Some(now);
+                }
+            }
+            let active = hud.model.active();
+            hud.animating.store(active, Ordering::Release);
+            if active {
+                hud.follow_pointer(Instant::now());
+            }
+            if !active {
+                hud.fade_out();
+                drop(clear_pass(f.encoder, f.target));
+                return;
+            }
+            let (Some(drawn), layout) = (hud.drawn.take(), hud.layout) else {
+                drop(clear_pass(f.encoder, f.target));
+                return;
+            };
+            // The frame clock a recording's HUD is judged by: see `reshow_due`, and
+            // the reference Windows' `poll` arms its timer from. `wall_dt` measures
+            // from `stepped_at`, which only a stepping frame sets.
+            #[cfg(target_os = "windows")]
+            {
+                hud.last_drawn = Some(now);
+            }
+            self.draw(f, &drawn, layout, target);
+            f.rt.state.drawn = Some(drawn);
         }
     }
-
-    /// Writes `frame`'s buffers through `write` and returns its uniforms,
-    /// for the draw.
-    pub(crate) fn write(
-        &self,
-        frame: &DotFrame,
-        layout: Layout,
-        target: Target,
-        mut write: impl FnMut(&wgpu::Buffer, &[u8]),
-    ) -> DotUniforms {
-        let uniforms = DotUniforms::new(frame, layout, target);
-        if let Some(buffer) = &self.dot_uniforms {
-            write(buffer, bytes(&uniforms));
-        }
-        write(&self.dots, &packed_dots(frame));
-        uniforms
-    }
-
-    /// Clears `view` and draws Dot scope into it.
-    pub(crate) fn draw(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        uniforms: &DotUniforms,
-    ) {
-        self.draw_in(&mut clear_pass(encoder, view), uniforms);
-    }
-
-    fn draw_in(&self, pass: &mut wgpu::RenderPass<'_>, uniforms: &DotUniforms) {
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind, &[]);
-        if self.dot_uniforms.is_none() {
-            pass.set_immediates(0, bytes(uniforms));
-        }
-        pass.draw(0..3, 0..1);
-    }
-
-    /// Draws Dot scope over what `view` holds, in `target`'s viewport and
-    /// clip only.
-    pub(crate) fn draw_over(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        target: Target,
-        uniforms: &DotUniforms,
-    ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("hex hud preview"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        self.draw_slot(&mut pass, target, uniforms);
-    }
-
-    /// Draw inside Rune's effect-slot pass, preserving its painter order and
-    /// the containing layer's opacity.
-    pub(crate) fn draw_slot(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        target: Target,
-        uniforms: &DotUniforms,
-    ) {
-        let [x, y, width, height] = target.viewport;
-        pass.set_viewport(x, y, width, height, 0.0, 1.0);
-        let [cx, cy, cw, ch] = target.clip;
-        pass.set_scissor_rect(cx, cy, cw, ch);
-        self.draw_in(pass, uniforms);
-    }
-}
-
-/// A pass over `view` that starts transparent.
-fn clear_pass<'a>(
-    encoder: &'a mut wgpu::CommandEncoder,
-    view: &wgpu::TextureView,
-) -> wgpu::RenderPass<'a> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("hex hud"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    })
 }
 
 #[cfg(test)]

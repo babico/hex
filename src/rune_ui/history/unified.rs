@@ -10,9 +10,10 @@ use crate::rune_ui::{
     captures::{self, Listed},
 };
 use rune::el;
-use std::collections::BTreeMap;
+use rune_kit::{Menu as KitMenu, MenuItem, Placement};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// A capture's picture in the detail: as wide as the card, and this tall at
 /// most.
@@ -48,45 +49,93 @@ impl Filter {
 struct Sources {
     library: bool,
     annotate: bool,
-    root: PathBuf,
+    roots: Vec<PathBuf>,
     days: Option<u32>,
 }
 
-/// Merge on owner paths, not labels, ids from a different index, or text.
-/// A legacy library annotation and a ready Hex receipt for the same bundle
-/// produce one row with the completion timestamp.
+/// Merge on manifest identity without promoting an unmarked copy to a
+/// pasteable receipt. A library annotation and a ready Hex receipt for the
+/// same manifest produce one row with the completion timestamp.
 type FileRows = (Vec<Listed>, BTreeMap<PathBuf, Receipt>);
-fn capture_rows(s: &Sources, now: u64) -> FileRows {
+type MarkedCache = HashMap<
+    PathBuf,
+    (
+        SystemTime,
+        Option<PathBuf>,
+        Receipt,
+        annotations::Annotation,
+    ),
+>;
+
+fn capture_rows(s: &Sources, now: u64, cache: &mut MarkedCache) -> FileRows {
     let files = if s.library {
         saved::list("")
     } else {
         Vec::new()
     };
-    capture_rows_from(s, now, files)
+    capture_rows_cached(s, now, files, cache)
 }
 
+#[cfg(test)]
 fn capture_rows_from(s: &Sources, now: u64, indexed: Vec<saved::CaptureEntry>) -> FileRows {
+    capture_rows_cached(s, now, indexed, &mut MarkedCache::new())
+}
+
+fn capture_rows_cached(
+    s: &Sources,
+    now: u64,
+    indexed: Vec<saved::CaptureEntry>,
+    cache: &mut MarkedCache,
+) -> FileRows {
     let mut bundles = BTreeMap::new();
     let mut receipts = BTreeMap::new();
     if s.library {
-        for a in annotations::in_folder(&s.root, now) {
-            bundles.insert(a.bundle.clone(), a);
+        for a in annotations::in_folders(&s.roots, now) {
+            bundles.insert(a.manifest_id.clone(), a);
         }
     }
     if s.annotate {
-        for ready in timeline::marked(&Scope::new(&s.root, s.days), usize::MAX, now) {
+        let scope = Scope::in_roots(&s.roots, s.days);
+        let mut next = MarkedCache::new();
+        for ready in timeline::marked(&scope, timeline::MAX_MARKED, now) {
             let Owner::Paste(PasteId::Capture(id)) = ready.id else {
                 continue;
             };
-            if let Some(mut a) = bundles
-                .remove(id.bundle())
-                .or_else(|| annotations::read(id.bundle()))
-            {
-                a.at_ms = ready.ready_at;
-                receipts.insert(a.bundle.clone(), id);
-                bundles.insert(a.bundle.clone(), a);
+            let dir = id.bundle().to_path_buf();
+            let mtime = scrawl_capture::bundle::manifest_name(&dir)
+                .and_then(|name| std::fs::symlink_metadata(dir.join(name)).ok())
+                .and_then(|meta| meta.modified().ok());
+            let resolved = match (mtime, cache.remove(&dir)) {
+                (Some(m), Some((at, movie_path, cached_id, mut a)))
+                    if at == m && cached_id == id =>
+                {
+                    if let Some(movie) = &movie_path {
+                        let present = movie.is_file();
+                        a.movie = present.then(|| movie.clone());
+                        a.expired = !present;
+                    }
+                    a.at_ms = ready.ready_at;
+                    Some((m, movie_path, a))
+                }
+                (m, _) => scope.resolve(&id, now).map(|(resolved_dir, manifest)| {
+                    let movie_path = manifest.video.as_ref().map(|v| resolved_dir.join(v));
+                    let mut a = annotations::from_manifest(&resolved_dir, manifest);
+                    a.at_ms = ready.ready_at;
+                    (m.unwrap_or(SystemTime::UNIX_EPOCH), movie_path, a)
+                }),
+            };
+            let Some((m, movie_path, a)) = resolved else {
+                continue;
+            };
+            if mtime.is_some() {
+                next.insert(dir, (m, movie_path, id.clone(), a.clone()));
             }
+            receipts.insert(a.bundle.clone(), id);
+            bundles.insert(a.manifest_id.clone(), a);
         }
+        *cache = next;
+    } else {
+        cache.clear();
     }
     let mut files = BTreeMap::new();
     if s.library {
@@ -118,7 +167,8 @@ pub(in crate::rune_ui) struct Pane {
     last_read: Option<Instant>,
     revision: u64,
     receipts: BTreeMap<PathBuf, Receipt>,
-    reader: Option<Receiver<FileRows>>,
+    marked_cache: MarkedCache,
+    reader: Option<Receiver<(FileRows, MarkedCache)>>,
 }
 impl Pane {
     /// The type filter the pane draws, for scenes and tests.
@@ -129,20 +179,12 @@ impl Pane {
 
     pub(super) fn live() -> Self {
         Self {
-            enabled: crate::paste::recent::enabled(),
+            enabled: true,
             ..Default::default()
         }
     }
 }
 
-pub(in crate::rune_ui) fn destination(ui: &mut Ui, pane: Destination) -> Destination {
-    if ui.history.unified.enabled && pane == Destination::Captures {
-        filter(ui, Filter::Captures);
-        Destination::History
-    } else {
-        pane
-    }
-}
 pub(in crate::rune_ui) fn poll(ui: &mut Ui) -> bool {
     if !ui.history.unified.enabled
         || ui.pane != Destination::History
@@ -156,7 +198,7 @@ pub(in crate::rune_ui) fn poll(ui: &mut Ui) -> bool {
     let sources = Sources {
         library: ui.settings.labs.screenshots,
         annotate: settings.enabled,
-        root: settings.captures_dir(),
+        roots: settings.annotation_roots(),
         days: settings.bundle_days,
     };
     let state = &mut ui.history.unified;
@@ -165,15 +207,22 @@ pub(in crate::rune_ui) fn poll(ui: &mut Ui) -> bool {
         state.reader = None;
         state.last_read = None;
         ui.captures.entries.clear();
+        ui.captures.entries_version = ui.captures.entries_version.wrapping_add(1);
         state.receipts.clear();
+        state.marked_cache.clear();
         state.source = Some(sources.clone());
         changed = true;
     }
     if let Some(rx) = &state.reader {
         match rx.try_recv() {
-            Ok((rows, receipts)) => {
-                changed |= rows != ui.captures.entries || receipts != state.receipts;
+            Ok(((rows, receipts), cache)) => {
+                let entries_changed = rows != ui.captures.entries;
+                changed |= entries_changed || receipts != state.receipts;
                 state.receipts = receipts;
+                state.marked_cache = cache;
+                if entries_changed {
+                    ui.captures.entries_version = ui.captures.entries_version.wrapping_add(1);
+                }
                 ui.captures.entries = rows;
                 state.reader = None;
             }
@@ -190,11 +239,13 @@ pub(in crate::rune_ui) fn poll(ui: &mut Ui) -> bool {
     {
         state.last_read = Some(Instant::now());
         state.revision = revision;
+        let mut cache = std::mem::take(&mut state.marked_cache);
         let (tx, rx) = channel();
         if std::thread::Builder::new()
             .name("history-captures".into())
             .spawn(move || {
-                let _ = tx.send(capture_rows(&sources, crate::history::now_ms()));
+                let rows = capture_rows(&sources, crate::history::now_ms(), &mut cache);
+                let _ = tx.send((rows, cache));
             })
             .is_ok()
         {
@@ -358,7 +409,7 @@ fn empty(ui: &Ui, p: Paint) -> El {
             p,
             "history-empty",
             ld::HISTORY_ICON,
-            tr("History is off."),
+            tr("History is off"),
             Some(tr("Choose how long to keep dictations to see them here.")),
         )
     } else {
@@ -422,7 +473,7 @@ fn file_detail(ui: &Ui, p: Paint, entry: &Listed) -> El {
             p,
             "file-reveal",
             captures::FINDER_ICON,
-            tr("Show in Finder"),
+            captures::reveal_label(),
             move |ui: &mut Ui, _| captures::reveal(ui, id),
         ));
         actions.push(ld::ghost_icon(
@@ -486,10 +537,10 @@ fn file_detail(ui: &Ui, p: Paint, entry: &Listed) -> El {
     let mut facts = Vec::new();
     if let Listed::Annotated(annotation) = entry {
         if let Some(app) = &annotation.app {
-            facts.push((tr("Application"), app.clone()));
+            facts.push((tr("Application"), app.clone(), None));
         }
         if let Some(sent) = &annotation.sent_to {
-            facts.push((tr("Sent to"), sent.clone()));
+            facts.push((tr("Sent to"), sent.clone(), None));
         }
     }
     body = body.child(ld::facts(p, facts));
@@ -515,13 +566,13 @@ fn entry_kind_label(entry: &Listed) -> &'static str {
     }
 }
 
-pub(super) fn view(ui: &Ui, p: Paint, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> (Vec<El>, El) {
+pub(super) fn view(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
     // With no captures to mix in, the filter would list one kind.
     let mut actions = Vec::new();
     if ui.settings.capture.enabled || ui.settings.labs.screenshots {
         actions.push(types(ui, p, layer));
     }
-    actions.extend(header_actions(ui, p, layer));
+    actions.extend(header_actions(ui, p));
     let all_rows = rows(ui);
     let n = all_rows.len();
     let searching = !ui.history.search.text.trim().is_empty();
@@ -570,9 +621,7 @@ pub(super) fn view(ui: &Ui, p: Paint, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> (
                                 |app| format!("{} · {app}", tr(e.kind.label())),
                             )
                         },
-                        // A cancelled dictation is History-only; its kind
-                        // line says so, faint, under the words it kept.
-                        meta_ink: e.cancelled.then(|| p.faint()),
+                        meta_ink: None,
                         time: event_age(e.timestamp_ms),
                         hover: vec![copy_action(ui, p, id, true)],
                         selected: ui.history.is_selected(id),
@@ -582,15 +631,6 @@ pub(super) fn view(ui: &Ui, p: Paint, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> (
             }
         };
         list = list.child(el.position_in_set(i + 1, n));
-    }
-    if n == 0 {
-        list = list.child(ld::empty_state(
-            p,
-            "history-empty",
-            ld::HISTORY_ICON,
-            tr("No matching items"),
-            None,
-        ));
     }
     let search = TextInput::new(&ui.history.search)
         .placeholder(tr("Search history"))
@@ -611,12 +651,25 @@ pub(super) fn view(ui: &Ui, p: Paint, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> (
     let detail = match picked {
         Some(entry) => file_detail(ui, p, entry),
         None if chosen => detail(ui, p, layer),
+        // Nothing matches: said once, where a meeting search says it.
+        None if n == 0 => ld::empty_state(
+            p,
+            "history-empty",
+            ld::SEARCH_ICON,
+            tr("No matching items"),
+            // The search hid them, or else the type filter did.
+            Some(if searching {
+                tr("Try another search")
+            } else {
+                tr("Try another type")
+            }),
+        ),
         None => ld::empty_state(
             p,
             "history-detail",
             ld::HISTORY_ICON,
-            tr("Select a history entry."),
-            None,
+            tr("Select a history entry"),
+            Some(tr("Its text and details show here")),
         ),
     };
     // One empty state for a History with nothing at all; every other state
@@ -626,9 +679,6 @@ pub(super) fn view(ui: &Ui, p: Paint, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> (
     } else {
         ld::body(p, "history-body", column, detail)
     };
-    if let Some(modal) = super::stats::modal(ui, p, cx) {
-        layer.extend(modal);
-    }
     let mut pane = col().key("history-pane").grow(1.).shrink();
     if let Some(error) = &ui.history.error {
         pane = pane.child(error_panel(
@@ -639,5 +689,8 @@ pub(super) fn view(ui: &Ui, p: Paint, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> (
             Tone::Danger,
         ));
     }
-    (actions, pane.child(body))
+    (
+        actions,
+        pane.children(super::stats::strip(ui, p)).child(body),
+    )
 }

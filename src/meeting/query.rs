@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use color_eyre::eyre::{Result, eyre};
@@ -19,14 +19,14 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
 use super::transcript::{RollingLine, RollingView};
+use super::turn::{TurnOptions, coalesce_with_options};
 use super::{
-    Chapter, MeetingManifest, MeetingSource, MeetingStatus, TranscriptEntry, chapter_entries,
-    coalesce_transcript, display_title, format_duration, notes_markdown, recovered_status,
-    section_markdown, transcript_markdown,
+    Chapter, Labels, MeetingManifest, MeetingSource, MeetingStatus, TranscriptEntry,
+    chapter_entries, coalesce_transcript, display_title, format_duration, notes_markdown,
+    recovered_status, section_markdown, transcript_markdown,
 };
 use crate::dictation::vocabulary::VocabularyEntry;
 
-const TURN_GAP_MS: u64 = 3_000;
 const PASSAGE_WORDS: usize = 60;
 const SNIPPET_TOKENS: usize = 36;
 const CONTEXT_CHARS: usize = 120;
@@ -64,10 +64,15 @@ pub struct Meeting {
     pub source: TranscriptSource,
     pub entries: Vec<TranscriptEntry>,
     pub warnings: Vec<String>,
-    passages: Vec<Passage>,
+    passages: OnceLock<Vec<Passage>>,
 }
 
 impl Meeting {
+    fn passages(&self) -> &[Passage] {
+        self.passages
+            .get_or_init(|| passages(&self.manifest, &self.entries))
+    }
+
     pub fn title(&self) -> String {
         display_title(&self.manifest)
     }
@@ -123,6 +128,7 @@ impl Meeting {
                 .map_or_else(|| self.duration_ms(now_ms), |next| next.start_ms)
                 .max(chapters[index].start_ms),
             entries: chapter_entries(&self.entries, chapters, index),
+            labels: self.manifest.labels(),
         })
     }
 
@@ -143,9 +149,10 @@ impl Meeting {
     }
 
     fn participants(&self) -> String {
+        let people = self.manifest.labels().everyone().collect::<Vec<_>>();
         match self.manifest.app.as_deref() {
-            Some(app) => format!("You, Them ({app})"),
-            None => "You, Them".into(),
+            Some(app) if !self.manifest.imported => format!("{} ({app})", people.join(", ")),
+            _ => people.join(", "),
         }
     }
 
@@ -166,6 +173,7 @@ pub struct ChapterView<'a> {
     pub chapter: &'a Chapter,
     pub end_ms: u64,
     pub entries: Vec<TranscriptEntry>,
+    pub labels: Labels<'a>,
 }
 
 impl ChapterView<'_> {
@@ -179,7 +187,7 @@ impl ChapterView<'_> {
 
     /// `## title`, its one line, and its turns, for copying one section.
     pub fn markdown(&self) -> String {
-        section_markdown(self.chapter, &self.entries)
+        section_markdown(self.chapter, &self.entries, self.labels)
     }
 }
 
@@ -194,9 +202,9 @@ fn status_name(status: MeetingStatus) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PassageKind {
-    Speech(MeetingSource),
+    /// Speech, with what its speaker is called.
+    Speech(String),
     Notes,
 }
 
@@ -230,9 +238,9 @@ impl Passage {
         }
     }
 
-    fn speaker(&self) -> &'static str {
-        match self.kind {
-            PassageKind::Speech(source) => source.label(),
+    fn speaker(&self) -> &str {
+        match &self.kind {
+            PassageKind::Speech(label) => label,
             PassageKind::Notes => "Notes",
         }
     }
@@ -269,111 +277,12 @@ pub struct Scan {
     pub skipped: Vec<Skipped>,
 }
 
+mod library;
+mod scope;
+pub use scope::SearchMatches;
+use scope::tagged;
+
 impl Library {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            root: root.into(),
-            cache: Mutex::default(),
-        }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    /// Every readable meeting, newest first.
-    pub fn scan(&self) -> Result<Scan> {
-        let mut meetings = Vec::new();
-        let mut skipped = Vec::new();
-        let entries = match fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Scan { meetings, skipped });
-            }
-            Err(error) => {
-                return Err(eyre!(
-                    "could not read the meetings folder {}: {error}",
-                    self.root.display()
-                ));
-            }
-        };
-        let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
-        let mut seen = HashSet::new();
-        for entry in entries.flatten() {
-            let directory = entry.path();
-            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if id.starts_with('.') || !directory.is_dir() {
-                continue;
-            }
-            seen.insert(id.clone());
-            let fingerprint = fingerprint(&directory);
-            if let Some((cached, meeting)) = cache.get(&id)
-                && *cached == fingerprint
-            {
-                meetings.push(meeting.clone());
-                continue;
-            }
-            match load(&directory, &id, fingerprint.in_progress) {
-                Ok(meeting) => {
-                    let meeting = Arc::new(meeting);
-                    cache.insert(id, (fingerprint, meeting.clone()));
-                    meetings.push(meeting);
-                }
-                Err(error) => {
-                    cache.remove(&id);
-                    skipped.push(Skipped {
-                        id,
-                        reason: error.to_string(),
-                    });
-                }
-            }
-        }
-        cache.retain(|id, _| seen.contains(id));
-        // A meeting past its retention is gone even before expiry moves it.
-        let retention = crate::app_settings::meeting_retention();
-        let now_ms = crate::desktop::events::now_ms();
-        let can_recover = super::recovery::can_recover();
-        meetings.retain(|meeting| {
-            let directory = self.root.join(&meeting.id);
-            super::retention::readable(
-                &meeting.manifest,
-                meeting.status,
-                directory.join(super::FINAL_PENDING_FILE).exists()
-                    || (can_recover && super::recovery::awaiting(&directory)),
-                retention,
-                now_ms,
-            )
-        });
-        meetings.sort_by_key(|meeting| std::cmp::Reverse(meeting.start_ms()));
-        skipped.sort_by(|left, right| left.id.cmp(&right.id));
-        Ok(Scan { meetings, skipped })
-    }
-
-    /// A meeting by exact id, or by a unique prefix of at least six characters.
-    pub fn meeting(&self, id: &str) -> Result<Arc<Meeting>> {
-        let id = id.trim();
-        let meetings = self.scan()?.meetings;
-        if let Some(meeting) = meetings.iter().find(|meeting| meeting.id == id) {
-            return Ok(meeting.clone());
-        }
-        let matches = meetings
-            .iter()
-            .filter(|meeting| id.len() >= 6 && meeting.id.starts_with(id))
-            .collect::<Vec<_>>();
-        match matches.as_slice() {
-            [meeting] => Ok((*meeting).clone()),
-            [] => Err(eyre!(
-                "No meeting with id {id:?}. Use list_meetings to find meeting ids."
-            )),
-            _ => Err(eyre!(
-                "The id prefix {id:?} matches {} meetings; use the full id.",
-                matches.len()
-            )),
-        }
-    }
-
     pub fn list(&self, query: &ListQuery, now_ms: u64) -> Result<String> {
         let scan = self.list_matches(query, now_ms)?;
         let matching = &scan.meetings;
@@ -429,6 +338,7 @@ impl Library {
             .into_iter()
             .filter(|meeting| query.include_in_progress || !meeting.in_progress)
             .filter(|meeting| range.overlaps(meeting, now_ms))
+            .filter(|meeting| tagged(meeting, query.tag.as_deref()))
             .filter(|meeting| {
                 if words.is_empty() {
                     return true;
@@ -451,18 +361,7 @@ impl Library {
         if parsed.is_empty() {
             return Err(eyre!("The search query has no words."));
         }
-        let scan = self.scan()?;
-        let range = TimeRange::parse(query.since.as_deref(), query.until.as_deref(), now_ms)?;
-        let scope = match &query.meeting_id {
-            Some(id) => vec![self.meeting(id)?],
-            None => scan
-                .meetings
-                .iter()
-                .filter(|meeting| query.include_in_progress || !meeting.in_progress)
-                .filter(|meeting| range.overlaps(meeting, now_ms))
-                .cloned()
-                .collect(),
-        };
+        let (scan, scope) = self.search_scope(query, now_ms)?;
         let hits = rank(&scope, &parsed, query.fuzzy, &query.vocabulary);
         Ok(render_search(query, &parsed, &scope, &hits, &scan.skipped))
     }
@@ -578,7 +477,7 @@ with get_transcript or search_transcripts for details, decisions, and action ite
         let transcript = if entries.is_empty() && range.is_bounded() {
             "No transcript entries in this range.".into()
         } else {
-            transcript_markdown(&entries)
+            transcript_markdown(&meeting.manifest, &entries)
         };
         let _ = write!(output, "\n## Transcript\n\n{transcript}\n");
         Ok(output)
@@ -737,7 +636,7 @@ fn load(directory: &Path, id: &str, in_progress: bool) -> Result<Meeting> {
     } else {
         recovered_status(manifest.status, false, final_ready)
     };
-    let mut warnings = Vec::new();
+    let mut warnings = manifest.warnings.clone();
     let (source, mut entries) = if final_ready {
         (
             TranscriptSource::Final,
@@ -759,7 +658,6 @@ fn load(directory: &Path, id: &str, in_progress: bool) -> Result<Meeting> {
     };
     entries.retain(|entry| !entry.text.trim().is_empty());
     entries.sort_by_key(|entry| entry.start_ms);
-    let passages = passages(&manifest, &entries);
     Ok(Meeting {
         id: id.into(),
         manifest,
@@ -768,7 +666,7 @@ fn load(directory: &Path, id: &str, in_progress: bool) -> Result<Meeting> {
         source,
         entries,
         warnings,
-        passages,
+        passages: OnceLock::new(),
     })
 }
 
@@ -815,33 +713,19 @@ fn file_name(path: &Path) -> String {
 }
 
 fn passages(manifest: &MeetingManifest, entries: &[TranscriptEntry]) -> Vec<Passage> {
-    let mut groups: Vec<(MeetingSource, u64, u64, usize, String)> = Vec::new();
-    for entry in entries {
-        let text = entry.text.trim();
-        let words = text.split_whitespace().count();
-        if let Some((source, _, end, count, joined)) = groups.last_mut()
-            && *source == entry.source
-            && entry.start_ms.saturating_sub(*end) <= TURN_GAP_MS
-            && *count + words <= PASSAGE_WORDS
-        {
-            joined.push(' ');
-            joined.push_str(text);
-            *end = (*end).max(entry.end_ms);
-            *count += words;
-        } else {
-            groups.push((
-                entry.source,
-                entry.start_ms,
-                entry.end_ms,
-                words,
-                text.into(),
-            ));
-        }
-    }
-    let mut passages = groups
-        .into_iter()
-        .map(|(source, start, _, _, text)| Passage::new(PassageKind::Speech(source), start, text))
-        .collect::<Vec<_>>();
+    let speech =
+        |turn: &TranscriptEntry| PassageKind::Speech(manifest.labels().of(turn).to_string());
+    let mut passages = coalesce_with_options(
+        entries.iter().cloned(),
+        TurnOptions {
+            max_words: Some(PASSAGE_WORDS),
+            max_chars: None,
+        },
+    )
+    .turns
+    .into_iter()
+    .map(|turn| Passage::new(speech(&turn), turn.start_ms, turn.text))
+    .collect::<Vec<_>>();
     if let Some(notes) = &manifest.notes {
         let text = format!("{}. {}", notes.title.trim(), notes.summary.trim());
         passages.push(Passage::new(PassageKind::Notes, 0, text));
@@ -1026,6 +910,8 @@ pub struct ListQuery {
     pub query: Option<String>,
     pub limit: usize,
     pub include_in_progress: bool,
+    /// Only meetings carrying this tag, ignoring case (Labs › Meeting tags).
+    pub tag: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1039,6 +925,8 @@ pub struct SearchQuery {
     pub include_in_progress: bool,
     /// Fuzzy search also finds these terms' likely mis-transcriptions.
     pub vocabulary: Vec<VocabularyEntry>,
+    /// Search only meetings carrying this tag, ignoring case.
+    pub tag: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -1303,11 +1191,11 @@ fn rank(
 ) -> Vec<Hit> {
     let owners = meetings
         .iter()
-        .flat_map(|meeting| (0..meeting.passages.len()).map(move |index| (meeting, index)))
+        .flat_map(|meeting| (0..meeting.passages().len()).map(move |index| (meeting, index)))
         .collect::<Vec<_>>();
     let passages = owners
         .iter()
-        .map(|(meeting, index)| &meeting.passages[*index])
+        .map(|(meeting, index)| &meeting.passages()[*index])
         .collect::<Vec<_>>();
     let documents = (0..passages.len()).collect::<Vec<_>>();
     let mut scored = score(&passages, &documents, query, fuzzy, vocabulary);
@@ -1743,7 +1631,7 @@ fn render_search(
     let _ = writeln!(output);
     for (rank, hit) in hits.iter().take(limit).enumerate() {
         let meeting = &hit.meeting;
-        let passage = &meeting.passages[hit.passage];
+        let passage = &meeting.passages()[hit.passage];
         let when = match passage.kind {
             PassageKind::Speech(_) => format!(
                 "{} @ {}",
@@ -1796,11 +1684,11 @@ fn render_search(
 
 fn neighbor(meeting: &Meeting, index: usize, forward: bool) -> Option<&Passage> {
     let candidate = if forward {
-        meeting.passages.get(index + 1)
+        meeting.passages().get(index + 1)
     } else {
         index
             .checked_sub(1)
-            .and_then(|index| meeting.passages.get(index))
+            .and_then(|index| meeting.passages().get(index))
     };
     candidate.filter(|passage| matches!(passage.kind, PassageKind::Speech(_)))
 }
@@ -1880,9 +1768,7 @@ impl Cursor {
 fn parse_speaker(speaker: &str) -> Result<Option<MeetingSource>> {
     match fold(speaker.trim()).as_str() {
         "" | "all" | "both" | "any" => Ok(None),
-        "you" | "me" | "kit" | "microphone" | "mic" | "local" => {
-            Ok(Some(MeetingSource::Microphone))
-        }
+        "you" | "me" | "microphone" | "mic" | "local" => Ok(Some(MeetingSource::Microphone)),
         "them" | "others" | "other" | "remote" | "system" | "computer" => {
             Ok(Some(MeetingSource::System))
         }
@@ -1949,33 +1835,15 @@ fn render_transcript(meeting: &Meeting, window: TranscriptWindow, now_ms: u64) -
         return output;
     }
 
-    let mut turns: Vec<TranscriptEntry> = Vec::new();
-    let mut used = 0;
-    let mut next = None;
-    for (cursor, entry) in &selected {
-        let cost = entry.text.len() + 1;
-        if !turns.is_empty() && used + cost > window.max_chars {
-            next = Some(*cursor);
-            break;
-        }
-        match turns.last_mut() {
-            Some(turn)
-                if turn.source == entry.source
-                    && entry.start_ms.saturating_sub(turn.end_ms) <= TURN_GAP_MS =>
-            {
-                turn.text.push(' ');
-                turn.text.push_str(entry.text.trim());
-                turn.end_ms = turn.end_ms.max(entry.end_ms);
-                used += cost;
-            }
-            _ => {
-                let mut turn = (*entry).clone();
-                turn.text = turn.text.trim().into();
-                used += cost + 26;
-                turns.push(turn);
-            }
-        }
-    }
+    let coalesced = coalesce_with_options(
+        selected.iter().map(|(_, entry)| (*entry).clone()),
+        TurnOptions {
+            max_words: None,
+            max_chars: Some(window.max_chars),
+        },
+    );
+    let turns = coalesced.turns;
+    let next = coalesced.stopped_at.map(|index| selected[index].0);
     let shown_end = turns.last().map_or(0, |turn| turn.end_ms);
     let _ = writeln!(
         output,
@@ -1983,7 +1851,7 @@ fn render_transcript(meeting: &Meeting, window: TranscriptWindow, now_ms: u64) -
         format_duration(turns.first().map_or(0, |turn| turn.start_ms)),
         format_duration(shown_end),
         match window.speaker {
-            Some(source) => format!(" ({} only)", source.label()),
+            Some(source) => format!(" ({} only)", meeting.manifest.labels().track(source)),
             None => String::new(),
         }
     );
@@ -1993,7 +1861,7 @@ fn render_transcript(meeting: &Meeting, window: TranscriptWindow, now_ms: u64) -
             "[{} · {}] {}: {}",
             format_duration(turn.start_ms),
             clock_seconds(meeting.start_ms() + turn.start_ms),
-            turn.source.label(),
+            meeting.manifest.labels().of(turn),
             turn.text
         );
     }
@@ -2024,21 +1892,7 @@ unsafe extern "C" {
     fn mktime(tm: *mut libc::tm) -> libc::time_t;
 }
 
-fn local_tm(milliseconds: u64) -> libc::tm {
-    let seconds = (milliseconds / 1_000) as libc::time_t;
-    // SAFETY: `localtime_r` and `localtime_s` write only into the provided
-    // zeroed `tm`.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    #[cfg(unix)]
-    unsafe {
-        libc::localtime_r(&seconds, &mut tm)
-    };
-    #[cfg(windows)]
-    unsafe {
-        libc::localtime_s(&mut tm, &seconds)
-    };
-    tm
-}
+use super::transcript::local_time::local_tm;
 
 /// Local time with its UTC offset, such as `2026-10-15T14:58:31-07:00`.
 pub fn iso_local(milliseconds: u64) -> String {

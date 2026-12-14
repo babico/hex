@@ -94,7 +94,7 @@ impl HotkeyModifiers {
         }
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub const fn control() -> Self {
         Self {
             control: Some(ModifierSide::Either),
@@ -488,6 +488,9 @@ pub(super) fn key_label(name: &str) -> String {
     if shortcut_repair::is_scroll_lock(name) {
         return "Scroll Lock".into();
     }
+    if HotkeyKey::caps_lock_name(name) {
+        return "Caps Lock".into();
+    }
     // `section`, as `hex settings` may name the § key.
     if name.eq_ignore_ascii_case("section") {
         return "§".into();
@@ -688,9 +691,14 @@ impl<'de> Deserialize<'de> for HotkeyBinding {
 }
 
 impl Default for HotkeyBinding {
-    /// Option on macOS, Ctrl+Space on Windows, Alt+Space on Linux, and
+    /// Option on macOS, Left Alt on Windows, Alt+Space on Linux, and
     /// Ctrl+Alt+Space on GNOME, whose window menu takes Alt+Space (#723), and
     /// on KDE Plasma, whose KRunner does (#898).
+    ///
+    /// Windows takes one modifier alone, and the left Alt sits under the
+    /// thumb where the Mac's Option does (#2278). It is the left one only:
+    /// Windows sends AltGr as a synthesized Left Ctrl plus Right Alt, and a
+    /// shortcut that took either Alt would press on every AltGr character.
     fn default() -> Self {
         #[cfg(target_os = "macos")]
         let binding = Self {
@@ -698,7 +706,13 @@ impl Default for HotkeyBinding {
             key: None,
         };
         #[cfg(target_os = "windows")]
-        let binding = Self::chord(HotkeyModifiers::control(), "space");
+        let binding = Self {
+            modifiers: HotkeyModifiers {
+                option: Some(ModifierSide::Left),
+                ..HotkeyModifiers::default()
+            },
+            key: None,
+        };
         #[cfg(target_os = "linux")]
         let binding =
             Self::linux_dictation_default(crate::linux::portal::desktop_takes_alt_space());
@@ -796,6 +810,34 @@ impl HotkeyBinding {
         binding
     }
 
+    /// Command-Shift-5, macOS's own screenshot toolbar (Labs › Screenshots
+    /// records with it): the "5" key's ANSI position. Elsewhere
+    /// Control-Shift-5, though nothing records there.
+    pub fn screenshot_record_default() -> Self {
+        #[cfg(target_os = "macos")]
+        let binding = Self {
+            modifiers: HotkeyModifiers {
+                command: Some(ModifierSide::Either),
+                shift: Some(ModifierSide::Either),
+                ..Default::default()
+            },
+            key: Some(HotkeyKey {
+                code: 23,
+                label: "5".into(),
+            }),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let binding = Self::chord(
+            HotkeyModifiers {
+                control: Some(ModifierSide::Either),
+                shift: Some(ModifierSide::Either),
+                ..Default::default()
+            },
+            "5",
+        );
+        binding
+    }
+
     /// Escape, with no modifier.
     pub fn cancel_default() -> Self {
         #[cfg(target_os = "macos")]
@@ -810,20 +852,6 @@ impl HotkeyBinding {
         #[cfg(not(target_os = "macos"))]
         let binding = Self::chord(HotkeyModifiers::default(), "escape");
         binding
-    }
-
-    pub fn paste_meeting_default() -> Self {
-        Self {
-            modifiers: HotkeyModifiers {
-                option: Some(ModifierSide::Either),
-                control: Some(ModifierSide::Either),
-                ..Default::default()
-            },
-            key: Some(HotkeyKey {
-                code: paste_key_code(),
-                label: "V".into(),
-            }),
-        }
     }
 }
 
@@ -1262,96 +1290,10 @@ pub fn hotkey_conflicts(
         .any(|binding| candidate.overlaps(&binding))
 }
 
-impl AppSettings {
-    /// Whether `binding` overlaps a shortcut `slot` must not share: the other
-    /// active shortcuts (each active Labs › More dictation shortcuts row
-    /// included) and, where meetings exist (macOS), meeting paste. The two
-    /// capture shortcuts never share a key, on or off, since turning captures
-    /// on can't pull them apart. A saved Screenshots record shortcut and
-    /// Annotate's capture shortcuts never share a key, whether Annotate or the
-    /// Lab is on, since turning either on can't pull them apart.
-    pub fn hotkey_in_use(&self, slot: HotkeySlot, binding: &HotkeyBinding) -> bool {
-        let mut others = Vec::new();
-        if slot != HotkeySlot::Dictation {
-            others.push(self.dictation_hotkey.clone());
-        }
-        if slot != HotkeySlot::PasteLast
-            && let Some(paste) = &self.paste_last_hotkey
-        {
-            others.push(paste.clone());
-        }
-        if slot != HotkeySlot::RawDictation
-            && let Some(raw) = &self.raw_dictation_hotkey
-        {
-            others.push(raw.clone());
-        }
-        if slot != HotkeySlot::TypedText
-            && cfg!(target_os = "linux")
-            && self.labs.typed_text
-            && let Some(typed) = &self.typed_text_hotkey
-        {
-            others.push(typed.clone());
-        }
-        if slot != HotkeySlot::Cancel {
-            others.push(self.cancel_hotkey.clone());
-        }
-        if slot != HotkeySlot::SecondDictation
-            && self.labs.second_dictation_shortcut
-            && let Some(second) = &self.second_dictation_hotkey
-            // Linux and Windows register a key, so a keyless binding never
-            // runs there and takes no key from another shortcut.
-            && (cfg!(target_os = "macos") || second.key.is_some())
-        {
-            others.push(second.clone());
-        }
-        if cfg!(target_os = "macos") && self.labs.more_dictation_shortcuts {
-            for (index, row) in self.extra_dictation_hotkeys.iter().enumerate() {
-                if slot != HotkeySlot::ExtraDictation(index)
-                    && let Some(extra) = &row.binding
-                {
-                    others.push(extra.clone());
-                }
-            }
-        }
-        if slot != HotkeySlot::TerminalPaste
-            && cfg!(any(target_os = "windows", target_os = "linux"))
-            && self.labs.terminal_paste_shortcut
-            && let Some(terminal) = &self.terminal_paste_hotkey
-        {
-            others.push(terminal.clone());
-        }
-        if cfg!(target_os = "macos") && self.meetings.available() {
-            others.push(HotkeyBinding::paste_meeting_default());
-        }
-        #[cfg(hex_capture)]
-        if slot != HotkeySlot::Capture && self.capture_on() {
-            others.push(self.capture.hotkey.clone());
-        }
-        #[cfg(hex_capture)]
-        if slot != HotkeySlot::CaptureReplay
-            && cfg!(target_os = "macos")
-            && self.capture_on()
-            && self.labs.annotate_replay
-            && let Some(replay) = &self.capture.replay_hotkey
-        {
-            others.push(replay.clone());
-        }
-        if slot != HotkeySlot::Screenshot && cfg!(target_os = "macos") && self.labs.screenshots {
-            others.push(self.screenshots.hotkey.clone());
-        }
-        // A saved record shortcut and Annotate's own capture shortcuts never
-        // share a key, even with one of them off, so turning either on can
-        // never leave one of the two dead.
-        others.extend(self.screenshots_record_counterparts(slot));
-        hotkey_conflicts(binding, others)
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RuntimeHotkeys {
     pub dictation: RuntimeHotkey,
     pub paste_last: Option<RuntimeHotkey>,
-    pub paste_meeting: Option<RuntimeHotkey>,
     /// The capture shortcut, while captures are on (`cfg(hex_capture)`).
     pub capture: Option<RuntimeHotkey>,
     /// Labs › Annotate last 15 seconds shortcut (macOS 27+), while on and bound.
@@ -1362,6 +1304,11 @@ pub struct RuntimeHotkeys {
     pub typed_text: Option<RuntimeHotkey>,
     /// Labs › Second dictation shortcut, while it is on and bound.
     pub second_dictation: Option<RuntimeHotkey>,
+    /// Labs › Model switch shortcut, while it is on and bound to a saved
+    /// other model.
+    pub model_switch: Option<RuntimeHotkey>,
+    /// Labs › Meeting shortcut, while Meetings and the lab are on and bound.
+    pub meeting: Option<RuntimeHotkey>,
     /// Labs › More dictation shortcuts (macOS), while the Lab is on and each
     /// row is bound and shares no key.
     pub extra_dictation: [Option<RuntimeHotkey>; MAX_EXTRA_DICTATION_SHORTCUTS],
@@ -1369,25 +1316,30 @@ pub struct RuntimeHotkeys {
     /// trigger.
     pub extra_dictation_modes: [ExtraDictationMode; MAX_EXTRA_DICTATION_SHORTCUTS],
     /// Toggle mode's cancel shortcut. Not among [`RuntimeHotkeys::all`]:
-    /// Hex takes it only while a toggled recording runs.
+    /// Hex takes it only while a toggled recording runs, and with
+    /// [`Self::cancel_any_mode`] while any recording runs.
     pub cancel: Option<RuntimeHotkey>,
+    /// Whether that cancel shortcut applies in every trigger mode (Labs ›
+    /// Cancel in any mode), not only in Toggle.
+    pub cancel_any_mode: bool,
 }
 
 impl RuntimeHotkeys {
     /// The shortcuts [`Self::all`] lists by name, before the extra rows.
-    const NAMED: usize = 8;
+    const NAMED: usize = 9;
 
     /// Every shortcut Hex matches, for suppression and chord evidence.
     pub fn all(self) -> [Option<RuntimeHotkey>; Self::NAMED + MAX_EXTRA_DICTATION_SHORTCUTS] {
         let named: [_; Self::NAMED] = [
             Some(self.dictation),
             self.paste_last,
-            self.paste_meeting,
             self.capture,
             self.capture_replay,
             self.raw_dictation,
             self.typed_text,
             self.second_dictation,
+            self.model_switch,
+            self.meeting,
         ];
         let mut all = [None; Self::NAMED + MAX_EXTRA_DICTATION_SHORTCUTS];
         all[..named.len()].copy_from_slice(&named);
@@ -1396,22 +1348,32 @@ impl RuntimeHotkeys {
     }
 }
 
+impl AppSettings {
+    /// Whether a recording takes its cancel shortcut in every trigger mode
+    /// (Labs › Cancel in any mode): a held Hold capture, and a capture a
+    /// double-tap locked, discard it as a toggled one does.
+    pub fn cancel_in_any_mode(&self) -> bool {
+        crate::labs::Feature::CancelAnyMode.saved_on(self)
+    }
+}
+
 impl Default for RuntimeHotkeys {
     fn default() -> Self {
         Self {
             dictation: HotkeyBinding::default().runtime(),
             paste_last: Some(HotkeyBinding::paste_last_default().runtime()),
-            paste_meeting: crate::DEVELOPER_FEATURES_ENABLED
-                .then(|| HotkeyBinding::paste_meeting_default().runtime()),
             capture: None,
             capture_replay: None,
             raw_dictation: None,
             typed_text: None,
             second_dictation: None,
+            model_switch: None,
+            meeting: None,
             extra_dictation: [None; MAX_EXTRA_DICTATION_SHORTCUTS],
             extra_dictation_modes: [ExtraDictationMode::HoldOrDoubleTap;
                 MAX_EXTRA_DICTATION_SHORTCUTS],
             cancel: None,
+            cancel_any_mode: false,
         }
     }
 }
@@ -1518,5 +1480,99 @@ mod tests {
         let keys = PhysicalModifierKeys::from_usages([0x04, CAPS_LOCK_USAGE]);
         assert!(keys.is_held(CAPS_LOCK_USAGE));
         assert!(!keys.is_held(0x04));
+    }
+
+    /// The saved cancel shortcut takes effect in Toggle only, as it always
+    /// has, until Labs › Cancel in any mode turns it on for every trigger
+    /// mode (issue 3399).
+    #[test]
+    fn a_custom_cancel_shortcut_takes_effect_in_every_mode_only_with_its_lab() {
+        let custom = HotkeyBinding {
+            modifiers: HotkeyModifiers::default(),
+            key: Some(HotkeyKey {
+                code: 105,
+                label: "F13".into(),
+            }),
+        };
+        for mode in crate::dictation::ShortcutMode::ALL {
+            let without = AppSettings {
+                shortcut_mode: mode,
+                cancel_hotkey: custom.clone(),
+                ..Default::default()
+            };
+            let with = AppSettings {
+                shortcut_mode: mode,
+                cancel_hotkey: custom.clone(),
+                labs: crate::app_settings::LabsSettings {
+                    cancel_any_mode: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let toggle = mode == crate::dictation::ShortcutMode::Toggle;
+            assert_eq!(
+                without.active_cancel_hotkey(),
+                toggle.then_some(&custom),
+                "{mode:?} without the lab"
+            );
+            assert_eq!(
+                with.active_cancel_hotkey(),
+                Some(&custom),
+                "{mode:?} with the lab"
+            );
+            assert_eq!(
+                without.runtime_hotkeys().cancel,
+                toggle.then(|| custom.runtime()),
+                "{mode:?} without the lab"
+            );
+            assert!(
+                !without.runtime_hotkeys().cancel_any_mode,
+                "{mode:?}: the lab is off"
+            );
+            assert_eq!(with.runtime_hotkeys().cancel, Some(custom.runtime()));
+            assert!(with.runtime_hotkeys().cancel_any_mode, "{mode:?}");
+        }
+    }
+
+    /// A custom cancel key and its lab survive save and load, and a load
+    /// with the lab off keeps the saved key for when it is turned back on.
+    #[test]
+    fn a_custom_cancel_key_and_its_lab_survive_save_and_load() {
+        let directory = std::env::temp_dir().join(format!(
+            "hex-cancel-any-mode-{}-{}",
+            std::process::id(),
+            SETTINGS_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let custom = HotkeyBinding {
+            modifiers: HotkeyModifiers::default(),
+            key: Some(HotkeyKey {
+                code: 105,
+                label: "F13".into(),
+            }),
+        };
+
+        let mut settings = AppSettings {
+            shortcut_mode: crate::dictation::ShortcutMode::Hold,
+            cancel_hotkey: custom.clone(),
+            ..Default::default()
+        };
+        settings.labs.cancel_any_mode = true;
+        settings.write_to(&path).unwrap();
+        let loaded = AppSettings::load_from(&path).unwrap();
+        assert_eq!(loaded.cancel_hotkey, custom);
+        assert!(loaded.labs.cancel_any_mode);
+        assert_eq!(loaded.active_cancel_hotkey(), Some(&custom));
+
+        // Off, the key stays saved; only its effect waits for the lab.
+        settings.labs.cancel_any_mode = false;
+        settings.write_to(&path).unwrap();
+        let loaded = AppSettings::load_from(&path).unwrap();
+        assert_eq!(loaded.cancel_hotkey, custom);
+        assert!(!loaded.labs.cancel_any_mode);
+        assert_eq!(loaded.active_cancel_hotkey(), None);
+
+        let _ = fs::remove_dir_all(directory);
     }
 }

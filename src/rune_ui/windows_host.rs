@@ -16,6 +16,7 @@ use super::settings::Chord;
 use super::{HostState, ServiceView};
 use crate::app_settings::HotkeyBinding;
 use crate::desktop::i18n::tr;
+use crate::desktop::login_item::LoginItemStatus;
 use crate::windows::input::{ChordCapture, ChordPoll, NumpadWatch, WindowsHotkey};
 use crate::windows::rune::RuntimeHandle;
 pub(super) use crate::windows::rune::{Request, ShortcutTarget};
@@ -31,6 +32,18 @@ pub(super) const QUIT_IN_WINDOW: bool = true;
 
 /// How often shortcut capture samples the keyboard.
 const CHORD_POLL: Duration = Duration::from_millis(16);
+
+/// Waits for either a queued thread message (so `NumpadWatch`'s global
+/// `WH_KEYBOARD_LL` hook dispatches immediately without 15-31 ms input stalls)
+/// or `timeout` before the next chord sample.
+fn wait_chord_message(timeout: Duration) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjects, QS_ALLINPUT};
+    let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+    // SAFETY: zero wait handles with `QS_ALLINPUT` waits only on this thread's message queue.
+    unsafe {
+        MsgWaitForMultipleObjects(0, std::ptr::null(), 0, ms, QS_ALLINPUT);
+    }
+}
 
 /// The runtime is found through its own module; nothing is handed over.
 #[derive(Default)]
@@ -97,7 +110,11 @@ impl Backend {
 
     /// Rune hides the window (`keep_running`) and the runtime keeps
     /// listening; without a tray Rune ends the app instead.
-    pub(super) fn closed(&mut self) {}
+    pub(super) fn closed(&mut self) {
+        if let Some(runtime) = &self.runtime {
+            runtime.set_window_open(false);
+        }
+    }
 
     /// The runtime publishes into shared memory; nothing to pull.
     pub(super) fn refresh(&mut self) {}
@@ -155,11 +172,17 @@ impl ChordWatch {
                 let numpad = NumpadWatch::install();
                 // The modifiers last shown while the chord is in progress.
                 let mut shown = capture.held();
+                let mut last_sample = std::time::Instant::now();
                 while !worker_stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(CHORD_POLL);
+                    let remaining = CHORD_POLL.saturating_sub(last_sample.elapsed());
+                    wait_chord_message(remaining);
                     if let Some(numpad) = &numpad {
                         numpad.pump();
                     }
+                    if last_sample.elapsed() < CHORD_POLL {
+                        continue;
+                    }
+                    last_sample = std::time::Instant::now();
                     // Keys typed into another application never rebind a
                     // shortcut.
                     if !crate::windows::input::app_is_foreground() {
@@ -260,12 +283,12 @@ pub(super) fn focused_application_known() -> bool {
     true
 }
 
-/// The current-user Run key is the source of truth, never `settings.json`.
-pub(super) fn launch_at_login() -> Option<Result<bool, String>> {
-    Some(crate::windows::login_item::is_enabled().map_err(|error| format!("{error:#}")))
+/// The current-user Run key and StartupApproved override are the source of
+/// truth, never `settings.json`.
+pub(super) fn launch_at_login() -> Option<Result<LoginItemStatus, String>> {
+    Some(Ok(crate::windows::login_item::status()))
 }
 
-pub(super) fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
-    crate::windows::login_item::set_enabled(enabled).map_err(|error| format!("{error:#}"))?;
-    crate::windows::login_item::is_enabled().map_err(|error| format!("{error:#}"))
+pub(super) fn set_launch_at_login(enabled: bool) -> Result<LoginItemStatus, String> {
+    crate::windows::login_item::set_status(enabled).map_err(|error| format!("{error:#}"))
 }

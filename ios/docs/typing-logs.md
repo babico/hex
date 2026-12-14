@@ -1,5 +1,7 @@
 # Typing logs (Record typing logs)
 
+Part of [Hex for iPhone](../README.md).
+
 Settings › Privacy › Advanced › **Record typing logs** (off by default, asks for
 consent in a dialog before it turns on, App Group key
 `experiments.typingLogs`) makes Hex's keyboard write raw logs of everything it
@@ -7,7 +9,13 @@ sees: every touch with its position and timing, the key it pressed, what that
 did to the text, the text around the cursor, and dictations. They are for
 testing and training keyboard prediction and per-user touch models on a Mac.
 Nothing is sent anywhere; Privacy › Advanced › Typing logs shares a day's file (or
-all of them) through the share sheet, for example by AirDrop.
+all of them) through the share sheet, for example by AirDrop, plus a secondary
+**Share diagnostic log** row when `keyboard-capture-probe.log` exists in the App Group
+(model load and memory events only; no typed text).
+
+Once per App Group, the app and the keyboard turn it off at launch for anyone who
+had it on (`migrations.typingLogsOff.v1`, `TypingLogSettings.turnOffOnce`). The
+logs already recorded stay, and turning it back on afterwards keeps it on.
 
 It is separate from Learn how I type, which keeps only word pairs and per-key
 averages and is unchanged.
@@ -81,9 +89,16 @@ The keyboard appeared (`trigger`: `appear`), the field changed while it showed
   (`iOS 26.1`), `version` and `build` of Hex, `locale`, `languages` (first
   four preferred), `keyboardLanguage` (the keyboard's `primaryLanguage`),
   `inputMode` (the field's input mode language), `fullAccess`.
-- `settings`: `autocorrect` (Hex's), `spatialAutocorrect`, `key_popups`, `haptics`, `learnHowIType`, `cleanupTagger`,
+- `settings`: `autocorrect` (Hex's), `spatialAutocorrect`, `swipeTyping`, `emoji`,
+  `emojiSuggestions`, `key_popups`, `haptics`, `learnHowIType`, `cleanupTagger`,
   `hexKeyPlacement`, `dictationLanguage` (BCP 47, or `automatic`), `keyboardLayout`
-  (`en`/`nb`/`es`/`de`, empty for the dictation bar), `style` (dictation style).
+  (`en`/`nb`/`es`/`de`, empty for the dictation bar), `style` (dictation style),
+  `adaptiveTouch` (effective enabled flag), `adaptiveTouchActive` (whether personal
+  centers are currently engaged), `adaptiveTouchHitTest` (Shift key targets),
+  `smartContextAutocorrect`, `smartContextModelInstalled`, `smartContextState`
+  (`loaded`/`loading`/`unloaded`/`yielded`/`ineligible` or a `KeyboardNeuralLM.Reason`
+  such as `notInstalled`/`shortOfMemory`/`memoryWarning`/`notOnNeuralEngine`/`loadFailed`/`loadInterrupted`),
+  `keyboardAvailMB` (instant integer MB headroom from `os_proc_available_memory`, `0` when unlimited).
 
 A `context` line follows at once with the text already in the field.
 
@@ -113,12 +128,14 @@ Written when the key layout or shift changes, and when a session starts.
   (view size or safe area only), `layer_key` (123/#+=/ABC pressed),
   `layer_auto` (space or return went back to letters), `layer_slide` (hold 123,
   slide, let go), `shift_key`, `typed` (a one-shot shift turned off), `auto`
-  (auto-capitalization), `cancel`, `language` (the keyboard layout changed).
+  (auto-capitalization), `cancel`, `language` (the keyboard layout changed),
+  `letters` (its letters' arrangement changed).
 - `layer` (`letters`/`numbers`/`symbols`), `shift` (`off`/`on`/`locked`),
   `shiftHeld` (only when true), `field` (`text`/`url`/`email`), `orientation`,
   `width`, `height` (the keys' layout), `view` `[w, h]`, `safeArea`,
   `horizontalInset` (landscape), `globe`, `hexPlacement`, `language`
-  (`en`/`nb`/`es`/`de`).
+  (`en`/`nb`/`es`/`de`), `letters` (`own`/`qwerty`/`qwertz`/`azerty`/`dvorak`,
+  Settings › Keyboard › Languages › Layout).
 - The first time a hash appears in a day's file the line also has:
   - `letterWidth` (a 10-key row's; 11-key Norwegian and German letters are
     narrower, see `keys`), `metrics` (`side`, `gap`, `rowGap`, `keyHeight`,
@@ -143,14 +160,18 @@ One finger sample on the keys (not the strip, whose buttons log `ui`/`edit`).
   `majorRadiusTolerance` (pt). `force` and `maxForce` only on devices with
   force. `ts`: `UITouch.timestamp` in ms (monotonic, same clock as `mt`).
 - `layout`: the layout hash at the time.
-- `key`: the key the engine resolves. For `began`, the key under the point
-  (what the engine presses). For `moved` and `ended`, the key the finger is held
+- `key`: the key the engine resolves. For `began`, the key the engine presses:
+  the key under the point, or a neighbouring letter the next-letter odds gave it
+  (`FullKeyboardEngine.letterOdds`). For `moved` and `ended`, the key the finger is held
   on: sliding across character keys moves it; any other key keeps the key it
   went down on. `null` when the finger went down outside every key.
-- `under`: on `moved`/`ended`/`cancelled`, the key under the raw point when it
-  differs from `key` (`null`: outside every key). The engine has no touch
-  correction model today: it uses the hit frames, so `key` on `began` always
-  equals the key under the point.
+- `under`: the key under the raw point when it differs from `key` (`null`:
+  outside every key, on `began`/`ended`/`cancelled`). On `began` it appears
+  only when the next-letter odds moved the press to a neighbouring letter, or
+  (`null`) when a finger on the strip's lower half while typing went to the row-1
+  key below it (`FullKeyboardEngine.takesStripTouch`; `y` is then above the
+  keys); otherwise the engine uses the hit frames as logged, so `key` on
+  `began` is the key under the point.
 - `moved` is throttled: a sample is written once the finger has moved at least
   2 pt and 8 ms since the last line for it, or when it slides onto another key.
 
@@ -168,17 +189,18 @@ cursor, for every `edit` (and `dictation`) line remove `deleted` (a string;
 
 | `op` | fields |
 | --- | --- |
-| `insert` | `inserted`, `src`: `key` (a character or space), `accent` (long-press pick), `slide` (hold 123, slide, let go), `bar` (the dictation bar's space) |
-| `delete` | `deleted` (the character), `src`: `key` (on press), `repeat` (held, 75 ms), `repeat_fast` (after 0.85 s, two at a time), `bar` |
+| `insert` | `inserted`, `src`: `key` (a character or space), `accent` (long-press pick), `slide` (hold 123, slide, let go), `flick` (a docked iPad key pulled down: the character over its letter), `bar` (the dictation bar's space) |
+| `delete` | `deleted` (the character), `src`: `key` (on press), `repeat` (held, 75 ms), `repeat_fast` (after 0.85 s, two at a time), `bar`, `selection` (Two-thumb selection's Delete), `selection_cut`, `selection_dictate` (its Dictate, when the dictation's words arrive and replace the range; `deletedCount` when the range is longer than 80 characters) |
 | `delete_word` | `deleted`, `src`: `repeat_word` (held past 1.4 s) |
-| `autocorrect` | `from`, `to`, `deleted` (= `from`), `inserted` (`to` + space). Applied on space. |
-| `autocorrect_undo` | `deleted` (the correction and its space), `inserted` (what was typed): one backspace right after a correction undid it. |
+| `autocorrect` | `from`, `to`, `deleted` (= `from`), `inserted` (`to` + space). Applied on space (or `src: "context_model"` for retroactive neural repair). Forward edits also carry `lm_state` (`off`/`unloaded`/`word0`/`stale`/`not_ready`/`multi_token`/`hit`), `lm_ms` (prefetch ms, 2 decimals, when available), `lm_delta` (`ln P(to) - ln P(from)` in nats, 2 decimals, on `hit` when both have single-token odds), `lm_changed_pick` (bool), and `bigram_pick` (only when `lm_changed_pick` is true; `.hextm`'s own pick or `"<none>"`). Retroactive `context_model` edits also carry `lm_ms` (clause rescore ms) and `lm_delta` (raw clause `Δ log P` in nats). |
+| `autocorrect_undo` | `deleted` (the correction, without its space or mark), `inserted` (what was typed), `src`: `strip`. The strip's revert, offered once delete took the correction's space or mark (or the cursor came back to its end), put back what was typed. |
 | `suggestion` | `slot` (0 left, 1 centre, 2 right), `text` (as shown), `deleted` (the word being typed), `inserted` (the replacement + space), `candidates` (as in `candidates`) |
 | `double_space_period` | `deleted`: `" "`, `inserted`: `". "` |
+| `space_swallowed` | `after`: `suggestion`. A space right after a suggestion typed its own changed nothing. |
 | `return` | `inserted`: `"\n"`, `returnKeyType`, `send` (the key said Send); `ignored: true` and no `inserted` when the key was disabled (empty field) |
 | `paste` | `inserted`: the strip's Paste chip |
 | `undo_dictation` | `deleted` (the dictation), or `deletedCount` when the host showed only its end |
-| `cursor` | `offset`: characters the spacebar trackpad moved the cursor (negative is left) |
+| `cursor` | `offset`: UTF-16 units the cursor moved (negative is left); `src`: absent for the spacebar trackpad (including its settle when a selection starts), `selection` (Two-thumb selection's Copy, or its Delete moving to the range's end), `selection_cut` and `selection_dictate` (the same move before their delete) |
 
 ### `candidates`
 
@@ -193,8 +215,8 @@ dictation, a status, or the clipboard chips.
 
 The host's text around the cursor, as `documentContextBeforeInput` /
 `AfterInput` give it. `why`: `session_start`, `space`, `return`,
-`suggestion`, `delete_word`, `autocorrect_undo`, `paste`, `trackpad`,
-`undo_dictation`, `dictation`, `session_end`, or `text_did_change` (the host
+`suggestion`, `delete_word`, `autocorrect_undo`, `revert`, `paste`, `trackpad`,
+`selection`, `undo_dictation`, `dictation`, `session_end`, or `text_did_change` (the host
 changed the text or moved the cursor: written once things settle for 0.3 s, at
 once when the field emptied). `before` (the last 200 characters), `after` (the
 first 200), `beforeLength` and `afterLength` (before capping; hosts often cut
@@ -208,14 +230,39 @@ Taps that aren't text: `action`:
 
 - `accent_open` (`id`, `key`, `options`), `accent_pick` (`id`, `index`, `chosen`,
   `rollover` when another key committed it), `accent_cancel`;
-- `trackpad_start` (`id`), `trackpad_end` (`id`, `offset`: total characters);
+- `flick` (`key`, the pulled key's label; `chosen`, what went in): a docked iPad key let go
+  past half its pull (Settings › Keyboard › Key flicks), followed by an `insert` with `src: flick`;
+- `trackpad_start` (`id`; `hold: true`, as only holding the space bar starts it;
+  older logs without it had a 10 pt slide start it), `trackpad_end` (`id`, `offset`: total
+  UTF-16 units; with Two-thumb selection on, the space bar's own lift writes it even while the
+  other thumb keeps selecting), followed by a `context` (`trackpad`);
+- `selection_start` (`id`, the second finger; `thumb: second`, `anchor`: the cursor's
+  UTF-16 offset into the trackpad's known text, which is what the selection lays out),
+  `selection_end` (`id`, `empty: true` when both
+  thumbs lifted with no range and the selection ended like a trackpad lift; when `false`,
+  `start` and `end`: the range's UTF-16 offsets from that anchor), `selection_action`
+  (`action`: `delete`, `cut`, `copy`, `dictate`, `cancel`, `dismiss` (another key closed the
+  actions, or the text no longer matched: `reason` is `key`, `host_edit`, `text` or
+  `context`; no `start` or `end`); `start` and `end` as `selection_end` for the others.
+  A Dictate writes a second `action: dictate` line when its words arrive: `result` is
+  `replaced` (the range was deleted and the words go in there) or `inserted` (the field
+  changed, with a `reason`: `field`, `text` or `context`, and the words go in at the
+  cursor);
+- `selection_cancel` (`id`: the system took a finger away, nothing changed);
+- `language_swipe` (`id`, `step`: 1 the next language, -1 the one before) and
+  `keyboard_language` (`language`: the layout it switched to), with two or more
+  keyboard languages;
 - `hex_key` (`dictation`: `warm`, `keyboard`, `open_hex`), `hex_menu`, `style`
   (`style`, `from`: `hex_menu` or `recording_panel`),
   `dictation_language` (`language`: BCP 47 or `automatic`, from the Hex menu),
+  `open_hex` (`from: hex_menu`, the menu's Open Hex row),
   `dictation_stop` (`from: hex_key_release` when lifting a push-to-talk hold
   ends it), `dictation_cancel`;
 - `next_keyboard` (strip chip), `globe`, `undo_dictation` (`applied: false` when
-  the text had changed), `touches_cancelled` (`count`).
+  the text had changed), `touches_cancelled` (`count`);
+- `typing_model` (`state`: `loaded`, `not_loaded`, `memory_warning`, `yield_dictation`,
+  or `resume_dictation`; optional `reason` on failure/warning, `load_ms` on `loaded`,
+  and `avail_mb`; zero typed text).
 
 ### `dictation`
 
@@ -278,3 +325,91 @@ for line in open("2026-11-19.ndjson"):
 
 (Python counts code points, not grapheme clusters; use a grapheme library for
 emoji and combining marks.)
+
+## Internal research metrics
+
+The local full-keyboard logger also records `decode_us` on key/space `insert`
+and `autocorrect` edits. It uses monotonic nanoseconds, converted to integer
+microseconds: tap inserts measure strip candidate generation, space inserts add
+word completion, and corrections measure their decode before text mutation.
+Correction rows include `editDist`, `keyDist` (integer key-width edit cost),
+`fromInDict`, `toInDict`, and the active `partnerLanguage`. These checks run only
+while the local logger exists. A dismantled correction recognized as a retype
+emits `autocorrect_undo` with `revertedVia: "retype"` and no text mutation.
+
+`ui(action: "swipe_end")` includes `topScore` (negative ranked decoder cost),
+`margin` (runner-up cost minus first cost), `partnerLanguage`, and `chosenRank`
+(the committed reading's rank, or `"miss"` for an empty result). The existing
+`readings` stay local. `ms` remains available to old readers.
+
+These fields add no network path. Only the separate internal research app can
+project a session into a previewed zero-prose drop; see
+[keyboard research](keyboard-research.md). Public builds exclude that module.
+
+## Zero-text replay scorecard
+
+`TypingReplayScorecard` (`HEXShared/TypingLog`, also compiled into the
+research targets) reads exported day files and emits one small local JSON
+summary. It is an aggregator, not a logger: it changes no logging default, adds
+no network path, and its Foundation-only type can run in a small local Mac
+harness over an AirDropped `.ndjson` file or in the app over the App Group
+files.
+
+Semantics:
+
+- `counts`: `sessions` (`surface: "full"` starts), `keystrokes` (`touch`
+  `began` with a key), `words` (edits whose `inserted` ends in a space or
+  newline), `swipes` (`ui(action: "swipe_end")`), and distinct `layouts`.
+- `autocorrect`: forward `triggered`, `undone` by source (`strip`,
+  `backspace`, `retype`, `other`), `editDist` and `keyDist` buckets
+  (`0`–`3`, `4plus`), `retroactiveT1` accepted/undone, and text
+  replacements. Rows with `src: "context_model"` are the retroactive `t-1`
+  repairs.
+- `lm`: `smartContextState` and `lm_state` distributions, `prefetchMS`
+  and `deltaLogProb` (`n`, `mean`, `p50`, `p95`), and `changedPick`.
+  Percentiles use the nearest rank, `ceil(p * n)`.
+- `adaptiveTouch`: sessions where the touch model was enabled, active, and
+  used for hit testing.
+- `swipe`: `chosenRank` histogram (`1`–`4`, `miss`, `other`) and
+  `decodeUs` (`n`, `mean`, `p50`, `p95`).
+- `memory`: `availMB` headroom from `session_start.settings`.
+- `keys`: per-key touch offsets, grouped by layout hash, keyboard width in
+  points, orientation, and hand (the half of the keyboard the finger landed
+  in). Each key is six numbers in `keyStats` order: `n`, `meanDx`,
+  `meanDy`, `varDx`, `varDy`, `covXy`. They are Welford online
+  statistics of the raw touch minus the pressed key's frame centre; the
+  variances and covariance are sample values (`n - 1`). A key with fewer than
+  `5` samples is dropped, and `droppedKeys` counts every bucket the privacy
+  floor removed.
+
+No field from the log is copied through: strings must be a 16-hex-digit
+layout hash, a one-character or known control key id, or a state name from a
+fixed set. Typed text, words, key order, timestamps, device and host names,
+locales, documents, and app titles never reach the output. `ignoredLines`
+counts malformed or non-v1 lines; `unresolvedTouches` counts touches whose
+layout detail was not in the files read.
+
+```json
+{"schemaVersion":1,"kind":"typing_replay_scorecard",
+ "keyStats":["n","meanDx","meanDy","varDx","varDy","covXy"],
+ "counts":{"sessions":12,"keystrokes":8400,"words":1290,"swipes":140,"layouts":2},
+ "autocorrect":{"triggered":93,"undone":{"strip":4,"backspace":2},
+   "editDist":{"1":61,"2":22,"3":7,"4plus":3},
+   "keyDist":{"0":5,"1":48,"2":31,"3":7,"4plus":2},
+   "retroactiveT1":{"accepted":11,"undone":3},"textReplacement":0},
+ "lm":{"smartContextState":{"loaded":9,"unloaded":3},
+   "state":{"hit":51,"not_ready":4,"off":27},
+   "prefetchMS":{"n":51,"mean":1.83,"p50":1.7,"p95":3.2},
+   "deltaLogProb":{"n":44,"mean":0.42,"p50":0.31,"p95":1.12},"changedPick":6},
+ "adaptiveTouch":{"enabledSessions":10,"activeSessions":7,"hitTestSessions":6},
+ "swipe":{"chosenRank":{"1":120,"2":9,"3":4,"4":1,"miss":6},
+   "decodeUs":{"n":140,"mean":900,"p50":820,"p95":1450}},
+ "memory":{"availMB":{"n":12,"mean":500,"p50":420,"p95":610}},
+ "keys":[{"layout":"0123456789abcdef","width":375,"orientation":"portrait",
+   "hand":"left","stats":{"a":[120,-0.42,0.31,1.24,0.98,0.05]}}],
+ "droppedKeys":0,"ignoredLines":0,"unresolvedTouches":0}
+```
+
+Typical output is about 2–5 KB: a 3,000-tap, one-layout fixture with both
+hands is under 2 KB. The encoder sorts keys and rounds points and variances to
+two decimals so the same input always produces the same bytes.

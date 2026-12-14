@@ -2,10 +2,13 @@
 //! when a capture starts, so Hex neither builds nor ships against it, and nothing changes for
 //! a desktop without it until a capture is asked for.
 //!
-//! The stream offers two formats: 32-bit RGB as a linear DMA-BUF (what niri and most
-//! compositors hand out) and the same as shared memory. The recorder takes the newest buffer
-//! on its own clock with [`Stream::newest`], which holds it until the next call so the producer
-//! can't reuse it while the GPU or the CPU reads it.
+//! The stream offers 32-bit RGB as a linear DMA-BUF (what most compositors hand out) and the
+//! same as shared memory. A desktop that has neither (niri on NVIDIA hands out only tiled
+//! DMA-BUFs) refuses both; the recorder then offers again with the tiled layouts the GPU reads
+//! back through EGL ([`Stream::offer_tiled`], `super::egl`), so EGL is only touched there. The
+//! recorder
+//! takes the newest buffer on its own clock with [`Stream::newest`], which holds it until the
+//! next call so the producer can't reuse it while the GPU or the CPU reads it.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -189,6 +192,9 @@ const CHOICE_RANGE: u32 = 1;
 const CHOICE_ENUM: u32 = 3;
 const CHOICE_FLAGS: u32 = 4;
 const PROP_MANDATORY: u32 = 1 << 3;
+/// The producer picks one of the offered modifiers (one it can allocate) and offers again.
+const PROP_DONT_FIXATE: u32 = 1 << 4;
+const CHOICE_NONE: u32 = 0;
 const DATA_MEM_PTR: u32 = 1;
 const DATA_MEM_FD: u32 = 2;
 const DATA_DMA_BUF: u32 = 3;
@@ -235,6 +241,36 @@ impl PixelFormat {
         };
         u32::from_le_bytes(code)
     }
+}
+
+/// Every layout offered, Bgrx preferred.
+pub const PIXELS: [PixelFormat; 4] = [
+    PixelFormat::Bgrx,
+    PixelFormat::Rgbx,
+    PixelFormat::Bgra,
+    PixelFormat::Rgba,
+];
+
+/// The formats the stream offers, most wanted first: a linear DMA-BUF, shared memory, then
+/// for each layout the tiled DMA-BUFs in `tiled` (none on the first try). PipeWire tries a
+/// consumer's formats in order, so a tiled one is only taken when the others match nothing.
+fn offered_formats(tiled: &[(PixelFormat, Vec<u64>)]) -> Vec<Vec<u64>> {
+    let mut offered = vec![
+        enum_format(&PIXELS, &[MODIFIER_LINEAR]),
+        enum_format(&PIXELS, &[]),
+    ];
+    for (pixel, modifiers) in tiled {
+        if !modifiers.is_empty() {
+            offered.push(enum_format(&[*pixel], modifiers));
+        }
+    }
+    offered
+}
+
+/// The retry after the producer agreed to a DMA-BUF format but could not allocate one: shared
+/// memory only, without a modifier, so the producer can't pick a DMA-BUF again.
+fn shared_memory_formats() -> Vec<Vec<u64>> {
+    vec![enum_format(&PIXELS, &[])]
 }
 
 /// Builds pods 8-byte aligned, as SPA reads them.
@@ -316,9 +352,10 @@ fn pair(a: u32, b: u32) -> [u8; 8] {
     out
 }
 
-/// The formats offered: 32-bit RGB at any size, as a linear DMA-BUF when `dmabuf`, else as
-/// shared memory.
-fn enum_format(dmabuf: bool) -> Vec<u64> {
+/// A format offered: 32-bit RGB in `formats` (the first preferred) at any size, as a DMA-BUF
+/// in one of `modifiers` (the first preferred) when there are some, else as shared memory.
+/// With several modifiers the producer may fixate the one it allocates best (`DONT_FIXATE`).
+fn enum_format(formats: &[PixelFormat], modifiers: &[u64]) -> Vec<u64> {
     let mut pod = Pod::default();
     pod.object(OBJECT_FORMAT, PARAM_ENUM_FORMAT, |pod| {
         pod.prop(FORMAT_MEDIA_TYPE, 0);
@@ -326,24 +363,37 @@ fn enum_format(dmabuf: bool) -> Vec<u64> {
         pod.prop(FORMAT_MEDIA_SUBTYPE, 0);
         pod.id(MEDIA_SUBTYPE_RAW);
         pod.prop(FORMAT_VIDEO_FORMAT, 0);
-        let formats = [
-            PixelFormat::Bgrx,
-            PixelFormat::Bgrx,
-            PixelFormat::Rgbx,
-            PixelFormat::Bgra,
-            PixelFormat::Rgba,
-        ]
-        .map(|f| (f as u32).to_ne_bytes());
+        let formats: Vec<[u8; 4]> = formats
+            .iter()
+            .take(1)
+            .chain(formats)
+            .map(|&f| (f as u32).to_ne_bytes())
+            .collect();
         pod.choice(
             CHOICE_ENUM,
             TYPE_ID,
             4,
             &formats.iter().map(|f| &f[..]).collect::<Vec<_>>(),
         );
-        if dmabuf {
-            pod.prop(FORMAT_VIDEO_MODIFIER, PROP_MANDATORY);
-            let linear = MODIFIER_LINEAR.to_ne_bytes();
-            pod.choice(CHOICE_ENUM, TYPE_LONG, 8, &[&linear, &linear]);
+        if !modifiers.is_empty() {
+            let choose = if modifiers.len() > 1 {
+                PROP_DONT_FIXATE
+            } else {
+                0
+            };
+            pod.prop(FORMAT_VIDEO_MODIFIER, PROP_MANDATORY | choose);
+            let modifiers: Vec<[u8; 8]> = modifiers
+                .iter()
+                .take(1)
+                .chain(modifiers)
+                .map(|m| m.to_ne_bytes())
+                .collect();
+            pod.choice(
+                CHOICE_ENUM,
+                TYPE_LONG,
+                8,
+                &modifiers.iter().map(|m| &m[..]).collect::<Vec<_>>(),
+            );
         }
         pod.prop(FORMAT_VIDEO_SIZE, 0);
         pod.choice(
@@ -418,7 +468,17 @@ pub struct VideoFormat {
 ///
 /// # Safety
 /// `pod` points at a whole pod.
+#[cfg(test)]
 unsafe fn parse_format(pod: *const SpaPod) -> Option<VideoFormat> {
+    unsafe { parse(pod) }.map(|(format, _)| format)
+}
+
+/// [`parse_format`], and whether the modifier is settled: `false` while it's still a choice
+/// the producer has yet to fixate (`DONT_FIXATE`), when it will offer the format again.
+///
+/// # Safety
+/// `pod` points at a whole pod.
+unsafe fn parse(pod: *const SpaPod) -> Option<(VideoFormat, bool)> {
     let header = unsafe { &*pod };
     if header.kind != TYPE_OBJECT {
         return None;
@@ -429,6 +489,7 @@ unsafe fn parse_format(pod: *const SpaPod) -> Option<VideoFormat> {
     };
     let (mut pixel, mut size, mut dmabuf) = (None, None, false);
     let mut modifier = MODIFIER_LINEAR;
+    let mut settled = true;
     let mut at = 8;
     while at + 16 <= body.len() {
         let key = word(at)?;
@@ -456,6 +517,14 @@ unsafe fn parse_format(pod: *const SpaPod) -> Option<VideoFormat> {
             }
             FORMAT_VIDEO_MODIFIER => {
                 dmabuf = true;
+                if word(at + 4)? & PROP_DONT_FIXATE != 0
+                    && value_kind == TYPE_CHOICE
+                    && word(at + 16)? != CHOICE_NONE
+                {
+                    let mut choices = value.chunks_exact(8);
+                    let default = choices.next();
+                    settled = choices.all(|choice| Some(choice) == default);
+                }
                 if kind == TYPE_LONG
                     && let Some(bytes) = first(8).and_then(|b| <[u8; 8]>::try_from(b).ok())
                 {
@@ -467,13 +536,14 @@ unsafe fn parse_format(pod: *const SpaPod) -> Option<VideoFormat> {
         at += 16 + value_size.next_multiple_of(8);
     }
     let (width, height) = size?;
-    Some(VideoFormat {
+    let format = VideoFormat {
         pixel: pixel?,
         width,
         height,
         dmabuf,
         modifier,
-    })
+    };
+    Some((format, settled))
 }
 
 // ─── The stream ──────────────────────────────────────────────────────────────
@@ -497,6 +567,9 @@ struct Listener {
     /// Views whose buffer was removed: the recorder may still be copying from one, so they're
     /// unmapped on its thread at its next [`Stream::newest`], never under it.
     retired: Mutex<Vec<(usize, usize)>>,
+    /// Buffer fds removed by PipeWire since the recorder last drained them, so VA-API evicts any
+    /// cached imported `VASurfaceID` before the kernel reuses the fd number.
+    evicted_fds: Mutex<Vec<i64>>,
     /// The buffer the recorder holds. Touched only under the loop's lock (callbacks run
     /// under it), and cleared when PipeWire removes that buffer so it's never queued again.
     held: AtomicPtr<PwBuffer>,
@@ -529,14 +602,18 @@ unsafe extern "C" fn on_param(data: *mut c_void, id: u32, param: *const SpaPod) 
         return;
     }
     let listener = unsafe { &*data.cast::<Listener>() };
-    let Some(format) = (unsafe { parse_format(param) }) else {
+    let Some((format, settled)) = (unsafe { parse(param) }) else {
         return;
     };
-    listener
-        .shared
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .format = Some(format);
+    // A modifier the producer has yet to fixate isn't the buffers' layout: it offers the
+    // format again with the one it picked.
+    if settled {
+        listener
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .format = Some(format);
+    }
     let words = buffers(format.dmabuf);
     let mut params = [words.as_ptr().cast::<SpaPod>()];
     unsafe { (listener.pw.pw_stream_update_params)(listener.stream, params.as_mut_ptr(), 1) };
@@ -553,6 +630,13 @@ unsafe extern "C" fn on_remove_buffer(data: *mut c_void, buffer: *mut PwBuffer) 
     let Some(data) = (unsafe { first_data(buffer) }) else {
         return;
     };
+    if data.fd >= 0 {
+        listener
+            .evicted_fds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(data.fd);
+    }
     if let Some(view) = listener
         .maps
         .lock()
@@ -597,12 +681,17 @@ pub struct Frame {
     /// The buffer's fd: a DMA-BUF, or shared memory.
     pub fd: i64,
     pub dmabuf: bool,
+    /// How many planes (`spa_data`) the buffer has; only the first is read.
+    pub planes: u32,
     pub offset: u32,
     pub stride: u32,
     /// The whole buffer object's size, for importing it.
     pub size: u32,
     /// Bytes the CPU may read from the first pixel on.
     readable: usize,
+    /// Inline `DATA_MEM_PTR` bytes copied while holding the PipeWire thread-loop lock, so a
+    /// buffer removed after unlock cannot be freed under the recorder.
+    owned: Option<Vec<u8>>,
     /// Where the CPU reads its first row, or why it can't (a DMA-BUF that won't map).
     rows: std::result::Result<*const u8, String>,
 }
@@ -611,7 +700,10 @@ impl Frame {
     /// Rows in memory, `stride` apart, starting at the frame's first pixel, checked to hold
     /// `height` rows of `row` bytes.
     pub fn rows(&self, row: usize, height: usize) -> Result<*const u8> {
-        let rows = self.rows.clone().map_err(|why| anyhow!("{why}"))?;
+        let rows = match &self.owned {
+            Some(bytes) => bytes.as_ptr(),
+            None => self.rows.clone().map_err(|why| anyhow!("{why}"))?,
+        };
         let needed = (self.stride as usize)
             .checked_mul(height.saturating_sub(1))
             .and_then(|n| n.checked_add(row));
@@ -637,6 +729,8 @@ pub struct Stream {
     core: *mut c_void,
     listener: Box<Listener>,
     hook: Box<SpaHook>,
+    /// The portal's node the stream connects to.
+    node: u32,
 }
 
 // The raw handles are only used under the thread loop's lock.
@@ -673,9 +767,11 @@ impl Stream {
                 shared: Mutex::default(),
                 maps: Mutex::default(),
                 retired: Mutex::default(),
+                evicted_fds: Mutex::default(),
                 held: AtomicPtr::new(ptr::null_mut()),
             }),
             hook: Box::new(SpaHook([0; 6])),
+            node: 0,
         };
         if unsafe { (pw.pw_thread_loop_start)(thread_loop) } < 0 {
             bail!("could not start the PipeWire loop");
@@ -715,13 +811,18 @@ impl Stream {
                 (&raw const *self.listener).cast_mut().cast(),
             );
         }
-        let (dmabuf, shm) = (enum_format(true), enum_format(false));
-        let mut params = [dmabuf.as_ptr().cast::<SpaPod>(), shm.as_ptr().cast()];
+        self.node = node;
+        self.connect_stream(&offered_formats(&[]))
+    }
+
+    /// Connects the stream to the node, offering `offered`.
+    fn connect_stream(&self, offered: &[Vec<u64>]) -> Result<()> {
+        let mut params: Vec<*const SpaPod> = offered.iter().map(|p| p.as_ptr().cast()).collect();
         let status = unsafe {
-            (pw.pw_stream_connect)(
-                stream,
+            (self.pw.pw_stream_connect)(
+                self.listener.stream,
                 DIRECTION_INPUT,
-                node,
+                self.node,
                 // Hex maps buffers itself (`Stream::map`), so a buffer PipeWire removes is never
                 // unmapped while the recorder still copies from it.
                 STREAM_FLAG_AUTOCONNECT,
@@ -735,6 +836,32 @@ impl Stream {
         Ok(())
     }
 
+    /// After the producer refused every format before agreeing on one, connects again also
+    /// offering `tiled`: the tiled DMA-BUF layouts the GPU reads back, by pixel layout.
+    pub fn offer_tiled(&mut self, tiled: &[(PixelFormat, Vec<u64>)]) -> Result<()> {
+        self.reconnect(&offered_formats(tiled))
+    }
+
+    /// After the producer agreed to a DMA-BUF format but failed to allocate its buffers,
+    /// connects again offering only shared memory.
+    pub fn offer_shared_memory(&mut self) -> Result<()> {
+        self.reconnect(&shared_memory_formats())
+    }
+
+    fn reconnect(&mut self, offered: &[Vec<u64>]) -> Result<()> {
+        let pw = self.pw;
+        unsafe { (pw.pw_thread_loop_lock)(self.thread_loop) };
+        unsafe { (pw.pw_stream_disconnect)(self.listener.stream) };
+        *self
+            .listener
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Shared::default();
+        let connected = self.connect_stream(offered);
+        unsafe { (pw.pw_thread_loop_unlock)(self.thread_loop) };
+        connected
+    }
+
     /// The negotiated format, once the producer agreed to one.
     pub fn format(&self) -> Option<VideoFormat> {
         self.listener
@@ -742,6 +869,15 @@ impl Stream {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .format
+    }
+
+    /// Whether the stream reached streaming, so its buffers were allocated.
+    pub fn streaming(&self) -> bool {
+        self.listener
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streaming
     }
 
     /// Why the stream stopped, once it did.
@@ -825,24 +961,59 @@ impl Stream {
             reported
         };
         // The GPU encoder imports a DMA-BUF without reading it, so one the CPU can't map
-        // still records there; only the CPU path needs `rows`.
-        let (base, mapped) = if data.data.is_null() {
-            (
-                self.map(data, object),
-                object.saturating_sub(data.mapoffset),
-            )
+        // still records there; only the CPU path needs `rows`. Inline `DATA_MEM_PTR` memory is
+        // copied here under `pw_thread_loop_lock` so PipeWire cannot free it under the reader.
+        let planes = unsafe { (*(*newest).buffer).n_datas };
+        if data.data.is_null() {
+            let mapped = object.saturating_sub(data.mapoffset);
+            let base = self.map(data, object);
+            Some(Frame {
+                fd: data.fd,
+                dmabuf,
+                planes,
+                offset: chunk.offset,
+                stride,
+                size: object,
+                readable: mapped.saturating_sub(chunk.offset) as usize,
+                owned: None,
+                rows: base.map(|base| unsafe { base.add(chunk.offset as usize) }),
+            })
         } else {
-            (Ok(data.data.cast::<u8>().cast_const()), data.maxsize)
-        };
-        Some(Frame {
-            fd: data.fd,
-            dmabuf,
-            offset: chunk.offset,
-            stride,
-            size: object,
-            readable: mapped.saturating_sub(chunk.offset) as usize,
-            rows: base.map(|base| unsafe { base.add(chunk.offset as usize) }),
-        })
+            let readable = data.maxsize.saturating_sub(chunk.offset) as usize;
+            let copied = unsafe {
+                std::slice::from_raw_parts(
+                    data.data
+                        .cast::<u8>()
+                        .cast_const()
+                        .add(chunk.offset as usize),
+                    readable,
+                )
+            }
+            .to_vec();
+            Some(Frame {
+                fd: data.fd,
+                dmabuf,
+                planes,
+                offset: chunk.offset,
+                stride,
+                size: object,
+                readable: copied.len(),
+                owned: Some(copied),
+                rows: Ok(ptr::null()),
+            })
+        }
+    }
+
+    /// Buffer fds PipeWire removed since the last call, so the hardware encoder can destroy any
+    /// imported `VASurfaceID`s cached for those fds.
+    pub fn take_evicted_fds(&self) -> Vec<i64> {
+        std::mem::take(
+            &mut *self
+                .listener
+                .evicted_fds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     /// A CPU view of a buffer (a DMA-BUF or shared memory), kept until it's removed.
@@ -952,10 +1123,12 @@ mod tests {
         let frame = Frame {
             fd: -1,
             dmabuf: true,
+            planes: 1,
             offset: 0,
             stride: 16,
             size: 64,
             readable: 64,
+            owned: None,
             rows: Ok(pixels.as_ptr()),
         };
         assert!(frame.rows(12, 4).is_ok());
@@ -964,13 +1137,24 @@ mod tests {
 
     #[test]
     fn offered_formats_parse_back() {
-        for dmabuf in [true, false] {
-            let words = enum_format(dmabuf);
+        let tiled: u64 = 0x0300_0000_0060_6014;
+        assert_eq!(offered_formats(&[]).len(), 2);
+        let offered = offered_formats(&[
+            (PixelFormat::Bgrx, Vec::new()),
+            (PixelFormat::Bgra, vec![tiled, tiled + 1]),
+        ]);
+        assert_eq!(offered.len(), 3);
+        let expected = [
+            (PixelFormat::Bgrx, true, MODIFIER_LINEAR),
+            (PixelFormat::Bgrx, false, MODIFIER_LINEAR),
+            (PixelFormat::Bgra, true, tiled),
+        ];
+        for (words, (pixel, dmabuf, modifier)) in offered.iter().zip(expected) {
             let format = unsafe { parse_format(words.as_ptr().cast()) }.unwrap();
-            assert_eq!(format.pixel, PixelFormat::Bgrx);
+            assert_eq!(format.pixel, pixel);
             assert_eq!((format.width, format.height), (1920, 1080));
             assert_eq!(format.dmabuf, dmabuf);
-            assert_eq!(format.modifier, MODIFIER_LINEAR);
+            assert_eq!(format.modifier, modifier);
             let bytes: &[u8] =
                 unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len() * 8) };
             let max_fps_key = FORMAT_VIDEO_MAX_FRAMERATE.to_ne_bytes();
@@ -978,6 +1162,19 @@ mod tests {
             assert!(bytes.windows(4).any(|w| w == max_fps_key));
             assert!(bytes.windows(8).any(|w| w == fps_60_1));
         }
+        // Every tiled layout is offered, not only the preferred one.
+        let bytes: Vec<u8> = offered[2].iter().flat_map(|w| w.to_ne_bytes()).collect();
+        let second = (tiled + 1).to_ne_bytes();
+        assert!(bytes.windows(8).any(|w| w == second));
+    }
+
+    #[test]
+    fn the_shared_memory_retry_offers_no_dma_buf() {
+        let offered = shared_memory_formats();
+        assert_eq!(offered.len(), 1);
+        let format = unsafe { parse_format(offered[0].as_ptr().cast()) }.unwrap();
+        assert!(!format.dmabuf);
+        assert_eq!(format.pixel, PixelFormat::Bgrx);
     }
 
     #[test]
@@ -1021,5 +1218,21 @@ mod tests {
         assert!(format.dmabuf);
         assert_eq!(format.modifier, tiled);
         assert_eq!((format.width, format.height), (2880, 1800));
+    }
+
+    #[test]
+    fn a_modifier_the_producer_has_yet_to_fixate_is_not_settled() {
+        let tiled: u64 = 0x0300_0000_0060_6014;
+        let words = enum_format(&[PixelFormat::Bgrx], &[tiled, tiled + 1]);
+        let (format, settled) = unsafe { parse(words.as_ptr().cast()) }.unwrap();
+        assert!(!settled);
+        assert!(format.dmabuf);
+        // One modifier, or the linear offer, is final as it stands.
+        for modifiers in [&[tiled][..], &[MODIFIER_LINEAR]] {
+            let words = enum_format(&[PixelFormat::Bgrx], modifiers);
+            let (format, settled) = unsafe { parse(words.as_ptr().cast()) }.unwrap();
+            assert!(settled);
+            assert_eq!(format.modifier, modifiers[0]);
+        }
     }
 }
