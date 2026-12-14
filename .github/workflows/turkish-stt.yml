@@ -78,7 +78,8 @@ jobs:
   macos:
     if: github.event_name == 'push' || inputs.build_desktop
     needs: [companion, sherpa-native]
-    runs-on: macos-15
+    # apple-metal requires the macOS 26 SDK; native worker tests retain macos-15.
+    runs-on: macos-26
     timeout-minutes: 120
     env:
       HEX_VERSION: 0.0.0-dev-${{ github.run_number }}
