@@ -2,10 +2,12 @@ pub(crate) mod app;
 pub(crate) mod audio_control;
 pub(crate) mod context;
 pub(crate) mod dictation;
+pub(crate) mod full_screen;
 pub(crate) mod gpu_fallback;
 pub(crate) mod input;
 pub(crate) mod login_item;
 pub(crate) mod paste;
+pub(crate) mod raw_input;
 pub(crate) mod rune;
 pub(crate) mod vulkan;
 
@@ -37,6 +39,7 @@ const DEFAULT_LANGUAGE: &str = "en";
 #[command(
     name = "hex",
     version = crate::VERSION,
+    long_version = option_env!("HEX_LOCAL_LONG_VERSION"),
     about = "Local Hex dictation for Windows",
     long_about = "Local Hex dictation for Windows.\n\n\
         Control commands (status, dictation, settings, model, window, …) drive the one running \
@@ -178,6 +181,7 @@ pub fn run(shutdown: &'static AtomicBool) -> Result<()> {
     match command {
         Command::App { hidden, .. } => {
             detach_from_console();
+            leave_install_working_directory();
             crate::windows::rune::open(event_path, shutdown, hidden)
         }
         Command::Listen { device, selection } => {
@@ -268,6 +272,12 @@ pub(crate) fn attach_parent_console() {
         .into_iter()
         .filter(|&id| missing(id))
         .collect();
+    // Clear any inherited CTRL_C_IGNORE from a parent spawned with
+    // CREATE_NEW_PROCESS_GROUP so Ctrl+C reaches foreground CLI commands.
+    // SAFETY: restores the default console Ctrl+C handler for this process.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+    }
     // SAFETY: no pointers; fails when the parent has no console.
     if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
         return;
@@ -315,18 +325,34 @@ fn detach_from_console() {
                 GetConsoleMode(handle, &mut mode) != 0
             })
             .collect();
-        FreeConsole();
+        // Clear std handle slots before freeing the console; condrv closes the
+        // console handles during FreeConsole(), so calling CloseHandle after
+        // FreeConsole() risks STATUS_INVALID_HANDLE or closing a reused handle.
         for &(id, _) in &console_handles {
             SetStdHandle(id, std::ptr::null_mut());
         }
-        // Open, they'd keep the terminal's console alive as long as Hex runs.
-        let mut closed = Vec::new();
-        for (_, handle) in console_handles {
-            if !closed.contains(&handle) {
-                windows_sys::Win32::Foundation::CloseHandle(handle);
-                closed.push(handle);
-            }
-        }
+        FreeConsole();
+    }
+}
+
+/// Moves the long-lived GUI process's working directory out of its install
+/// folder (`versions\<version>`) so self-updates can prune old version
+/// directories without hitting `ERROR_SHARING_VIOLATION`.
+fn leave_install_working_directory() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(exe_dir) = exe.parent() else {
+        return;
+    };
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    if cwd.starts_with(exe_dir)
+        && let Some(target) = crate::app_paths::data_dir()
+    {
+        let _ = std::fs::create_dir_all(&target);
+        let _ = std::env::set_current_dir(target);
     }
 }
 
@@ -356,7 +382,7 @@ fn stream_bench(wav: &Path, speed: f64, selection: &TranscriptionSelection) -> R
     // The release tail arrives 200 ms after the key goes up.
     std::thread::sleep(Duration::from_secs_f64(0.2 / speed.max(0.01)));
     let streamed = engine
-        .finish(Some(stream), samples)?
+        .finish(Some(stream), None, samples)?
         .wait()
         .map_err(|error| color_eyre::eyre::eyre!(error))?;
 
@@ -456,6 +482,11 @@ fn capture(
             AudioInputEvent::Timeout => {}
             AudioInputEvent::StreamFailed(error) => {
                 let error = format!("microphone stream stopped: {error}");
+                fail_capture(&events, &device_name, &error)?;
+                bail!(error);
+            }
+            AudioInputEvent::StreamReconfigured => {
+                let error = "microphone reconfigured".to_owned();
                 fail_capture(&events, &device_name, &error)?;
                 bail!(error);
             }

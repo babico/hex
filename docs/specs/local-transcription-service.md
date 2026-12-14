@@ -8,8 +8,8 @@ helper command is still required; signed consumer distribution remains unverifie
 
 **Authority:** This document describes the embedded service protocol and labels
 proposed distribution separately. The [SDK README](../../sdk/typescript/README.md)
-is the current consumer guide. Delivery scope, evidence, and acceptance gates live in
-[`../plans/typescript-sdk.md`](../plans/typescript-sdk.md).
+is the current consumer guide; remaining standalone native-helper packaging is
+tracked in [`ROADMAP.md`](../../ROADMAP.md).
 
 ## Product Boundary
 
@@ -122,6 +122,7 @@ GET  /capabilities
 GET  /models
 POST /models/{id}/prepare     SSE preparation progress, then ok or error
 POST /transcriptions          audio/wav body, final transcript response
+POST /processing              JSON text body, Global mode's processed text
 ```
 
 `POST /transcriptions` requires a `model` query parameter. Preparation and
@@ -147,6 +148,18 @@ a time across the local API, so while another holds it the answer is `429
 queue-full`; all three are decided before the audio body is read.
 `GET /capabilities` always includes `outputProcessing`, true only when a
 processor is installed and the lab is on.
+
+`POST /processing?process=global` applies the same processing to a text the
+client already has, for example a transcript from another speech engine. The
+body is `application/json` `{"text": "…"}` (at most 256 KiB); the optional
+`language` query parameter defaults to `en` like `/transcriptions`, and steers
+the language-specific steps (for example English casing). The answer is
+`{"text": "…", "processed": "…"}`, where `processed` matches what
+`/transcriptions?process=global` returns for the same raw transcript and
+language. `process` is required here; a missing, unknown, or repeated value,
+a malformed `language`, or a body that is not exactly that JSON answers `400
+invalid-request`. The lab, processor, and one-at-a-time gates are the same as
+above and are decided before the body is read.
 
 `POST /transcriptions` also accepts an optional `timestamps` query parameter:
 `none`, `segment`, or `word` (Labs › Timestamps in API transcripts, off by
@@ -265,6 +278,7 @@ export type ModelId =
   | "fluid_speech_pro"
   | "whisper_large_v3_turbo"
   | "qwen3_asr06_b"
+  | "qwen3_asr_1_7b"
   | "qwencleo_asr_1_7b"
   | "ivrit_whisper_large_v3_turbo"
   | "sense_voice_small"

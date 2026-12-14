@@ -7,13 +7,24 @@ use super::{Audience, Feature, Os};
 
 impl Feature {
     /// Whether Hex's website lists it: every public build has it. Dev
-    /// features are left out, and so are the ones only builds with the
-    /// capture build option show.
+    /// features are left out, and so are the labs that only matter once
+    /// Annotate is on.
     const fn on_the_web(self) -> bool {
         matches!(self.audience(), Audience::Everyone)
             && !matches!(
                 self,
-                Self::Screenshots | Self::AnnotateReplay | Self::CopyCaptureZip
+                Self::Screenshots
+                    | Self::AnnotateReplay
+                    | Self::AnnotatePointerScreen
+                    | Self::CopyCaptureZip
+                    | Self::AnnotateAgentTools
+                    | Self::AnnotateAgentInstall
+                    | Self::AnnotateShortcutPastes
+                    | Self::AnnotateLastSession
+                    | Self::AnnotateRepeatSend
+                    | Self::AnnotateArrowSuggestions
+                    | Self::ScreenshotAutoClose
+                    | Self::UnifiedCapture
             )
     }
 
@@ -27,7 +38,10 @@ impl Feature {
                 "Use a special key alone as a shortcut: Insert, Home, End, Page Up, or Page Down on Windows, and Menu, Pause, or Scroll Lock on Linux"
             }
             Self::HoldThroughKeys => {
-                "If a shortcut is made only of Option, Command, Shift, Control, or Globe, with no letter or number key, pressing another key or clicking after the first second no longer ends the dictation; let go to finish"
+                "If a shortcut is made only of Option, Command, Shift, Control, or Globe, with no letter or number key, pressing another key or clicking after the first second no longer ends the dictation. Let go to finish."
+            }
+            Self::StopAnyCallRecording => {
+                "Also stop an offered or by-hand call recording 30 s after its call app leaves the microphone, even with Stop when the call ends off; on macOS a calendar reminder's recording stops the same way"
             }
             _ => self.summary(),
         }
@@ -113,11 +127,21 @@ mod tests {
     fn the_website_leaves_out_developer_and_capture_build_labs() {
         assert!(Feature::YoloMode.on_the_web());
         for feature in [
-            Feature::Playground,
             Feature::VoiceFilter,
+            Feature::VoiceRemote,
+            Feature::MeetingRadar,
             Feature::Screenshots,
             Feature::AnnotateReplay,
+            Feature::AnnotatePointerScreen,
             Feature::CopyCaptureZip,
+            Feature::AnnotateAgentTools,
+            Feature::AnnotateAgentInstall,
+            Feature::AnnotateShortcutPastes,
+            Feature::AnnotateLastSession,
+            Feature::AnnotateRepeatSend,
+            Feature::AnnotateArrowSuggestions,
+            Feature::ScreenshotAutoClose,
+            Feature::UnifiedCapture,
         ] {
             assert!(!feature.on_the_web(), "{}", feature.name());
         }

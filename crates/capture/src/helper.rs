@@ -1,6 +1,6 @@
-//! `scrawl-helper`, the Swift executable shipped beside `scrawl` (see `helper/main.swift`).
+//! `scrawl-helper`, the Swift executable shipped beside `hex` (see `helper/main.swift`).
 //!
-//! It owns the Apple frameworks that are Swift-only or absent from the objc2 bindings Scrawl
+//! It owns the Apple frameworks that are Swift-only or absent from the objc2 bindings Hex
 //! uses: SpeechAnalyzer transcription, CoreMediaIO/AVFoundation iPhone capture with a live
 //! mirror window, and AVFoundation movie decoding.
 
@@ -15,15 +15,16 @@ use serde::Deserialize;
 use crate::model::{RgbaFrame, TranscriptData, TranscriptSegment, WordTiming};
 
 pub fn path() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("SCRAWL_HELPER") {
+    if let Some(path) = std::env::var_os("HEX_HELPER").or_else(|| std::env::var_os("SCRAWL_HELPER"))
+    {
         return Ok(PathBuf::from(path));
     }
-    let raw_exe = std::env::current_exe().context("Could not locate scrawl")?;
+    let raw_exe = std::env::current_exe().context("Could not locate Hex")?;
     let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
     helper_dirs(&exe)
         .map(|dir| dir.join("scrawl-helper"))
         .find(|path| path.is_file())
-        .context("scrawl-helper is missing; rebuild Scrawl")
+        .context("scrawl-helper is missing; rebuild Hex")
 }
 
 /// Where a helper can sit: beside the executable, one level up from `target/*/deps` for tests,
@@ -34,26 +35,6 @@ fn helper_dirs(exe: &Path) -> impl Iterator<Item = &Path> {
         .find(|path| path.ends_with("build"))
         .and_then(Path::parent);
     exe.ancestors().skip(1).take(2).chain(profile)
-}
-
-pub fn ui_path() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("SCRAWL_UI_HELPER") {
-        return Ok(PathBuf::from(path));
-    }
-    if let Some(helper) = std::env::var_os("SCRAWL_HELPER")
-        && let Some(parent) = Path::new(&helper).parent()
-    {
-        let sibling = parent.join("scrawl-ui-helper");
-        if sibling.is_file() {
-            return Ok(sibling);
-        }
-    }
-    let raw_exe = std::env::current_exe().context("Could not locate scrawl")?;
-    let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
-    helper_dirs(&exe)
-        .map(|dir| dir.join("scrawl-ui-helper"))
-        .find(|path| path.is_file())
-        .context("scrawl-ui-helper is missing; rebuild Scrawl")
 }
 
 /// Runs a helper command to completion and parses its JSON output.
@@ -85,13 +66,15 @@ fn run_program<T: for<'de> Deserialize<'de>>(
         caller.unpark();
         out
     });
+    let err_reader = std::thread::spawn(move || {
+        let mut message = String::new();
+        let _ = stderr.read_to_string(&mut message);
+        message
+    });
     let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
-        }
-        if eof.load(std::sync::atomic::Ordering::Acquire) {
-            break child.wait()?;
         }
         let now = Instant::now();
         if now >= deadline {
@@ -99,12 +82,16 @@ fn run_program<T: for<'de> Deserialize<'de>>(
             let _ = child.wait();
             bail!("scrawl-helper {:?} timed out", args.first());
         }
-        std::thread::park_timeout(deadline - now);
+        let wait = if eof.load(std::sync::atomic::Ordering::Acquire) {
+            Duration::from_millis(10).min(deadline - now)
+        } else {
+            deadline - now
+        };
+        std::thread::park_timeout(wait);
     };
     let out = reader.join().unwrap_or_default();
+    let message = err_reader.join().unwrap_or_default();
     if !status.success() {
-        let mut message = String::new();
-        let _ = stderr.read_to_string(&mut message);
         bail!("{}", message.trim());
     }
     serde_json::from_slice(&out).context("Invalid scrawl-helper output")
@@ -123,7 +110,7 @@ pub struct PhoneDevice {
     pub height: u32,
 }
 
-/// What macOS has granted Scrawl, from a fresh helper process (a long-running one can miss a
+/// What macOS has granted Hex, from a fresh helper process (a long-running one can miss a
 /// Screen Recording grant).
 pub fn permissions()
 -> Result<std::collections::BTreeMap<crate::permissions::Permission, crate::permissions::Status>> {
@@ -230,7 +217,12 @@ fn install_with(
         .spawn()
         .context("Could not start scrawl-helper")?;
     let stdout = child.stdout.take().context("No helper stdout")?;
-    // Lines come through a thread so `stop` is checked while the helper is quiet.
+    let mut stderr = child.stderr.take().context("No helper stderr")?;
+    let errors = std::thread::spawn(move || {
+        let mut message = String::new();
+        let _ = stderr.read_to_string(&mut message);
+        message
+    });
     let (sender, lines) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for text in std::io::BufReader::new(stdout)
@@ -258,12 +250,19 @@ fn install_with(
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    let status = child.wait()?;
-    if !status.success() {
-        let mut message = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let _ = stderr.read_to_string(&mut message);
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
         }
+        if Instant::now() >= exit_deadline || stop() {
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    let message = errors.join().unwrap_or_default();
+    if !status.success() {
         bail!("{}", message.trim());
     }
     Ok(())
@@ -282,31 +281,129 @@ pub struct Probe {
     /// The video track's nominal frame rate (0 when unknown).
     #[serde(default)]
     pub fps: f64,
+    /// Where the video track ends on the movie's timeline.
+    #[serde(default)]
+    pub video_ms: u64,
 }
 
 pub fn probe(movie: &Path) -> Result<Probe> {
     run(&[os("probe"), movie.as_os_str()], Duration::from_secs(30))
 }
 
-/// Re-encodes `movie` into `out` as HEVC with its long edge at most `max_edge`, audio copied and
-/// every sample at its original time. Runs at utility priority; minutes of video take seconds.
-pub fn shrink(movie: &Path, out: &Path, max_edge: u32) -> Result<crate::retention::Shrunk> {
-    let edge = max_edge.to_string();
+/// How [`reencode`] writes a movie: a screen recording's own HEVC settings at `quality`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reencode {
+    /// The longest side in pixels; a smaller movie keeps its own.
+    pub max_edge: u32,
+    /// HEVC's constant quality, from 0 to 1.
+    pub quality: f64,
+    /// At most this many frames a second.
+    pub fps: u32,
+    /// Only this span, in ms; `None` is the whole movie.
+    pub span: Option<[u64; 2]>,
+}
+
+const REENCODE_TIMEOUT: Duration = Duration::from_secs(1800);
+
+/// Re-encodes `movie` into `out` (an `.mp4`) as [`Reencode`] says, audio copied, handing
+/// `progress` the share done (0 to 1) as it goes. Runs at utility priority.
+pub fn reencode(
+    movie: &Path,
+    out: &Path,
+    how: Reencode,
+    mut progress: impl FnMut(f64),
+) -> Result<crate::retention::Shrunk> {
+    use std::io::BufRead;
+    let numbers = [
+        how.max_edge.to_string(),
+        how.quality.clamp(0.0, 1.0).to_string(),
+        how.fps.max(1).to_string(),
+    ];
+    let span = how
+        .span
+        .map(|[from, to]| [from.to_string(), to.to_string()]);
     let helper = path()?;
-    let args = [
+    let mut args = vec![
+        os("-c"),
+        os("utility"),
         helper.as_os_str(),
         os("shrink"),
         movie.as_os_str(),
         os("--out"),
         out.as_os_str(),
         os("--max-edge"),
-        os(&edge),
+        os(&numbers[0]),
+        os("--quality"),
+        os(&numbers[1]),
+        os("--fps"),
+        os(&numbers[2]),
+        os("--progress"),
     ];
-    run_program(
-        Path::new("/usr/sbin/taskpolicy"),
-        &[&[os("-c"), os("utility")], &args[..]].concat(),
-        Duration::from_secs(1800),
-    )
+    if let Some([from, to]) = &span {
+        args.extend([os("--from"), os(from), os("--to"), os(to)]);
+    }
+    let mut child = Command::new("/usr/sbin/taskpolicy")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Could not start scrawl-helper")?;
+    let stdout = child.stdout.take().context("No helper stdout")?;
+    let mut stderr = child.stderr.take().context("No helper stderr")?;
+    let errors = std::thread::spawn(move || {
+        let mut message = String::new();
+        let _ = stderr.read_to_string(&mut message);
+        message
+    });
+    let (lines, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + REENCODE_TIMEOUT;
+    let mut last = None;
+    loop {
+        let line = match read.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) => line,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("scrawl-helper shrink timed out");
+            }
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        match value.get("progress").and_then(serde_json::Value::as_f64) {
+            Some(share) => progress(share.clamp(0.0, 1.0)),
+            None => last = Some(value),
+        }
+    }
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("scrawl-helper shrink timed out");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    let message = errors.join().unwrap_or_default();
+    if !status.success() {
+        bail!("{}", message.trim());
+    }
+    serde_json::from_value(last.context("scrawl-helper wrote no result")?)
+        .context("Invalid scrawl-helper output")
 }
 
 #[derive(Debug, Deserialize)]
@@ -331,6 +428,30 @@ pub fn trim(movie: &Path, out: &Path, from_ms: u64, to_ms: u64) -> Result<Trimme
         ],
         Duration::from_secs(300),
     )
+}
+
+/// One audio file [`mux`] lays into a movie: its time zero sits `offset_ms` after the movie's
+/// start, or before it when negative.
+pub struct MuxAudio<'a> {
+    pub file: &'a Path,
+    pub offset_ms: i64,
+}
+
+/// `movie`'s video copied into `out` (an `.mp4`) with `audio` mixed into one AAC track,
+/// trimmed to the movie. Runs at normal priority because the user waits for the recording card.
+pub fn mux(movie: &Path, audio: &[MuxAudio<'_>], out: &Path) -> Result<()> {
+    let offsets: Vec<String> = audio.iter().map(|a| a.offset_ms.to_string()).collect();
+    let mut args = vec![os("mux"), movie.as_os_str(), os("--out"), out.as_os_str()];
+    for (input, offset) in audio.iter().zip(&offsets) {
+        args.extend([
+            os("--audio"),
+            input.file.as_os_str(),
+            os("--offset"),
+            os(offset),
+        ]);
+    }
+    let _: serde_json::Value = run(&args, Duration::from_secs(600))?;
+    Ok(())
 }
 
 /// Mixes a movie's audio to 16 kHz mono WAV, aligned to the movie's start.
@@ -443,17 +564,6 @@ pub fn frames(movie: &Path, times: FrameTimes, max_edge: u32) -> Result<Vec<Rgba
     frames
 }
 
-#[derive(Deserialize)]
-struct QrOutput {
-    qr: String,
-}
-
-/// Renders `text` as a compact Unicode half-block QR code for the terminal via CoreImage.
-pub fn qr(text: &str) -> Result<String> {
-    let out: QrOutput = run(&[os("qr"), os(text)], Duration::from_secs(5))?;
-    Ok(out.qr)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +587,92 @@ mod tests {
         .unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(lines[0].status, "downloading");
+    }
+
+    #[test]
+    fn run_program_drains_large_stderr_and_enforces_deadline_after_stdout_closes() {
+        let dir = std::env::temp_dir().join(format!("hex-helper-err-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("loud.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nhead -c 131072 /dev/zero | tr '\\0' 'w' >&2\necho '{\"ok\":true}'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let val: serde_json::Value = run_program(&script, &[], Duration::from_secs(5)).unwrap();
+        assert_eq!(val["ok"], true);
+
+        let hang = dir.join("hang.sh");
+        std::fs::write(
+            &hang,
+            "#!/bin/sh\necho '{\"ok\":true}'\nexec >/dev/null\nsleep 30\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let started = Instant::now();
+        let res: Result<serde_json::Value> = run_program(&hang, &[], Duration::from_millis(200));
+        assert!(res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_span_after_the_last_change_keeps_a_whole_video_track() {
+        let has_ffmpeg = Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_ffmpeg || path().is_err() {
+            eprintln!("skipped: needs ffmpeg and scrawl-helper");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("scrawl-vfr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let movie = dir.join("vfr.mov");
+        let made = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc=size=320x180:rate=1:duration=4")
+            .args([
+                "-vf",
+                "setpts='if(eq(N,3),10/TB,N/TB)'",
+                "-fps_mode",
+                "passthrough",
+            ])
+            .args([
+                "-c:v",
+                "libx265",
+                "-tag:v",
+                "hvc1",
+                "-x265-params",
+                "log-level=error",
+            ])
+            .arg(&movie)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for (span, ms) in [([5_000, 8_000], 3_000), ([1_500, 6_000], 4_500)] {
+            let out = dir.join(format!("out-{}.mp4", span[0]));
+            let how = Reencode {
+                max_edge: 320,
+                quality: 0.5,
+                fps: 30,
+                span: Some(span),
+            };
+            reencode(&movie, &out, how, |_| {}).unwrap();
+            let probed = probe(&out).unwrap();
+            assert_eq!(probed.duration_ms, ms, "{span:?}");
+            assert!(probed.video_ms.abs_diff(ms) <= 20, "{span:?}: {probed:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

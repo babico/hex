@@ -12,17 +12,17 @@
 use super::*;
 
 /// The outline: the body opens and closes on these, and the width leads.
-const OPEN: Spring = Spring::new(0.42, 0.0);
-const CLOSE: Spring = Spring::new(0.38, 0.0);
-/// The width's share of the body's duration (0.37 beside 0.45).
+const OPEN: Spring = Spring::new(0.28, 0.0);
+const CLOSE: Spring = Spring::new(0.24, 0.0);
+/// The width's share of the body's duration (0.23 beside 0.28).
 const WIDTH_LEAD: f32 = 0.82;
 /// What arrives, and what leaves (sooner).
-pub(super) const ENTER: Spring = Spring::new(0.3, 0.0);
-pub(super) const EXIT: Spring = Spring::new(0.25, 0.0);
+pub(super) const ENTER: Spring = Spring::new(0.20, 0.0);
+pub(super) const EXIT: Spring = Spring::new(0.16, 0.0);
 /// Reduce Motion: no travel, a short fade.
 pub(super) const REDUCED: Spring = Spring::new(0.18, 0.0);
 /// Details follow the main change, most important first.
-pub(super) const STAGGER: f64 = 0.04;
+pub(super) const STAGGER: f64 = 0.025;
 /// An edge at full speed fades this much of what it crosses.
 const VEIL: f32 = 24.0;
 /// Seconds of an edge's travel its fade covers.
@@ -53,7 +53,7 @@ pub(super) fn grid(v: f32) -> f32 {
 /// How long a track in full flight takes to believe a new target. A retarget
 /// changes where the spring pulls, not how hard it pulls this frame, so the
 /// edge's speed bends round instead of dropping in one frame.
-const RETARGET: f32 = 0.05;
+const RETARGET: f32 = 0.03;
 /// A track carrying less than this share of the speed its spring would
 /// reach on the new move has no momentum worth bending: it just leaves.
 const MOMENTUM: f32 = 0.25;
@@ -140,7 +140,8 @@ pub(super) enum Layer {
     Pending,
     /// The listening field and timer.
     Meter,
-    /// Stop and the three copies, in order of importance.
+    /// Stop, the two copies, and the open recording's foot, in order of
+    /// importance.
     Action(usize),
 }
 
@@ -444,10 +445,12 @@ impl Capsule {
     /// Where the surface is heading for what the capsule shows now, and
     /// whether its outline only follows the offer's own pages.
     pub(super) fn stage_target(&mut self, now: f64) -> Option<(Target, bool)> {
+        // The resting pill keeps every capsule's corners: nothing about
+        // its silhouette changes as it opens but its size.
         let pill = |w: f32| Outline {
             w,
             h: REST_HEIGHT,
-            radius: REST_HEIGHT / 2.0,
+            radius: PANEL_RADIUS,
             dark: 1.0,
         };
         let panel = |h: f32| Outline {
@@ -466,17 +469,13 @@ impl Capsule {
             field: waveform::WIDTH,
         };
         // A surface that is leaving says nothing it hadn't already said.
-        let may_say = self.kind.is_some() || self.stage.presence(Layer::Pending).shows();
-        let target = match self
-            .kind
-            .as_ref()
-            .or(self.surface.ghost.as_ref().map(|(kind, _)| kind))
-        {
-            Some(Kind::Offer(..)) if self.presentation.departing() => Target {
+        let may_say = self.is_shown() || self.stage.presence(Layer::Pending).shows();
+        let target = match self.drawn() {
+            Some(State::Offer { .. }) if self.presentation.departing() => Target {
                 pending: may_say.then(|| self.presentation.begun(now) + PENDING_LABEL_AFTER),
                 ..none
             },
-            Some(Kind::Offer(..)) => {
+            Some(State::Offer { .. }) => {
                 let target = Target {
                     outline: self.presentation.outline(self.reduced.get()),
                     offer: true,
@@ -484,26 +483,38 @@ impl Capsule {
                 };
                 return Some((target, true));
             }
-            Some(Kind::Recording(shown)) => {
-                let open = self.open();
+            Some(State::Recording {
+                recording: shown,
+                hovered,
+                stopping,
+                confirming,
+            }) => {
+                let open = *hovered || *stopping;
+                let outline = if open {
+                    // The question hugs its words and buttons.
+                    panel(if *confirming {
+                        panel::CONFIRM_HEIGHT
+                    } else {
+                        panel::open_height(self, shown)
+                    })
+                } else {
+                    pill(panel::rest_width(shown))
+                };
+                let field = panel::field_wanted(self);
                 if !open {
                     self.stage.opened = None;
                 }
                 Target {
-                    outline: if open {
-                        panel(panel::open_height(shown))
-                    } else {
-                        pill(panel::rest_width(shown))
-                    },
+                    outline,
                     meter: true,
                     actions: open.then(|| *self.stage.opened.get_or_insert(now)),
-                    field: panel::field_wanted(self),
+                    field,
                     ..none
                 }
             }
             // Capture has ended: Stop leaves, and the surface finishes its
             // way to the open panel the finished meeting's layout grows from.
-            Some(Kind::Finalizing { .. } | Kind::Ready(_)) => Target {
+            Some(State::Finalizing { .. } | State::Ready { .. }) => Target {
                 outline: panel(panel::open_height_without_notice()),
                 meter: true,
                 actions: Some(self.stage.opened.unwrap_or(f64::MIN)),
@@ -520,9 +531,10 @@ impl Capsule {
     pub(super) fn step_stage(&mut self, now: f64, tx: &mut Tx) -> bool {
         let reduced = self.reduced.get();
         let surface = self.step_surface(now, tx);
-        let paging = matches!(self.drawn(), Some(Kind::Offer(..)))
+        let offer_open = self.drawn().is_some_and(State::more_open);
+        let paging = matches!(self.drawn(), Some(State::Offer { .. }))
             && !self.presentation.departing()
-            && self.presentation.step(self.more_open, reduced, now);
+            && self.presentation.step(offer_open, reduced, now);
         let Some((target, follow)) = self.stage_target(now) else {
             self.stage = Stage::default();
             return surface;
@@ -540,8 +552,17 @@ impl Capsule {
         } else {
             self.stage.step(&target, reduced, now)
         };
-        if matches!(self.kind, Some(Kind::Recording(_))) {
+        if matches!(self.state, State::Recording { .. }) {
+            #[cfg(not(target_os = "windows"))]
+            let inherited = self.presentation.inherits_offer_window();
             self.presentation.arrived(&self.stage);
+            #[cfg(not(target_os = "windows"))]
+            if inherited
+                && !self.presentation.inherits_offer_window()
+                && let Some(resize) = &self.resize
+            {
+                resize(self.window_size());
+            }
         }
         if stepped != Stepped::Still {
             tx.wake_after(Duration::ZERO);
@@ -560,10 +581,10 @@ impl Capsule {
             Some((target, _)) => self.stage.land(&target, now),
             None => self.stage = Stage::default(),
         }
-        if matches!(self.kind, Some(Kind::Recording(_))) {
+        if matches!(self.state, State::Recording { .. }) {
             self.presentation.arrived(&self.stage);
         }
-        self.surface.settle(self.kind.is_some());
+        self.surface.settle(self.is_shown());
     }
 
     /// A handler changed what the capsule shows: the surface starts toward
@@ -719,8 +740,13 @@ mod tests {
         for frame in 1..=90 {
             stage.step(&open, false, frame as f64 / 60.0);
             let veil = stage.veil();
-            // The fade never pops: it grows and shrinks with the edge's speed.
-            assert!((veil.0 - last.0).abs() < 6.0 && (veil.1 - last.1).abs() < 6.0);
+            // The fade never pops: it grows and shrinks with the edge's speed,
+            // no faster in a frame than its ease takes it from none to all.
+            let ease = VEIL * (1.0 - (-1.0f32 / 60.0 / VEIL_EASE).exp()) + 0.01;
+            assert!(
+                (veil.0 - last.0).abs() < ease && (veil.1 - last.1).abs() < ease,
+                "f{frame}: {last:?} → {veil:?}"
+            );
             peak = (peak.0.max(veil.0), peak.1.max(veil.1));
             last = veil;
         }

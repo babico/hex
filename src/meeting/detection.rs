@@ -2,12 +2,20 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
+mod catalog;
+mod detector;
+pub use catalog::MeetingSource;
+pub(crate) use catalog::provider_key_for_site;
+use catalog::{
+    call_site_host, desktop_call_app, known_provider_label, requires_long_stability, site_call,
+};
+pub use detector::{MeetingDetector, OfferId};
+
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::app_settings::{
-    KNOWN_MEETING_PROVIDERS, MORE_MEETING_PROVIDERS, MeetingPolicy, MeetingProviderChoice,
-};
+use crate::app_settings::{MeetingPolicy, MeetingProviderChoice};
+use crate::dictation::browser_page::BrowserPages;
 use crate::dictation::context::ContextSnapshot;
 use crate::microphone_activity::ActiveMicrophoneApplication;
 
@@ -31,38 +39,6 @@ const DROPOUT_GRACE: Duration = Duration::from_secs(2);
 /// A page the browser showed while it held the microphone still names the
 /// call this long after it was last read.
 const BROWSER_PAGE_MEMORY: Duration = Duration::from_secs(60);
-
-/// Websites whose pages are calls whenever a browser holds the microphone on
-/// them. Google Meet is separate: only its meeting paths are calls. Teams
-/// pages are the Microsoft Teams app's service, so they carry its provider
-/// key rather than one of their own (see [`provider_key_for_site`]).
-const CALL_SITES: [(&str, MeetingSource); 7] = [
-    ("banshee.app", MeetingSource::Banshee),
-    ("web.whatsapp.com", MeetingSource::WhatsApp),
-    ("app.v2.gather.town", MeetingSource::Gather),
-    ("app.gather.town", MeetingSource::Gather),
-    ("teams.microsoft.com", MeetingSource::Teams),
-    ("teams.cloud.microsoft", MeetingSource::Teams),
-    ("teams.live.com", MeetingSource::Teams),
-];
-
-/// The other call websites Hex names, with the label an offer's "…"
-/// saves as that site's provider. FaceTime pages have their own choice,
-/// shown apart from the app's name.
-const MORE_CALL_SITES: [(&str, MeetingSource, &str); 4] = [
-    (
-        "voice.google.com",
-        MeetingSource::GoogleVoice,
-        "Google Voice",
-    ),
-    ("messenger.com", MeetingSource::Messenger, "Messenger"),
-    (
-        "facetime.apple.com",
-        MeetingSource::FaceTime,
-        "FaceTime (web)",
-    ),
-    ("web.groupme.com", MeetingSource::GroupMe, "GroupMe"),
-];
 
 /// How long a condition has held across observations, by the monotonic
 /// clock, so a slow loop iteration cannot stretch a threshold.
@@ -111,50 +87,16 @@ pub struct MeetingCandidate {
     /// code), so two calls in one app are told apart (#1113).
     #[serde(default)]
     pub call: Option<String>,
+    /// The call service web app the browser on the microphone was started as
+    /// (a Teams PWA on Linux, #3872). It only labels the call: the browser's
+    /// other windows share that process, so the key, answer, and wait stay
+    /// the browser's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_app: Option<String>,
 }
 
-fn known_provider_label(key: &str) -> Option<&'static str> {
-    KNOWN_MEETING_PROVIDERS
-        .iter()
-        .find(|(known, _)| *known == key)
-        .map(|(_, label)| *label)
-        .or_else(|| {
-            CALL_SITES
-                .iter()
-                .find(|(host, _)| *host == key)
-                .map(|(_, source)| source.label())
-        })
-        .or_else(|| {
-            MORE_MEETING_PROVIDERS
-                .iter()
-                .find(|(known, _)| *known == key)
-                .map(|(_, label)| *label)
-        })
-        .or_else(|| {
-            MORE_CALL_SITES
-                .iter()
-                .find(|(host, _, _)| *host == key)
-                .map(|(_, _, label)| *label)
-        })
-        .or_else(|| is_webex_host(key).then_some(MeetingSource::Webex.label()))
-}
-
-/// The provider key a website's calls use. Teams pages are the Microsoft
-/// Teams app's own service, so the app's choice covers them instead of a
-/// separate row per website host.
-fn provider_key_for_site(host: &str) -> &str {
-    if matches!(
-        host,
-        "teams.microsoft.com" | "teams.cloud.microsoft" | "teams.live.com"
-    ) {
-        "com.microsoft.teams2"
-    } else {
-        host
-    }
-}
-
-/// A website or app whose calls share one Ask / Always record / Never offer
-/// choice.
+/// A website or app whose calls share one answer (Ask each time, Record
+/// automatically, or Don't offer).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MeetingProvider {
     pub key: String,
@@ -190,6 +132,7 @@ impl MeetingCandidate {
             site: None,
             application_name: None,
             call: None,
+            web_app: None,
         }
     }
 
@@ -223,9 +166,11 @@ impl MeetingCandidate {
     fn app_label(&self) -> Option<String> {
         match self.source {
             MeetingSource::Manual => None,
-            MeetingSource::BrowserCall => {
-                self.site.clone().or_else(|| self.application_name.clone())
-            }
+            MeetingSource::BrowserCall => self
+                .site
+                .clone()
+                .or_else(|| self.web_app.clone())
+                .or_else(|| self.application_name.clone()),
             source => Some(source.label().into()),
         }
     }
@@ -236,9 +181,12 @@ impl MeetingCandidate {
             return self.title.clone();
         }
         match self.source {
-            MeetingSource::BrowserCall => match (&self.site, &self.application_name) {
-                (Some(site), _) => format!("Call on {site}"),
-                (None, Some(application)) => format!("Call in {application}"),
+            MeetingSource::BrowserCall => match (
+                &self.site,
+                self.web_app.as_ref().or(self.application_name.as_ref()),
+            ) {
+                (Some(site), _) => format!("{site} call detected"),
+                (None, Some(application)) => format!("{application} call detected"),
                 (None, None) => "Call detected".into(),
             },
             MeetingSource::SlackHuddle => "Slack huddle detected".into(),
@@ -246,11 +194,24 @@ impl MeetingCandidate {
         }
     }
 
-    /// Whose call this is, for the user's Ask / Always record / Never offer
-    /// choice: the website when known, else the app. Known services use the
+    /// Whose call this is, for the user's answer: the website when known,
+    /// else the app. Known services use the
     /// name Settings lists them under; a Teams page is the Teams app's
     /// service, so it carries the app's key.
     pub fn provider(&self) -> Option<MeetingProvider> {
+        if self.source == MeetingSource::BrowserCall {
+            let key = self
+                .site
+                .as_deref()
+                .or(self.application.as_deref())?
+                .to_string();
+            let label = self
+                .site
+                .clone()
+                .or_else(|| self.application_name.clone())
+                .unwrap_or_else(|| key.clone());
+            return Some(MeetingProvider { key, label });
+        }
         let site = self.site.as_deref().map(provider_key_for_site);
         let key = site.or(self.application.as_deref())?.to_string();
         let label = known_provider_label(&key)
@@ -261,18 +222,34 @@ impl MeetingCandidate {
         Some(MeetingProvider { key, label })
     }
 
-    /// Whether one click may set this provider to Always record: not for a
-    /// browser whose page is unknown, which would record every page.
+    /// Whether this call may record automatically: not for a browser whose
+    /// page is unknown, which would record every page.
     pub fn can_always_record(&self) -> bool {
         self.provider().is_some()
             && !(self.source == MeetingSource::BrowserCall && self.site.is_none())
     }
 
-    /// The user's choice for this call: the website's when it has one, else
-    /// the app's (a browser's choice covers its other sites), else Ask. A
-    /// Teams page keeps a choice other than Ask saved for its own earlier
-    /// host key; an Ask there no longer shadows the Teams app's choice.
-    pub fn policy(&self, choices: &[MeetingProviderChoice]) -> MeetingPolicy {
+    /// Whether the call is on a website rather than in an app of its own.
+    pub fn on_web(&self) -> bool {
+        self.site.is_some()
+            || crate::microphone_activity::is_browser_id(self.application.as_deref())
+            || self.source.is_web_only()
+    }
+
+    /// The user's answer for this call, or `default` when it has none.
+    pub fn policy(
+        &self,
+        choices: &[MeetingProviderChoice],
+        default: MeetingPolicy,
+    ) -> MeetingPolicy {
+        self.own_policy(choices).unwrap_or(default)
+    }
+
+    /// The answer saved for this call: the website's when it has one, else
+    /// the app's (a browser's answer covers its other sites). A mapped call
+    /// page keeps an answer other than Ask saved for its own earlier host key;
+    /// an Ask there no longer shadows the desktop app's answer.
+    fn own_policy(&self, choices: &[MeetingProviderChoice]) -> Option<MeetingPolicy> {
         let chosen = |key: Option<&str>| {
             let key = key?;
             choices
@@ -281,6 +258,9 @@ impl MeetingCandidate {
                 .map(|choice| choice.policy)
         };
         let raw = self.site.as_deref();
+        if self.source == MeetingSource::BrowserCall {
+            return chosen(raw).or_else(|| chosen(self.application.as_deref()));
+        }
         let site = raw.map(provider_key_for_site);
         let legacy = if site == raw {
             chosen(raw)
@@ -292,26 +272,13 @@ impl MeetingCandidate {
         legacy
             .or_else(|| chosen(site))
             .or_else(|| chosen(self.application.as_deref()))
-            .unwrap_or_default()
     }
 
     fn required_stability(&self) -> Duration {
-        match self.source {
-            // WhatsApp also takes the microphone for voice notes (#835), and
-            // Gather can hold it while you sit in a space (#855). So can the
-            // other messaging apps, and Messenger and
-            // GroupMe send voice clips too.
-            MeetingSource::BrowserCall
-            | MeetingSource::WhatsApp
-            | MeetingSource::Gather
-            | MeetingSource::Signal
-            | MeetingSource::Telegram
-            | MeetingSource::WeChat
-            | MeetingSource::Line
-            | MeetingSource::Element
-            | MeetingSource::Messenger
-            | MeetingSource::GroupMe => BROWSER_STABLE_FOR,
-            _ => STABLE_FOR,
+        if requires_long_stability(self.source, self.site.as_deref()) {
+            BROWSER_STABLE_FOR
+        } else {
+            STABLE_FOR
         }
     }
 }
@@ -320,7 +287,11 @@ impl MeetingCandidate {
 /// microphone, so the user can choose to stop. It never stops anything.
 #[derive(Default)]
 pub struct CallPresence {
-    absent: Option<Run>,
+    /// When the current absence was first seen. Unlike a [`Run`], a gap
+    /// between observations never starts it over: a sleeping Mac can stall
+    /// the loop past [`MAX_OBSERVATION_GAP`], and the call is gone either way
+    /// (#2685).
+    absent_since: Option<Instant>,
     prompted: bool,
 }
 
@@ -332,12 +303,12 @@ impl CallPresence {
 
     fn observe_at(&mut self, present: bool, now: Instant) -> bool {
         if present {
-            self.absent = None;
+            self.absent_since = None;
             self.prompted = false;
             return false;
         }
-        let absent = self.absent.get_or_insert_with(|| Run::start(now));
-        if absent.extend(now) >= CALL_ENDED_AFTER && !self.prompted {
+        let since = *self.absent_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= CALL_ENDED_AFTER && !self.prompted {
             self.prompted = true;
             return true;
         }
@@ -369,13 +340,15 @@ pub struct AutoStop {
 }
 
 impl AutoStop {
-    /// The call ended: stop after the grace.
-    pub fn arm(&mut self) {
-        self.arm_at(Instant::now());
+    /// The call ended: stop after the grace. Returns when.
+    pub fn arm(&mut self) -> Instant {
+        self.arm_at(Instant::now())
     }
 
-    fn arm_at(&mut self, now: Instant) {
-        self.deadline = Some(now + AUTO_STOP_GRACE);
+    fn arm_at(&mut self, now: Instant) -> Instant {
+        let deadline = now + AUTO_STOP_GRACE;
+        self.deadline = Some(deadline);
+        deadline
     }
 
     /// Whether a stop is counting: armed, and its grace has not run out.
@@ -520,501 +493,6 @@ impl CallSwitch {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MeetingSource {
-    Manual,
-    GoogleMeet,
-    Banshee,
-    Zoom,
-    Teams,
-    SlackHuddle,
-    FaceTime,
-    WhatsApp,
-    Gather,
-    Discord,
-    BrowserCall,
-    // After `BrowserCall` so its generated key stays the same as before
-    // these were added.
-    Signal,
-    Telegram,
-    WeChat,
-    Line,
-    Webex,
-    Element,
-    Phone,
-    GoogleVoice,
-    Messenger,
-    GroupMe,
-}
-
-impl MeetingSource {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Manual => "Meeting",
-            Self::GoogleMeet => "Google Meet",
-            Self::Banshee => "Banshee",
-            Self::Zoom => "Zoom",
-            Self::Teams => "Microsoft Teams",
-            Self::SlackHuddle => "Slack Huddle",
-            Self::FaceTime => "FaceTime",
-            Self::WhatsApp => "WhatsApp",
-            Self::Gather => "Gather",
-            Self::Discord => "Discord",
-            Self::BrowserCall => "Browser call",
-            Self::Signal => "Signal",
-            Self::Telegram => "Telegram",
-            Self::WeChat => "WeChat",
-            Self::Line => "LINE",
-            Self::Webex => "Webex",
-            Self::Element => "Element",
-            Self::Phone => "Phone",
-            Self::GoogleVoice => "Google Voice",
-            Self::Messenger => "Messenger",
-            Self::GroupMe => "GroupMe",
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct MeetingDetector {
-    pending: Option<Pending>,
-    /// Which Ask presentation can still answer. A later call in the same
-    /// app has the same key but must not inherit a delayed timeout.
-    open_offer: Option<OfferId>,
-    offered: Option<String>,
-    offered_application: Option<String>,
-    /// The offered call's meeting code, when its page named one: another
-    /// code in the same app is a different call, not this one returning.
-    offered_call: Option<String>,
-    /// The call a recording's page named just before its call-switch stop:
-    /// the browser can stay on the microphone and keep naming the ended call
-    /// (or none), so detection starts this call rather than snoozing it as
-    /// the ended one. Dropped after [`SWITCHED_CALL_MEMORY`] without a
-    /// detection using it.
-    switched: Option<SwitchedCall>,
-    /// The code of the call that stopped, handed to the recording detection
-    /// starts in its place: that recording keeps it so the page still naming
-    /// it never ends the new one.
-    switched_from: Option<String>,
-    /// The offered call's recording was stopped, by hand or on its own after
-    /// its call ended: the snooze ends once its app has been off the
-    /// microphone for [`CALL_ENDED_AFTER`], not a minute, so the next call is
-    /// offered (#1113).
-    stopped: bool,
-    /// The offer's capsule closed on its timeout without an answer: the
-    /// snooze ends as soon as the call app leaves the microphone, so a call
-    /// joined after its pre-join screen is offered again (#1267).
-    timed_out: bool,
-    /// When a candidate was last on the microphone (or known to be, while
-    /// recording); absence is counted from here, gaps included.
-    last_present: Option<Instant>,
-    calendar: Option<CalendarSnooze>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OfferId(Instant);
-
-impl OfferId {
-    pub fn at(now: Instant) -> Self {
-        Self(now)
-    }
-}
-
-/// A candidate that has been on the microphone but is not yet stable.
-struct Pending {
-    key: String,
-    application: Option<String>,
-    /// A browser call whose page is not known (yet).
-    unresolved: bool,
-    run: Run,
-}
-
-/// The call a browser's page named just before a call-switch stop (#1775):
-/// the browser keeps the microphone, and its next reads can still name the
-/// ended call or none, so detection uses this candidate until the page names
-/// a call of its own or the call app leaves.
-struct SwitchedCall {
-    /// The code of the call whose recording stopped, when its page named one.
-    ended: Option<String>,
-    candidate: MeetingCandidate,
-    /// When the page named it; the memory lapses
-    /// [`SWITCHED_CALL_MEMORY`] later if no detection uses it.
-    noted: Instant,
-    /// The substitution was logged: a page that keeps naming the ended call
-    /// says so once per switch, not every 500 ms pass.
-    logged: bool,
-}
-
-/// A call the user already answered a calendar reminder for: recorded it,
-/// or dismissed it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct CalendarSnooze {
-    /// App bundle IDs and website hosts of the meeting's call service;
-    /// empty when the invitation had no call link, which covers the next
-    /// call alone.
-    keys: Vec<String>,
-    /// When the snooze lapses, in wall-clock milliseconds: the meeting's
-    /// end, or shortly after its start when it has no call link.
-    until_ms: i64,
-}
-
-impl CalendarSnooze {
-    fn covers(&self, candidate: &MeetingCandidate) -> bool {
-        self.keys.is_empty()
-            || [candidate.site.as_deref(), candidate.application.as_deref()]
-                .into_iter()
-                .flatten()
-                .any(|key| {
-                    self.keys
-                        .iter()
-                        .any(|known| crate::calendar::key_matches(key, known))
-                })
-    }
-}
-
-impl MeetingDetector {
-    /// A calendar reminder was answered: its call, when detected before
-    /// `until_ms`, is treated as already offered. `keys` names the call
-    /// service; empty covers the next call detected.
-    pub fn snooze_calendar_call(&mut self, keys: Vec<String>, until_ms: i64) {
-        self.calendar = Some(CalendarSnooze { keys, until_ms });
-    }
-
-    /// The call that was offered is still on the microphone, as a running
-    /// recording's call app is: its snooze must last from now, not from the
-    /// last detection pass.
-    pub fn keep_snooze_alive(&mut self) {
-        self.keep_snooze_alive_at(Instant::now());
-    }
-
-    fn keep_snooze_alive_at(&mut self, now: Instant) {
-        self.last_present = Some(now);
-    }
-
-    /// The snoozed call's recording stopped: by hand, or on its own once its
-    /// call ended (Stop when the call ends). Its app being off the
-    /// microphone is no longer that call, so the next call in the same app is
-    /// offered, or recorded under Always record (#1113). A call already gone
-    /// for [`CALL_ENDED_AFTER`] when its recording stops ends its snooze at
-    /// once, so the app retaking the microphone is a new call rather than the
-    /// snoozed one returning.
-    pub fn recording_stopped(&mut self) {
-        self.recording_stopped_at(Instant::now());
-    }
-
-    fn recording_stopped_at(&mut self, now: Instant) {
-        if self.offered.is_none() {
-            return;
-        }
-        // An automatic stop waits out the call's absence: the short absence
-        // that ends a hand-stopped call's snooze has already lasted, so there
-        // is nothing left to wait for.
-        if self
-            .last_present
-            .is_some_and(|seen| now.saturating_duration_since(seen) >= CALL_ENDED_AFTER)
-        {
-            self.end_snooze();
-        } else {
-            self.stopped = true;
-        }
-    }
-
-    /// The page named `candidate` just before the recording of the call whose
-    /// code is `ended` stopped: the browser never left the microphone, so
-    /// detection starts this call even while its reads still name the ended
-    /// call or none.
-    pub fn call_switched(&mut self, ended: Option<String>, candidate: MeetingCandidate) {
-        self.call_switched_at(ended, candidate, Instant::now());
-    }
-
-    fn call_switched_at(
-        &mut self,
-        ended: Option<String>,
-        candidate: MeetingCandidate,
-        now: Instant,
-    ) {
-        self.switched = Some(SwitchedCall {
-            ended,
-            candidate,
-            noted: now,
-            logged: false,
-        });
-        self.switched_from = None;
-    }
-
-    /// The code of the call whose page named the one detection just started,
-    /// taken once by the watcher: the new recording keeps it, so the page
-    /// still naming it never ends the new one.
-    pub fn take_switched_from(&mut self) -> Option<String> {
-        self.switched_from.take()
-    }
-
-    /// The page came back to the recorded call, or the user kept recording:
-    /// nothing starts on the switched call's behalf.
-    pub fn forget_switched_call(&mut self) {
-        self.switched = None;
-        self.switched_from = None;
-    }
-
-    /// The call a page named before a call-switch stop, while it is
-    /// remembered.
-    #[cfg(test)]
-    pub(crate) fn switched_call(&self) -> Option<&MeetingCandidate> {
-        self.switched.as_ref().map(|switched| &switched.candidate)
-    }
-
-    /// The offer's capsule closed on its timeout, unanswered.
-    pub fn offer_timed_out(&mut self, id: OfferId) {
-        if self.open_offer == Some(id) {
-            self.timed_out = true;
-            self.withdraw_offer();
-        }
-    }
-
-    pub fn open_offer(&self) -> Option<OfferId> {
-        self.open_offer
-    }
-
-    /// A recording or Meetings being turned off also retires the panel,
-    /// without changing the call's snooze.
-    pub fn withdraw_offer(&mut self) {
-        self.open_offer = None;
-    }
-
-    /// Whether the call app is on the microphone, seen while a recording is
-    /// transcribing and detection doesn't run: an absence then still ends
-    /// the snooze.
-    pub fn observe_call_app(&mut self, present: bool) {
-        self.observe_call_app_at(present, Instant::now());
-    }
-
-    fn observe_call_app_at(&mut self, present: bool, now: Instant) {
-        if present {
-            self.last_present = Some(now);
-        } else {
-            self.absent_at(now);
-        }
-    }
-
-    /// Whether the app is snoozed whatever page it shows, so its tabs need
-    /// not be read. A snoozed call with a meeting code isn't: the page can
-    /// show a different call.
-    pub fn is_application_snoozed(&self, canonical_bundle_id: &str) -> bool {
-        self.offered_application.as_deref() == Some(canonical_bundle_id)
-            && self.offered_call.is_none()
-    }
-
-    /// Whether `candidate` is the offered call: the same key, or the same
-    /// app unless both name different meeting codes.
-    fn snoozes(&self, candidate: &MeetingCandidate) -> bool {
-        if self.offered.as_deref() == Some(&candidate.key) {
-            return true;
-        }
-        candidate.application.is_some()
-            && self.offered_application == candidate.application
-            && !(self.offered_call.is_some()
-                && candidate.call.is_some()
-                && self.offered_call != candidate.call)
-    }
-
-    /// After a call-switch stop the browser can keep naming the ended call
-    /// (or none) while it stays on the microphone: the call it named before
-    /// the stop is the one to detect. A different application, a page that
-    /// names a call of its own, or a memory older than
-    /// [`SWITCHED_CALL_MEMORY`] is left alone.
-    fn substitute_switched(
-        &mut self,
-        candidate: Option<MeetingCandidate>,
-        now: Instant,
-    ) -> Option<MeetingCandidate> {
-        if self.switched.as_ref().is_some_and(|switched| {
-            now.saturating_duration_since(switched.noted) >= SWITCHED_CALL_MEMORY
-        }) {
-            self.switched = None;
-        }
-        let candidate = candidate?;
-        let Some(switched) = self.switched.as_ref() else {
-            return Some(candidate);
-        };
-        if candidate.application.is_none()
-            || candidate.application != switched.candidate.application
-        {
-            return Some(candidate);
-        }
-        if candidate.call.is_some() && candidate.call != switched.ended {
-            self.switched = None;
-            return Some(candidate);
-        }
-        if !switched.logged {
-            tracing::info!(
-                application = switched.candidate.application.as_deref(),
-                ended = switched.ended.as_deref().unwrap_or_default(),
-                call = switched.candidate.call.as_deref().unwrap_or_default(),
-                "the page still names the ended call; detecting the call it named before the stop"
-            );
-            if let Some(switched) = self.switched.as_mut() {
-                switched.logged = true;
-            }
-        }
-        self.switched
-            .as_ref()
-            .map(|switched| switched.candidate.clone())
-    }
-
-    /// No candidate is on the microphone: the snooze ends once that has
-    /// lasted long enough.
-    fn absent_at(&mut self, now: Instant) {
-        let since = *self.last_present.get_or_insert(now);
-        if self.timed_out {
-            self.end_snooze();
-            return;
-        }
-        let reset_after = if self.stopped {
-            CALL_ENDED_AFTER
-        } else {
-            ABSENT_FOR_RESET
-        };
-        if now.saturating_duration_since(since) >= reset_after {
-            self.end_snooze();
-        }
-    }
-
-    /// Forgets the snoozed call: the next one is offered as new.
-    fn end_snooze(&mut self) {
-        self.withdraw_offer();
-        self.offered = None;
-        self.offered_application = None;
-        self.offered_call = None;
-        self.stopped = false;
-        self.timed_out = false;
-        self.switched = None;
-        self.switched_from = None;
-    }
-
-    /// One observation under the user's choices. A Never offer call shows
-    /// nothing but still counts as present; Always record ones pass the same
-    /// stability time and snooze as an offer, so a stopped or dismissed call
-    /// never starts again until its app leaves the microphone.
-    pub fn detect(
-        &mut self,
-        candidate: Option<MeetingCandidate>,
-        choices: &[MeetingProviderChoice],
-    ) -> Option<Detection> {
-        self.detect_at(
-            candidate,
-            choices,
-            Instant::now(),
-            crate::calendar::wall_clock_ms(),
-        )
-    }
-
-    fn detect_at(
-        &mut self,
-        candidate: Option<MeetingCandidate>,
-        choices: &[MeetingProviderChoice],
-        now: Instant,
-        now_ms: i64,
-    ) -> Option<Detection> {
-        let candidate = self.substitute_switched(candidate, now);
-        if candidate
-            .as_ref()
-            .is_some_and(|candidate| candidate.policy(choices) == MeetingPolicy::NeverOffer)
-        {
-            // Still on the microphone: an earlier offer stays snoozed.
-            self.pending = None;
-            self.last_present = Some(now);
-            return None;
-        }
-        let candidate = self.observe_at(candidate, now, now_ms)?;
-        Some(match candidate.policy(choices) {
-            MeetingPolicy::AlwaysRecord => Detection::Record(candidate),
-            _ => {
-                self.open_offer = Some(OfferId::at(now));
-                Detection::Offer(candidate)
-            }
-        })
-    }
-
-    fn observe_at(
-        &mut self,
-        candidate: Option<MeetingCandidate>,
-        now: Instant,
-        now_ms: i64,
-    ) -> Option<MeetingCandidate> {
-        let Some(candidate) = candidate else {
-            if self.pending.as_ref().is_some_and(|pending| {
-                now.saturating_duration_since(pending.run.last) > DROPOUT_GRACE
-            }) {
-                self.pending = None;
-            }
-            self.absent_at(now);
-            return None;
-        };
-        self.last_present = Some(now);
-        if self.snoozes(&candidate) {
-            self.pending = None;
-            return None;
-        }
-        let unresolved = candidate.source == MeetingSource::BrowserCall && candidate.site.is_none();
-        let held = match &mut self.pending {
-            Some(pending) if pending.key == candidate.key => pending.run.extend(now),
-            // The browser's page was found: the same browser has been on the
-            // microphone all along, so the run carries over.
-            Some(pending)
-                if pending.unresolved
-                    && candidate.site.is_some()
-                    && pending.application.is_some()
-                    && pending.application == candidate.application =>
-            {
-                pending.key = candidate.key.clone();
-                pending.unresolved = unresolved;
-                pending.run.extend(now)
-            }
-            _ => {
-                self.pending = Some(Pending {
-                    key: candidate.key.clone(),
-                    application: candidate.application.clone(),
-                    unresolved,
-                    run: Run::start(now),
-                });
-                Duration::ZERO
-            }
-        };
-        if held < candidate.required_stability() {
-            return None;
-        }
-        self.pending = None;
-        self.offered = Some(candidate.key.clone());
-        self.withdraw_offer();
-        self.offered_application = candidate.application.clone();
-        self.offered_call = candidate.call.clone();
-        self.stopped = false;
-        self.timed_out = false;
-        if self
-            .calendar
-            .as_ref()
-            .is_some_and(|snooze| now_ms >= snooze.until_ms)
-        {
-            self.calendar = None;
-        }
-        if let Some(snooze) = &self.calendar
-            && snooze.covers(&candidate)
-        {
-            tracing::info!(
-                source = candidate.source.label(),
-                "detected call already answered from its calendar reminder"
-            );
-            if snooze.keys.is_empty() {
-                self.calendar = None;
-            }
-            return None;
-        }
-        self.switched_from = self.switched.take().and_then(|switched| switched.ended);
-        Some(candidate)
-    }
-}
-
 /// The call `context` describes.
 pub fn candidate_from_context(context: &ContextSnapshot) -> Option<MeetingCandidate> {
     let application = context.application.as_deref()?;
@@ -1050,10 +528,12 @@ pub fn candidate_from_context(context: &ContextSnapshot) -> Option<MeetingCandid
         return Some(meet);
     }
     if is_browser_application(&application_lower)
-        && let Some(host) = context.browser_host()
-        && let Some(source) = call_site_source(host)
+        && let Some(url) = &context.browser_url
+        && let Some((source, site)) = site_call(url)
     {
-        return Some(candidate(source, &call_site_host(host), ""));
+        let mut found = candidate(source, &site, "");
+        found.site = Some(site);
+        return Some(found);
     }
     if application_lower.contains("zoom")
         && (title_lower.contains("meeting") || title_lower.contains("webinar"))
@@ -1096,82 +576,32 @@ pub fn candidate_from_microphone(
         if matches && let Some(mut candidate) = candidate_from_context(context) {
             candidate.application = Some(canonical_bundle.into());
             candidate.application_name = Some(application_name);
-            candidate.site = site.or(candidate.site.take());
+            candidate.site = candidate.site.take().or(site);
             return Some(candidate);
         }
         let mut candidate = candidate(MeetingSource::BrowserCall, canonical_bundle, "");
         candidate.application = Some(canonical_bundle.into());
         candidate.application_name = Some(application_name);
         candidate.site = site;
+        if candidate.site.is_none() {
+            name_after_web_app(&mut candidate, application.call_web_app_name());
+        }
         return Some(candidate);
     }
-    let (source, title) = match canonical_bundle {
-        "us.zoom.xos" => (MeetingSource::Zoom, "Zoom meeting"),
-        "com.microsoft.teams2" => (MeetingSource::Teams, "Microsoft Teams meeting"),
-        "com.tinyspeck.slackmacgap" => (MeetingSource::SlackHuddle, "Slack huddle"),
-        "com.apple.FaceTime" => (MeetingSource::FaceTime, "FaceTime call"),
-        "net.whatsapp.WhatsApp" => (MeetingSource::WhatsApp, "WhatsApp call"),
-        "com.gather.GatherV2" => (MeetingSource::Gather, "Gather call"),
-        "com.hnc.Discord" => (MeetingSource::Discord, "Discord call"),
-        _ => more_call_app(canonical_bundle)?,
-    };
+    let (source, title) = desktop_call_app(canonical_bundle)?;
     let mut candidate = candidate(source, canonical_bundle, title);
     candidate.application = Some(canonical_bundle.into());
     candidate.application_name = Some(application_name);
     Some(candidate)
 }
 
-/// The other call apps Hex knows, and the title each call gets.
-fn more_call_app(canonical_bundle: &str) -> Option<(MeetingSource, &'static str)> {
-    Some(match canonical_bundle {
-        "org.whispersystems.signal-desktop" => (MeetingSource::Signal, "Signal call"),
-        "ru.keepcoder.Telegram" => (MeetingSource::Telegram, "Telegram call"),
-        "com.tencent.xinWeChat" => (MeetingSource::WeChat, "WeChat call"),
-        "jp.naver.line.mac" => (MeetingSource::Line, "LINE call"),
-        "com.webex.meetingmanager" => (MeetingSource::Webex, "Webex meeting"),
-        "im.riot.app" => (MeetingSource::Element, "Element call"),
-        "com.apple.mobilephone" => (MeetingSource::Phone, "Phone call"),
-        _ => return None,
-    })
-}
-
-/// A website host as a site key: lowercase, without `www.`, and a Webex
-/// subdomain as `webex.com`, so one choice covers every Webex page.
-fn call_site_host(host: &str) -> String {
-    let host = site_host(host);
-    if is_webex_host(&host) {
-        "webex.com".into()
-    } else {
-        host
-    }
-}
-
-/// Whether a website host is Webex's: `webex.com` or any of its subdomains.
-fn is_webex_host(host: &str) -> bool {
-    host == "webex.com" || host.ends_with(".webex.com")
-}
-
-/// A website host as a site key: lowercase, without `www.`.
-fn site_host(host: &str) -> String {
-    host.strip_prefix("www.")
-        .unwrap_or(host)
-        .to_ascii_lowercase()
-}
-
-/// The call service a browser page on `host` belongs to, if it is a known
-/// call site.
-fn call_site_source(host: &str) -> Option<MeetingSource> {
-    let host = site_host(host);
-    if let Some((_, source)) = CALL_SITES.iter().find(|(known, _)| *known == host) {
-        return Some(*source);
-    }
-    if is_webex_host(&host) {
-        return Some(MeetingSource::Webex);
-    }
-    MORE_CALL_SITES
-        .iter()
-        .find(|(known, _, _)| *known == host)
-        .map(|(_, source, _)| *source)
+/// Labels a browser call with no page after the call service web app its
+/// browser was started as (a Teams PWA on Linux, #3872). Only the offer
+/// headline and the app label change, never the title: the browser's other
+/// windows share that process, so the hint may be wrong, and the call keeps
+/// the browser's key, answer, and 20 s wait, and never records automatically.
+fn name_after_web_app(candidate: &mut MeetingCandidate, web_app: Option<String>) {
+    candidate.web_app = web_app.filter(|name| !name.trim().is_empty());
 }
 
 /// The last page a browser showed while it held the microphone. The call's
@@ -1223,9 +653,12 @@ impl BrowserPageMemory {
 }
 
 fn is_browser_application(application_lower: &str) -> bool {
-    // Arc's and Zen's names are too short to match as a substring: `Citizen`
-    // and `Zendesk` are not browsers.
+    // Arc's, Aside's, Dia's, and Zen's names are too short or too common to
+    // match as a substring: `Citizen`, `Seaside`, `Media`, and `Zendesk` are
+    // not browsers.
     application_lower == "arc"
+        || application_lower == "aside"
+        || application_lower == "dia"
         || application_lower == "zen"
         || application_lower.starts_with("zen ")
         || [
@@ -1254,6 +687,8 @@ fn context_matches_browser(
         "org.mozilla.firefox" => lower.contains("firefox"),
         "com.microsoft.edgemac" => lower.contains("edge"),
         "company.thebrowser.Browser" => lower == "arc",
+        "at.studio.AsideBrowser" => lower == "aside",
+        "company.thebrowser.dia" => lower == "dia",
         "com.vivaldi.Vivaldi" => lower.contains("vivaldi"),
         "net.imput.helium" => lower.contains("helium"),
         "com.ardia.browser" => lower.contains("ardia"),
@@ -1276,6 +711,7 @@ fn candidate(source: MeetingSource, identity: &str, title: &str) -> MeetingCandi
         site: None,
         application_name: None,
         call: None,
+        web_app: None,
     }
 }
 
@@ -1286,15 +722,65 @@ fn opaque_key(source: MeetingSource, identity: &str) -> String {
     format!("meeting-{:016x}", hasher.finish())
 }
 
+/// The page that names the call a browser shows, from every page its windows
+/// expose: the first address that names a call, else the first address, and a
+/// title that names a call outranks another window's address. Windows makes
+/// this choice over its browsers' UI Automation pages; macOS makes the same
+/// one over its Accessibility pages.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+pub fn call_page(pages: &BrowserPages) -> (Option<Url>, Option<String>) {
+    let (url, title) = crate::dictation::browser_page::choose(
+        pages,
+        |url| web_url(url).is_some_and(|url| names_call(&url)),
+        title_names_call,
+    );
+    let title_names_call = title.as_deref().is_some_and(title_names_call);
+    let url = url
+        .as_deref()
+        .and_then(web_url)
+        .filter(|url| names_call(url) || !title_names_call);
+    (url, title)
+}
+
+/// The page that names a call, given a browser's front tab from its
+/// scripting dictionary: that tab when it names a call, else a call any of
+/// the browser's windows shows (`pages`, read only then), else that tab.
+/// Chrome's dictionary lists only normal windows, so a call in an installed
+/// web app (Google Meet's) is never its front tab (#3417).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn front_tab_or_call_page(
+    front: (Url, Option<String>),
+    pages: impl FnOnce() -> BrowserPages,
+) -> (Option<Url>, Option<String>) {
+    let names_a_call = |url: Option<&Url>, title: Option<&str>| {
+        url.is_some_and(names_call) || title.is_some_and(title_names_call)
+    };
+    if !names_a_call(Some(&front.0), front.1.as_deref()) {
+        let (url, title) = call_page(&pages());
+        if names_a_call(url.as_ref(), title.as_deref()) {
+            return (url, title);
+        }
+    }
+    (Some(front.0), front.1)
+}
+
+/// An http(s) page address.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn web_url(url: &str) -> Option<Url> {
+    Url::parse(url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+}
+
 /// Whether a page address is a call this detection knows: a Google Meet
 /// call or another known call site.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub fn names_call(url: &Url) -> bool {
-    is_google_meet_call(url) || url.host_str().and_then(call_site_source).is_some()
+    is_google_meet_call(url) || site_call(url).is_some()
 }
 
 /// Whether a browser tab's title names a call (a Google Meet call's).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub fn title_names_call(title: &str) -> bool {
     is_google_meet_call_title(title)
 }
@@ -1309,7 +795,7 @@ fn is_google_meet_call(url: &Url) -> bool {
 
 const GOOGLE_MEET_SITE: &str = "meet.google.com";
 
-const BROWSER_TITLE_SUFFIXES: &[&str] = &[
+pub(crate) const BROWSER_TITLE_SUFFIXES: &[&str] = &[
     " - Audio playing - Brave",
     " - Brave",
     " - Brave Browser",
@@ -1318,6 +804,8 @@ const BROWSER_TITLE_SUFFIXES: &[&str] = &[
     " - Microsoft Edge",
     " - Safari",
     " - Arc",
+    " - Aside",
+    " - Dia",
     " - Vivaldi",
     " - Helium",
     " - Ardia",
@@ -1401,7 +889,7 @@ fn is_google_meet_code(value: &str) -> bool {
             .all(|part| part.bytes().all(|byte| byte.is_ascii_lowercase()))
 }
 
-fn clean_title<'a>(title: &'a str, suffixes: &[&str]) -> &'a str {
+pub(crate) fn clean_title<'a>(title: &'a str, suffixes: &[&str]) -> &'a str {
     suffixes
         .iter()
         .find_map(|suffix| title.strip_suffix(suffix))
@@ -1412,9 +900,13 @@ fn clean_title<'a>(title: &'a str, suffixes: &[&str]) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meeting::window_title::normalize_window_title;
 
     fn context(application: &str, url: Option<&str>, title: &str) -> ContextSnapshot {
         ContextSnapshot {
+            mode: None,
+            transcription_model: None,
+            heard_language: None,
             application: Some(application.into()),
             browser_url: url.map(|url| Url::parse(url).unwrap()),
             window_title: Some(title.into()),
@@ -1433,6 +925,8 @@ mod tests {
         base: Instant,
         elapsed_ms: u64,
         wall_ms: i64,
+        /// The answer for calls without their own.
+        default: MeetingPolicy,
     }
 
     impl Watch {
@@ -1442,6 +936,7 @@ mod tests {
                 base: Instant::now(),
                 elapsed_ms: 0,
                 wall_ms: 0,
+                default: MeetingPolicy::Ask,
             }
         }
 
@@ -1458,10 +953,13 @@ mod tests {
             let end = self.elapsed_ms + ms;
             while self.elapsed_ms < end {
                 let now = self.base + Duration::from_millis(self.elapsed_ms);
-                if let Some(detection) =
-                    self.detector
-                        .detect_at(candidate.cloned(), choices, now, self.wall_ms)
-                {
+                if let Some(detection) = self.detector.detect_at(
+                    candidate.cloned(),
+                    choices,
+                    self.default,
+                    now,
+                    self.wall_ms,
+                ) {
                     found.push((self.elapsed_ms, detection));
                 }
                 self.elapsed_ms += step_ms;
@@ -1627,6 +1125,41 @@ mod tests {
     }
 
     #[test]
+    fn tuple_calls_are_detected_on_every_desktop() {
+        // Tuple's app on macOS plus its Sidekick, Triggers and XPC helpers,
+        // and its executable on Windows and Linux.
+        for bundle_id in [
+            "app.tuple.app",
+            "app.tuple.app.helper",
+            "app.tuple.app.helper.Renderer",
+            "app.tuple.app-Triggers",
+            "app.tuple.sidekick",
+            "app.tuple.webcam-capturer",
+            "app.tuple.window-veil",
+            "app.tuple.log",
+            "Tuple.exe",
+            "Tuple",
+            "tuple",
+            "tuple.exe",
+        ] {
+            let app = ActiveMicrophoneApplication {
+                pid: 7,
+                bundle_id: bundle_id.into(),
+                name: "Tuple".into(),
+            };
+            let call = candidate_from_microphone(&app, &ContextSnapshot::default())
+                .unwrap_or_else(|| panic!("{bundle_id} is Tuple"));
+            assert_eq!(call.source, MeetingSource::Tuple, "{bundle_id}");
+            assert_eq!(call.application.as_deref(), Some("app.tuple.app"));
+            assert_eq!(call.title, "Tuple call");
+            assert_eq!(call.required_stability(), STABLE_FOR);
+            assert_eq!(call.provider().unwrap().label, "Tuple");
+            assert_eq!(call.offer_title(), "Tuple call detected");
+        }
+        assert_eq!(known_provider_label("app.tuple.app"), Some("Tuple"));
+    }
+
+    #[test]
     fn whatsapp_calls_are_detected_after_a_voice_note_would_have_ended() {
         let mut offers = Vec::new();
         for (bundle_id, name) in [
@@ -1746,6 +1279,20 @@ mod tests {
                 MeetingSource::Phone,
                 "com.apple.mobilephone",
                 "Phone call",
+                STABLE_FOR,
+            ),
+            (
+                "app.tuple.app",
+                MeetingSource::Tuple,
+                "app.tuple.app",
+                "Tuple call",
+                STABLE_FOR,
+            ),
+            (
+                "app.tuple.sidekick",
+                MeetingSource::Tuple,
+                "app.tuple.app",
+                "Tuple call",
                 STABLE_FOR,
             ),
         ] {
@@ -1869,7 +1416,7 @@ mod tests {
             policy: MeetingPolicy::AlwaysRecord,
         };
         assert_eq!(
-            teams.policy(std::slice::from_ref(&app)),
+            teams.policy(std::slice::from_ref(&app), MeetingPolicy::Ask),
             MeetingPolicy::AlwaysRecord
         );
         // A choice other than Ask saved for the page's own host before pages
@@ -1880,11 +1427,11 @@ mod tests {
             policy: MeetingPolicy::NeverOffer,
         };
         assert_eq!(
-            teams.policy(std::slice::from_ref(&web)),
+            teams.policy(std::slice::from_ref(&web), MeetingPolicy::Ask),
             MeetingPolicy::NeverOffer
         );
         assert_eq!(
-            teams.policy(&[app.clone(), web]),
+            teams.policy(&[app.clone(), web], MeetingPolicy::Ask),
             MeetingPolicy::NeverOffer,
             "the page's own saved choice wins"
         );
@@ -1895,7 +1442,10 @@ mod tests {
             label: "Teams (web)".into(),
             policy: MeetingPolicy::Ask,
         };
-        assert_eq!(teams.policy(&[app, asked_web]), MeetingPolicy::AlwaysRecord);
+        assert_eq!(
+            teams.policy(&[app, asked_web], MeetingPolicy::Ask),
+            MeetingPolicy::AlwaysRecord
+        );
 
         let facetime = candidate_from_microphone(
             &brave(),
@@ -1951,7 +1501,7 @@ mod tests {
             assert_eq!(provider.key, "com.microsoft.teams2", "{url}");
             assert_eq!(provider.label, "Microsoft Teams", "{url}");
             assert_eq!(
-                call.policy(std::slice::from_ref(&always)),
+                call.policy(std::slice::from_ref(&always), MeetingPolicy::Ask),
                 MeetingPolicy::AlwaysRecord,
                 "{url} follows the Teams app's choice"
             );
@@ -2022,8 +1572,13 @@ mod tests {
         let first = watch.detector.open_offer().unwrap();
         watch.detector.offer_timed_out(first);
         assert!(watch.run(Some(&meet), &[], 10_000).is_empty());
+        // A microphone that drops a check or two (a device switch, a
+        // Bluetooth link settling) is the same call: not offered again (#3873).
+        assert!(watch.run(None, &[], 2_000).is_empty());
+        assert!(watch.run(Some(&meet), &[], 10_000).is_empty());
+        assert_eq!(watch.detector.open_offer(), None);
         // Joining releases and retakes the microphone: offered again.
-        assert!(watch.run(None, &[], 500).is_empty());
+        assert!(watch.run(None, &[], 3_500).is_empty());
         assert_eq!(
             watch.stable(&meet, &[]),
             Some(Detection::Offer(meet.clone()))
@@ -2033,7 +1588,7 @@ mod tests {
         // cannot shorten this offer's snooze.
         assert_ne!(watch.detector.open_offer(), Some(first));
         watch.detector.offer_timed_out(first);
-        assert!(watch.run(None, &[], 500).is_empty());
+        assert!(watch.run(None, &[], 3_500).is_empty());
         assert!(watch.run(Some(&meet), &[], 10_000).is_empty());
     }
 
@@ -2074,6 +1629,26 @@ mod tests {
         assert!(!presence.observe_at(false, at(5_500)));
         assert!(!presence.observe_at(false, at(8_000)));
         assert!(presence.observe_at(false, at(8_500)));
+    }
+
+    #[test]
+    fn a_gap_between_observations_never_restarts_a_call_ended_absence() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let mut presence = CallPresence::default();
+        // The call leaves and the Mac locks a moment later, and the
+        // controller's next pass comes 20 s on: the call still ended.
+        assert!(!presence.observe_at(false, at(0)));
+        assert!(presence.observe_at(false, at(20)));
+        // Once per absence, however long it runs.
+        assert!(!presence.observe_at(false, at(21)));
+        assert!(!presence.observe_at(false, at(60)));
+        // Back on the microphone: the next absence asks again on its own
+        // clock.
+        assert!(!presence.observe_at(true, at(61)));
+        assert!(!presence.observe_at(false, at(62)));
+        assert!(!presence.observe_at(false, at(64)));
+        assert!(presence.observe_at(false, at(65)));
     }
 
     #[test]
@@ -2189,6 +1764,24 @@ mod tests {
         .unwrap();
         assert_eq!(helium.title, "Weekly Architecture");
         assert!(helium.named);
+
+        let aside = candidate_from_context(&context(
+            "Aside",
+            Some("https://meet.google.com/abc-defg-hij"),
+            "Meet – Weekly Architecture - Aside",
+        ))
+        .unwrap();
+        assert_eq!(aside.title, "Weekly Architecture");
+        assert!(aside.named);
+
+        let dia = candidate_from_context(&context(
+            "Dia",
+            Some("https://meet.google.com/abc-defg-hij"),
+            "Meet – Weekly Architecture - Dia",
+        ))
+        .unwrap();
+        assert_eq!(dia.title, "Weekly Architecture");
+        assert!(dia.named);
     }
 
     #[test]
@@ -2255,6 +1848,163 @@ mod tests {
         )
         .unwrap();
         assert!(watch.run(Some(&other), &[], 25_000).is_empty());
+    }
+
+    #[test]
+    fn a_windows_chrome_on_a_meet_page_is_a_meet_call() {
+        let chrome = ActiveMicrophoneApplication {
+            pid: 1234,
+            bundle_id: "chrome.exe".into(),
+            name: "chrome".into(),
+        };
+        let call = candidate_from_microphone(
+            &chrome,
+            &context(
+                "Google Chrome",
+                Some("https://meet.google.com/abc-defg-hij"),
+                "Meet - Design sync - Google Chrome",
+            ),
+        )
+        .unwrap();
+        assert_eq!(call.source, MeetingSource::GoogleMeet);
+        assert_eq!(call.site.as_deref(), Some("meet.google.com"));
+        assert_eq!(call.recording_start().app.as_deref(), Some("Google Meet"));
+    }
+
+    #[test]
+    fn a_windows_edge_on_a_meet_title_without_its_address_is_a_meet_call() {
+        let edge = ActiveMicrophoneApplication {
+            pid: 1234,
+            bundle_id: "msedge.exe".into(),
+            name: "msedge".into(),
+        };
+        let title = normalize_window_title(
+            "Meet - abc-defg-hij and 2 more pages - Personal - Microsoft\u{200b} Edge",
+        );
+        let call =
+            candidate_from_microphone(&edge, &context("Microsoft Edge", None, &title)).unwrap();
+        assert_eq!(call.source, MeetingSource::GoogleMeet);
+        assert_eq!(call.site.as_deref(), Some("meet.google.com"));
+        assert_eq!(call.call.as_deref(), Some("abc-defg-hij"));
+    }
+
+    #[test]
+    fn windows_window_titles_lose_the_browser_profile_and_other_tabs() {
+        let edge = normalize_window_title(
+            "Meet - abc-defg-hij and 2 more pages - Personal - Microsoft\u{200b} Edge",
+        );
+        assert_eq!(edge, "Meet - abc-defg-hij");
+        assert_eq!(
+            google_meet_title_code(&edge).as_deref(),
+            Some("abc-defg-hij")
+        );
+        assert!(is_google_meet_call_title(&edge));
+
+        let chrome = normalize_window_title("Meet - abc-defg-hij - Google Chrome");
+        assert_eq!(chrome, "Meet - abc-defg-hij");
+        assert_eq!(
+            google_meet_title_code(&chrome).as_deref(),
+            Some("abc-defg-hij")
+        );
+        let chrome_profile =
+            normalize_window_title("Meet - abc-defg-hij - Google Chrome - Personal");
+        assert_eq!(chrome_profile, "Meet - abc-defg-hij");
+        assert_eq!(
+            google_meet_title_code(&chrome_profile).as_deref(),
+            Some("abc-defg-hij")
+        );
+
+        // A named meeting keeps its name, with or without a profile segment,
+        // and without the count of the window's other tabs.
+        let named = normalize_window_title(
+            "Meet - Design sync and 2 more pages - Personal - Microsoft\u{200b} Edge",
+        );
+        assert_eq!(named, "Meet - Design sync");
+        assert_eq!(clean_google_meet_title(&named), "Design sync");
+        assert_eq!(google_meet_title_code(&named), None);
+        let single_profile = normalize_window_title("Meet - Design sync - Microsoft Edge");
+        assert_eq!(single_profile, "Meet - Design sync");
+        assert_eq!(clean_google_meet_title(&single_profile), "Design sync");
+    }
+
+    #[test]
+    fn a_call_s_address_is_chosen_before_another_window_s_page() {
+        let mut pages = BrowserPages::default();
+        pages.push_title(Some("Inbox - Google Chrome".into()));
+        pages.push_title(Some("Meet - abc-defg-hij - Google Chrome".into()));
+        pages.push_url(Some("https://mail.google.com/mail/u/0/".into()));
+        pages.push_url(Some("https://meet.google.com/abc-defg-hij".into()));
+        let (url, title) = call_page(&pages);
+        assert_eq!(
+            url.as_ref().map(Url::as_str),
+            Some("https://meet.google.com/abc-defg-hij")
+        );
+        assert_eq!(
+            title.as_deref(),
+            Some("Meet - abc-defg-hij - Google Chrome")
+        );
+    }
+
+    #[test]
+    fn a_call_s_title_drops_another_window_s_address() {
+        let mut pages = BrowserPages::default();
+        pages.push_title(Some("Meet - Design sync - Google Chrome".into()));
+        pages.push_url(Some("https://mail.google.com/".into()));
+        let (url, title) = call_page(&pages);
+        assert_eq!(url, None);
+        assert_eq!(title.as_deref(), Some("Meet - Design sync - Google Chrome"));
+    }
+
+    #[test]
+    fn a_browser_with_no_call_page_keeps_its_first_page() {
+        let mut pages = BrowserPages::default();
+        pages.push_title(Some("Docs".into()));
+        pages.push_url(Some("https://docs.example.com/".into()));
+        let (url, title) = call_page(&pages);
+        assert_eq!(
+            url.as_ref().map(Url::as_str),
+            Some("https://docs.example.com/")
+        );
+        assert_eq!(title.as_deref(), Some("Docs"));
+        assert_eq!(call_page(&BrowserPages::default()), (None, None));
+    }
+
+    #[test]
+    fn a_web_app_s_call_outranks_the_browser_s_front_tab() {
+        let front = || {
+            (
+                Url::parse("https://news.example.com/").unwrap(),
+                Some("News".to_string()),
+            )
+        };
+        let mut pages = BrowserPages::default();
+        pages.push_title(Some("News".into()));
+        pages.push_url(Some("https://news.example.com/".into()));
+        pages.push_title(Some("Meet - Design sync".into()));
+        let (url, title) = front_tab_or_call_page(front(), || pages.clone());
+        assert_eq!(url, None);
+        assert_eq!(title.as_deref(), Some("Meet - Design sync"));
+
+        // Without a call elsewhere, the front tab stands.
+        let (url, title) = front_tab_or_call_page(front(), BrowserPages::default);
+        assert_eq!(
+            url.as_ref().map(Url::as_str),
+            Some("https://news.example.com/")
+        );
+        assert_eq!(title.as_deref(), Some("News"));
+    }
+
+    #[test]
+    fn a_front_tab_that_names_a_call_reads_no_other_window() {
+        let front = (
+            Url::parse("https://meet.google.com/abc-defg-hij").unwrap(),
+            Some("Meet - abc-defg-hij".to_string()),
+        );
+        let (url, _) = front_tab_or_call_page(front, || panic!("other windows were read"));
+        assert_eq!(
+            url.as_ref().map(Url::as_str),
+            Some("https://meet.google.com/abc-defg-hij")
+        );
     }
 
     fn meet_in_brave(url: &str, title: &str) -> MeetingCandidate {
@@ -2688,7 +2438,7 @@ mod tests {
         assert_eq!(call.source, MeetingSource::BrowserCall);
         assert_eq!(call.application.as_deref(), Some("com.vivaldi.Vivaldi"));
         assert_eq!(call.application_name.as_deref(), Some("Vivaldi"));
-        assert_eq!(call.offer_title(), "Call in Vivaldi");
+        assert_eq!(call.offer_title(), "Vivaldi call detected");
         assert_eq!(call.required_stability(), BROWSER_STABLE_FOR);
     }
 
@@ -2720,7 +2470,7 @@ mod tests {
         // browser.
         let other = candidate_from_microphone(&helium_helper, &ContextSnapshot::default()).unwrap();
         assert_eq!(other.source, MeetingSource::BrowserCall);
-        assert_eq!(other.offer_title(), "Call in Helium");
+        assert_eq!(other.offer_title(), "Helium call detected");
     }
 
     #[test]
@@ -2752,7 +2502,7 @@ mod tests {
         // browser.
         let other = candidate_from_microphone(&ardia_helper, &ContextSnapshot::default()).unwrap();
         assert_eq!(other.source, MeetingSource::BrowserCall);
-        assert_eq!(other.offer_title(), "Call in Ardia");
+        assert_eq!(other.offer_title(), "Ardia call detected");
     }
 
     #[test]
@@ -2784,7 +2534,7 @@ mod tests {
         // browser.
         let other = candidate_from_microphone(&zen_helper, &ContextSnapshot::default()).unwrap();
         assert_eq!(other.source, MeetingSource::BrowserCall);
-        assert_eq!(other.offer_title(), "Call in Zen");
+        assert_eq!(other.offer_title(), "Zen call detected");
 
         // On Linux the microphone's process names Zen by its binary: `zen` for
         // the Flatpak and the tarball launcher, `zen-bin` for the tarball's own
@@ -2800,7 +2550,7 @@ mod tests {
             assert_eq!(call.source, MeetingSource::BrowserCall, "{binary}");
             assert_eq!(call.application.as_deref(), Some("app.zen-browser.zen"));
             assert_eq!(call.application_name.as_deref(), Some("Zen"));
-            assert_eq!(call.offer_title(), "Call in Zen");
+            assert_eq!(call.offer_title(), "Zen call detected");
         }
     }
 
@@ -2845,11 +2595,11 @@ mod tests {
         );
         let site = candidate_from_microphone(&brave(), &problems).unwrap();
         assert_eq!(site.source, MeetingSource::BrowserCall);
-        assert_eq!(site.offer_title(), "Call on example.com");
+        assert_eq!(site.offer_title(), "example.com call detected");
         assert_eq!(site.recording_start().app.as_deref(), Some("example.com"));
 
         let unknown = candidate_from_microphone(&brave(), &ContextSnapshot::default()).unwrap();
-        assert_eq!(unknown.offer_title(), "Call in Brave Browser");
+        assert_eq!(unknown.offer_title(), "Brave Browser call detected");
 
         let meet = candidate_from_microphone(
             &brave(),
@@ -2874,6 +2624,48 @@ mod tests {
         );
     }
 
+    /// A Chrome process started as the Teams web app also runs every Chrome
+    /// window opened later, so a call it holds may be a Meet tab: the web
+    /// app only labels the call, which stays Chrome's and keeps no title of
+    /// its own (#3872).
+    #[test]
+    fn a_web_app_labels_a_browser_call_but_never_makes_it_the_service_s() {
+        let mut call = candidate_from_microphone(&brave(), &ContextSnapshot::default()).unwrap();
+        name_after_web_app(&mut call, Some("Microsoft Teams".into()));
+        assert_eq!(call.offer_title(), "Microsoft Teams call detected");
+        let start = call.recording_start();
+        assert_eq!(
+            start.title, None,
+            "a calendar or notes title may still name it"
+        );
+        assert_eq!(start.title_source, crate::meeting::TitleSource::Call);
+        assert!(!call.named);
+        assert_eq!(start.app.as_deref(), Some("Microsoft Teams"));
+        assert_eq!(call.source, MeetingSource::BrowserCall);
+        let provider = call.provider().unwrap();
+        assert_eq!(
+            (provider.key.as_str(), provider.label.as_str()),
+            ("com.brave.Browser", "Brave Browser"),
+            "the browser's answer, not Teams'"
+        );
+        assert!(!call.can_always_record());
+        assert_eq!(call.required_stability(), BROWSER_STABLE_FOR);
+        let always_teams = [choice("com.microsoft.teams2", MeetingPolicy::AlwaysRecord)];
+        assert_eq!(
+            call.policy(&always_teams, MeetingPolicy::Ask),
+            MeetingPolicy::Ask
+        );
+
+        let mut unnamed = candidate_from_microphone(&brave(), &ContextSnapshot::default()).unwrap();
+        name_after_web_app(&mut unnamed, None);
+        assert_eq!(unnamed.web_app, None);
+        assert_eq!(unnamed.offer_title(), "Brave Browser call detected");
+        assert_eq!(
+            unnamed.recording_start().app.as_deref(),
+            Some("Brave Browser")
+        );
+    }
+
     fn choice(key: &str, policy: MeetingPolicy) -> MeetingProviderChoice {
         MeetingProviderChoice {
             key: key.into(),
@@ -2889,7 +2681,10 @@ mod tests {
         let provider = site.provider().unwrap();
         assert_eq!(provider.key, "example.com");
         assert_eq!(
-            site.policy(&[provider.choose(MeetingPolicy::NeverOffer)]),
+            site.policy(
+                &[provider.choose(MeetingPolicy::NeverOffer)],
+                MeetingPolicy::Ask
+            ),
             MeetingPolicy::NeverOffer
         );
         assert!(site.can_always_record());
@@ -2902,23 +2697,32 @@ mod tests {
         );
         assert!(!unknown.can_always_record());
         let never_site = [choice("example.com", MeetingPolicy::NeverOffer)];
-        assert_eq!(unknown.policy(&never_site), MeetingPolicy::Ask);
+        assert_eq!(
+            unknown.policy(&never_site, MeetingPolicy::Ask),
+            MeetingPolicy::Ask
+        );
         // A browser's choice covers its sites unless the site has its own.
         let never_brave = choice("com.brave.Browser", MeetingPolicy::NeverOffer);
         assert_eq!(
-            site.policy(std::slice::from_ref(&never_brave)),
+            site.policy(std::slice::from_ref(&never_brave), MeetingPolicy::Ask),
             MeetingPolicy::NeverOffer
         );
         assert_eq!(
-            site.policy(&[
-                never_brave.clone(),
-                choice("example.com", MeetingPolicy::AlwaysRecord)
-            ]),
+            site.policy(
+                &[
+                    never_brave.clone(),
+                    choice("example.com", MeetingPolicy::AlwaysRecord)
+                ],
+                MeetingPolicy::Ask
+            ),
             MeetingPolicy::AlwaysRecord
         );
         // A site set back to Ask asks, whatever its browser's choice.
         assert_eq!(
-            site.policy(&[never_brave, choice("example.com", MeetingPolicy::Ask)]),
+            site.policy(
+                &[never_brave, choice("example.com", MeetingPolicy::Ask)],
+                MeetingPolicy::Ask
+            ),
             MeetingPolicy::Ask
         );
 
@@ -3005,6 +2809,50 @@ mod tests {
         );
     }
 
+    /// The default answers calls with none of their own; a call's own answer
+    /// still wins, and a browser page Hex can't name is offered rather than
+    /// recorded, which would record every page.
+    #[test]
+    fn the_default_answers_calls_without_their_own() {
+        let slack = slack_huddle();
+        let mut watch = Watch::new();
+        watch.default = MeetingPolicy::AlwaysRecord;
+        assert_eq!(
+            watch.run(Some(&slack), &[], 2_500).pop().unwrap().1,
+            Detection::Record(slack.clone())
+        );
+
+        let mut watch = Watch::new();
+        watch.default = MeetingPolicy::AlwaysRecord;
+        let ask = [choice("com.tinyspeck.slackmacgap", MeetingPolicy::Ask)];
+        assert_eq!(
+            watch.run(Some(&slack), &ask, 2_500).pop().unwrap().1,
+            Detection::Offer(slack.clone())
+        );
+
+        let unknown = candidate_from_microphone(&brave(), &ContextSnapshot::default()).unwrap();
+        let mut watch = Watch::new();
+        watch.default = MeetingPolicy::AlwaysRecord;
+        assert_eq!(
+            watch.run(Some(&unknown), &[], 31_000).pop().unwrap().1,
+            Detection::Offer(unknown)
+        );
+
+        let mut watch = Watch::new();
+        watch.default = MeetingPolicy::NeverOffer;
+        assert!(watch.run(Some(&slack), &[], 8_000).is_empty());
+        let always = [choice(
+            "com.tinyspeck.slackmacgap",
+            MeetingPolicy::AlwaysRecord,
+        )];
+        let mut watch = Watch::new();
+        watch.default = MeetingPolicy::NeverOffer;
+        assert_eq!(
+            watch.run(Some(&slack), &always, 2_500).pop().unwrap().1,
+            Detection::Record(slack)
+        );
+    }
+
     #[test]
     fn never_offer_and_snoozed_calls_never_start() {
         let slack = slack_huddle();
@@ -3028,7 +2876,7 @@ mod tests {
         )];
         assert!(watch.run(None, &always, 20_000).is_empty());
         assert!(watch.run(Some(&slack), &always, 8_000).is_empty());
-        // Never offer, then Always record, while the call stays on the
+        // Don't offer, then Always record, while the call stays on the
         // microphone well past the snooze reset: still nothing.
         let never = [choice(
             "com.tinyspeck.slackmacgap",
@@ -3423,6 +3271,71 @@ mod tests {
     }
 
     #[test]
+    fn a_google_meet_call_in_aside_records_after_about_two_seconds() {
+        // Aside's Chromium audio service holds the microphone and reports
+        // `at.studio.AsideBrowser.helper`; the main app is
+        // `at.studio.AsideBrowser`.
+        let aside_helper = ActiveMicrophoneApplication {
+            pid: 5320,
+            bundle_id: "at.studio.AsideBrowser.helper".into(),
+            name: "Aside Helper".into(),
+        };
+        assert!(aside_helper.is_browser());
+        let meet = candidate_from_microphone(
+            &aside_helper,
+            &context(
+                "Aside",
+                Some("https://meet.google.com/abc-defg-hij"),
+                "Meet - Design sync - Aside",
+            ),
+        )
+        .unwrap();
+        assert_eq!(meet.source, MeetingSource::GoogleMeet);
+        assert_eq!(meet.application.as_deref(), Some("at.studio.AsideBrowser"));
+        assert_eq!(meet.application_name.as_deref(), Some("Aside"));
+        assert_eq!(meet.site.as_deref(), Some("meet.google.com"));
+        let always = [choice("meet.google.com", MeetingPolicy::AlwaysRecord)];
+        let mut watch = Watch::new();
+        assert!(watch.run(Some(&meet), &always, 2_000).is_empty());
+        assert_eq!(
+            watch.run(Some(&meet), &always, 500),
+            [(2_000, Detection::Record(meet))]
+        );
+    }
+
+    #[test]
+    fn a_google_meet_call_in_dia_records_after_about_two_seconds() {
+        // Dia, like Arc, is by The Browser Company but has its own bundle
+        // ID; Arc's `company.thebrowser.Browser` does not cover it.
+        let dia = ActiveMicrophoneApplication {
+            pid: 5420,
+            bundle_id: "company.thebrowser.dia".into(),
+            name: "Dia".into(),
+        };
+        assert!(dia.is_browser());
+        let meet = candidate_from_microphone(
+            &dia,
+            &context(
+                "Dia",
+                Some("https://meet.google.com/abc-defg-hij"),
+                "Meet - Design sync",
+            ),
+        )
+        .unwrap();
+        assert_eq!(meet.source, MeetingSource::GoogleMeet);
+        assert_eq!(meet.application.as_deref(), Some("company.thebrowser.dia"));
+        assert_eq!(meet.application_name.as_deref(), Some("Dia"));
+        assert_eq!(meet.site.as_deref(), Some("meet.google.com"));
+        let always = [choice("meet.google.com", MeetingPolicy::AlwaysRecord)];
+        let mut watch = Watch::new();
+        assert!(watch.run(Some(&meet), &always, 2_000).is_empty());
+        assert_eq!(
+            watch.run(Some(&meet), &always, 500),
+            [(2_000, Detection::Record(meet))]
+        );
+    }
+
+    #[test]
     fn a_google_meet_call_in_arc_without_its_address_is_known_by_its_title() {
         let arc_helper = ActiveMicrophoneApplication {
             pid: 5120,
@@ -3469,5 +3382,88 @@ mod tests {
         watch.leave();
         watch.wall_ms = 30;
         assert_eq!(watch.stable(&slack, &[]), Some(Detection::Offer(slack)));
+    }
+
+    #[test]
+    fn late_offer_timeout_cannot_overwrite_a_stopped_call_snooze() {
+        let slack = slack_huddle();
+        let mut watch = Watch::new();
+        assert_eq!(
+            watch.stable(&slack, &[]),
+            Some(Detection::Offer(slack.clone()))
+        );
+        let offer_id = watch.detector.open_offer().unwrap();
+        let now = watch.now();
+        watch.detector.recording_stopped_at(now);
+        assert_eq!(watch.detector.open_offer(), None);
+        assert_eq!(watch.detector.take_withdrawn_offers(), vec![offer_id]);
+
+        // A stale timeout for that offer must not replace Stopped's snooze.
+        watch.detector.offer_timed_out(offer_id);
+        assert!(watch.detector.take_withdrawn_offers().is_empty());
+        assert!(watch.run(None, &[], 2_000).is_empty());
+        assert!(watch.run(Some(&slack), &[], 5_000).is_empty());
+        // Still ends after CALL_ENDED_AFTER (3 s).
+        assert!(watch.run(None, &[], 3_500).is_empty());
+        assert_eq!(watch.stable(&slack, &[]), Some(Detection::Offer(slack)));
+    }
+
+    #[test]
+    fn replacing_an_open_offer_records_withdrawal_even_at_the_same_instant() {
+        let slack = slack_huddle();
+        let zoom = zoom();
+        let mut watch = Watch::new();
+        assert_eq!(watch.stable(&slack, &[]), Some(Detection::Offer(slack)));
+        let first = watch.detector.open_offer().unwrap();
+        assert!(watch.detector.take_withdrawn_offers().is_empty());
+
+        // Consecutive OfferIds are distinct.
+        assert_ne!(OfferId::next(), OfferId::next());
+
+        assert_eq!(watch.stable(&zoom, &[]), Some(Detection::Offer(zoom)));
+        let second = watch.detector.open_offer().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(watch.detector.take_withdrawn_offers(), vec![first]);
+    }
+
+    #[test]
+    fn switched_from_cannot_be_orphaned_across_new_switches_or_detections() {
+        let first = meet_in_brave("https://meet.google.com/abc-defg-hij", "Meet - Design sync");
+        let second = meet_in_brave("https://meet.google.com/xyz-wxyz-xyz", "Meet - Standup");
+        let zoom = zoom();
+        let mut watch = Watch::new();
+        assert!(watch.stable(&first, &[]).is_some());
+        watch.switch_to(first.call.clone(), second.clone());
+        assert!(watch.stable(&first, &[]).is_some());
+
+        // Starting another call switch replaces the unclaimed HandedOff code.
+        watch.switch_to(second.call.clone(), first.clone());
+        assert_eq!(watch.detector.take_switched_from(), None);
+
+        // Reaching stability without taking switched_from, then detecting an
+        // unrelated call, drops the stale HandedOff code rather than leaking it.
+        assert!(watch.stable(&second, &[]).is_some());
+        assert!(watch.stable(&zoom, &[]).is_some());
+        assert_eq!(watch.detector.take_switched_from(), None);
+    }
+
+    #[test]
+    fn withdraw_offer_retires_only_the_panel_while_keeping_the_snooze() {
+        let slack = slack_huddle();
+        let mut watch = Watch::new();
+        assert_eq!(
+            watch.stable(&slack, &[]),
+            Some(Detection::Offer(slack.clone()))
+        );
+        let id = watch.detector.open_offer().unwrap();
+
+        assert_eq!(watch.detector.withdraw_offer(), Some(id));
+        assert_eq!(watch.detector.open_offer(), None);
+        assert_eq!(watch.detector.take_withdrawn_offers(), vec![id]);
+        assert_eq!(watch.detector.withdraw_offer(), None);
+
+        // Call stays snoozed for the full minute after its panel closes.
+        assert!(watch.run(None, &[], 30_000).is_empty());
+        assert!(watch.run(Some(&slack), &[], 5_000).is_empty());
     }
 }

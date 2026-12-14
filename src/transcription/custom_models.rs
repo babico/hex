@@ -13,12 +13,12 @@
 //! stays saved, and the listener runs the default model until it is fixed
 //! ([`runnable`]).
 
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
@@ -27,8 +27,8 @@ use sha2::{Digest, Sha256};
 
 use super::gguf_header::{self, GgufHeader, TensorTypes};
 use super::models::{
-    GgufArtifact, ModelDefinition, ModelRuntime, TranscriptionModelId, TranscriptionSelection,
-    is_known_language, known_language, models_dir,
+    GgufArtifact, ModelDefinition, ModelRef, ModelRuntime, TranscriptionModelId,
+    TranscriptionSelection, is_known_language, known_language, models_dir,
 };
 
 const PREFIX: &str = "custom-";
@@ -36,19 +36,34 @@ const DIGITS: usize = 16;
 const MAX_NAME_CHARS: usize = 64;
 
 /// The model families Hex's runtime handles, with the names people know.
-const ARCHITECTURES: [(&str, &str); 6] = [
+const ARCHITECTURES: [(&str, &str); 8] = [
     ("parakeet", "Parakeet"),
     ("whisper", "Whisper"),
     ("qwen3_asr", "Qwen3-ASR"),
     ("cohere_asr", "Cohere Transcribe"),
+    ("cohere_v2", "Cohere Transcribe 2"),
     ("sensevoice", "SenseVoice"),
     ("gigaam", "GigaAM"),
+    ("granite_speech5_ctc", "Granite Speech"),
 ];
 
-/// Whether a family takes a language prompt: Parakeet and GigaAM heads
-/// don't (their catalog entries are the same); the other families do.
-fn takes_language_hint(architecture: &str) -> bool {
-    !matches!(architecture, "parakeet" | "gigaam")
+/// The header key a Parakeet with a language prompt (`target_lang`) carries:
+/// the locales its prompt dictionary resolves.
+const PROMPT_LOCALES: &str = "stt.parakeet.prompt.dictionary.locales";
+
+/// Whether a family takes a language prompt: Parakeet, GigaAM, and Granite
+/// Speech's CTC heads don't (their catalog entries are the same) unless the
+/// file declares a language prompt; the other families do.
+fn takes_language_hint(architecture: &str, language_prompt: bool) -> bool {
+    language_prompt || !matches!(architecture, "parakeet" | "gigaam" | "granite_speech5_ctc")
+}
+
+/// Whether an import offers Auto: the header's lang_detect decides, except
+/// that Granite Speech's CTC head transcribes whichever of its languages it
+/// hears, so it offers Auto as its catalog entry does even though the pinned
+/// file leaves lang_detect off.
+fn detects_language(architecture: &str, declared: bool) -> bool {
+    declared || architecture == "granite_speech5_ctc"
 }
 
 /// An imported model's stable ID: `custom-` and the first 16 hex digits of
@@ -120,6 +135,11 @@ struct Manifest {
     /// could run, so they read as false.
     #[serde(default)]
     k_quants: bool,
+    /// Its header declares a language prompt (a Parakeet with
+    /// `target_lang`), so the selected language reaches the model. Older
+    /// manifests read as false until the file is imported again.
+    #[serde(default)]
+    language_prompt: bool,
 }
 
 /// The receipt every model file has: the size and digest Hex checked, and
@@ -171,7 +191,7 @@ pub enum Status {
 /// show it.
 #[derive(Clone)]
 pub struct Imported {
-    pub definition: &'static ModelDefinition,
+    pub definition: ModelRef,
     pub architecture: &'static str,
     pub sha256: String,
     pub source: String,
@@ -186,7 +206,9 @@ pub struct Imported {
 struct Entry {
     id: CustomModelId,
     manifest: Manifest,
-    definition: &'static ModelDefinition,
+    /// One live definition per import. A rename, an in-place change, or a
+    /// re-import replaces it; the old one drops with its last reader.
+    definition: Arc<ModelDefinition>,
     receipt: Option<Receipt>,
 }
 
@@ -195,11 +217,9 @@ struct Registry {
     /// The folder and modification time the entries were read at.
     stamp: Option<(PathBuf, Option<SystemTime>)>,
     entries: Vec<Entry>,
-    /// Definitions built so far, by ID, name, and the file it uses: a
-    /// rename, an in-place change, or a re-import builds one, and every
-    /// other read reuses it.
-    built: HashMap<(CustomModelId, String, Option<PathBuf>), &'static ModelDefinition>,
-    placeholders: HashMap<CustomModelId, &'static ModelDefinition>,
+    /// The last id that had no import, so a saved selection from another
+    /// machine does not allocate a placeholder every frame.
+    placeholder: Option<(CustomModelId, Arc<ModelDefinition>)>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
@@ -255,10 +275,14 @@ impl Registry {
                     tracing::warn!(path = %path.display(), "ignoring an unreadable imported model manifest");
                     continue;
                 };
-                let definition = *self
-                    .built
-                    .entry((id, manifest.name.clone(), manifest.path.clone()))
-                    .or_insert_with(|| build(id, &manifest));
+                let definition = match self
+                    .entries
+                    .iter()
+                    .find(|entry| entry.id == id && entry.manifest == manifest)
+                {
+                    Some(entry) => Arc::clone(&entry.definition),
+                    None => Arc::new(build(id, &manifest)),
+                };
                 let receipt = fs::read(receipt_path(&model_file(&directory, id)))
                     .ok()
                     .and_then(|data| serde_json::from_slice::<Receipt>(&data).ok())
@@ -307,29 +331,31 @@ fn receipt_path(model: &Path) -> PathBuf {
     model.with_extension("gguf.verified.json")
 }
 
-/// A `'static` definition for `manifest`, as the catalog's are. Each is
-/// built once per ID and name, so the few bytes it keeps are bounded by the
-/// imports and renames a person makes.
-fn build(id: CustomModelId, manifest: &Manifest) -> &'static ModelDefinition {
-    let leak = |text: &str| -> &'static str { Box::leak(text.to_owned().into_boxed_str()) };
+/// An owned definition for `manifest`, as the catalog's are. The registry
+/// keeps one per import and replaces it on a rename or an in-place change, so
+/// the strings it owns drop with the last reader that held the old one.
+fn build(id: CustomModelId, manifest: &Manifest) -> ModelDefinition {
     let languages: Vec<&'static str> = manifest
         .languages
         .iter()
         .filter_map(|code| known_language(code))
         .collect();
-    let languages: &'static [&'static str] = if languages.is_empty() {
-        &["en"]
+    let languages: Cow<'static, [&'static str]> = if languages.is_empty() {
+        Cow::Borrowed(&["en"])
     } else {
-        Box::leak(languages.into_boxed_slice())
+        Cow::Owned(languages)
     };
+    // Every import is checked against ARCHITECTURES when it is added, so a
+    // manifest edited by hand is the only way here; it reads as "unknown"
+    // rather than leaking the string it declared.
     let architecture = ARCHITECTURES
         .iter()
         .find(|(name, _)| *name == manifest.architecture)
-        .map_or_else(|| leak(&manifest.architecture), |(name, _)| *name);
-    let artifact: &'static GgufArtifact = Box::leak(Box::new(GgufArtifact {
+        .map_or("unknown", |(name, _)| *name);
+    let artifact = GgufArtifact {
         // `models_dir().join` keeps an absolute path, so a found file loads
         // where it is.
-        filename: leak(&manifest.path.as_ref().map_or_else(
+        filename: Cow::Owned(manifest.path.as_ref().map_or_else(
             || format!("custom/{}.gguf", id.digits()),
             |path| path.to_string_lossy().into_owned(),
         )),
@@ -337,56 +363,63 @@ fn build(id: CustomModelId, manifest: &Manifest) -> &'static ModelDefinition {
         revision: "",
         repository: "",
         bytes: manifest.bytes,
-        sha256: leak(&manifest.sha256),
+        sha256: Cow::Owned(manifest.sha256.clone()),
         architecture,
-        variant: leak(&manifest.variant),
-    }));
-    Box::leak(Box::new(ModelDefinition {
+        variant: Cow::Owned(manifest.variant.clone()),
+    };
+    ModelDefinition {
         id: TranscriptionModelId::Custom(id),
-        name: leak(&manifest.name),
+        name: Cow::Owned(manifest.name.clone()),
         realtime: "Unknown",
         word_error_rate: None,
         streams: false,
-        runtime: ModelRuntime::Gguf(artifact),
+        runtime: ModelRuntime::Gguf(Cow::Owned(artifact)),
         languages,
-        accepts_language_hint: takes_language_hint(architecture),
-        // The header's lang_detect decides Auto. A no-hint family (Parakeet,
-        // GigaAM) hears the language itself without a hint, the way the
-        // catalog's v3-type entries do.
-        supports_language_detection: manifest.detects_language,
-    }))
+        accepts_language_hint: takes_language_hint(architecture, manifest.language_prompt),
+        // The header's lang_detect decides Auto (Granite always offers it). A
+        // no-hint family (Parakeet, GigaAM) hears the language itself without
+        // a hint, the way the catalog's v3-type entries do.
+        supports_language_detection: detects_language(architecture, manifest.detects_language),
+    }
 }
 
 /// The definition for `id`: its manifest's, or a placeholder that is never
 /// available when nothing is imported under it (a deleted import, or an ID
 /// from another machine's settings).
-pub fn definition(id: CustomModelId) -> &'static ModelDefinition {
+pub fn definition(id: CustomModelId) -> ModelRef {
     let mut registry = registry();
     if let Some(entry) = registry.entry(id) {
-        return entry.definition;
+        return ModelRef::Custom(Arc::clone(&entry.definition));
     }
-    registry.placeholders.entry(id).or_insert_with(|| {
-        build(
-            id,
-            &Manifest {
-                name: "Imported model".into(),
-                metadata_name: String::new(),
-                architecture: String::new(),
-                variant: String::new(),
-                languages: vec!["en".into()],
-                detects_language: false,
-                bytes: 0,
-                sha256: "0".repeat(64),
-                source: String::new(),
-                license: None,
-                repository: None,
-                imported_at: 0,
-                path: None,
-                origin: None,
-                k_quants: false,
-            },
-        )
-    })
+    if let Some((cached, definition)) = &registry.placeholder
+        && *cached == id
+    {
+        return ModelRef::Custom(Arc::clone(definition));
+    }
+    let definition = Arc::new(build(id, &placeholder_manifest()));
+    registry.placeholder = Some((id, Arc::clone(&definition)));
+    ModelRef::Custom(definition)
+}
+
+fn placeholder_manifest() -> Manifest {
+    Manifest {
+        name: "Imported model".into(),
+        metadata_name: String::new(),
+        architecture: String::new(),
+        variant: String::new(),
+        languages: vec!["en".into()],
+        detects_language: false,
+        bytes: 0,
+        sha256: "0".repeat(64),
+        source: String::new(),
+        license: None,
+        repository: None,
+        imported_at: 0,
+        path: None,
+        origin: None,
+        k_quants: false,
+        language_prompt: false,
+    }
 }
 
 /// Whether a found file is already in use as an import.
@@ -432,8 +465,8 @@ pub fn imported() -> Vec<Imported> {
         .entries
         .iter()
         .map(|entry| Imported {
-            definition: entry.definition,
-            architecture: match entry.definition.runtime {
+            definition: ModelRef::Custom(Arc::clone(&entry.definition)),
+            architecture: match &entry.definition.runtime {
                 ModelRuntime::Gguf(artifact) => artifact.architecture,
                 ModelRuntime::AppleSpeech => "",
             },
@@ -513,7 +546,7 @@ pub fn fallback() -> TranscriptionSelection {
     let recommended = super::models::recommended_selection(&language);
     let installed = |selection: &TranscriptionSelection| {
         let model = super::models::definition(selection.model);
-        model.available() && super::models::is_installed(model, &selection.language)
+        model.available() && super::models::is_installed(&model, &selection.language)
     };
     if installed(&recommended) {
         return recommended;
@@ -549,15 +582,33 @@ pub(crate) struct Profile {
     /// Its weights include K-quant tensors, so it runs only while Labs ›
     /// Smaller model files is on.
     pub(crate) k_quants: bool,
+    /// A Parakeet whose header declares a language prompt.
+    pub(crate) language_prompt: bool,
 }
 
 /// The tensor types this process can run: Labs › Smaller model files adds
-/// the K quants on macOS, where Metal's kernels cover them.
+/// the K quants on macOS, where Metal's kernels cover them, and on Linux and
+/// Windows while Speech engine is CPU.
 pub(crate) fn tensor_types() -> TensorTypes {
     if crate::labs::k_quant_models() {
         TensorTypes::WITH_K_QUANTS
     } else {
         TensorTypes::STANDARD
+    }
+}
+
+/// What else makes a refused K-quant import run: its lab, and on Linux and
+/// Windows the speech engine on the CPU (only that, once the lab is on).
+/// Nothing when the refusal isn't about K quants (`not_k_quants`).
+fn k_quant_hint(not_k_quants: bool, macos: bool, needs_cpu: bool) -> &'static str {
+    if not_k_quants {
+        ""
+    } else if macos {
+        ", or turn on Labs › Smaller model files"
+    } else if needs_cpu {
+        ", or set the speech engine to CPU: hex settings set transcription_device cpu"
+    } else {
+        ", or turn on Labs › Smaller model files and set the speech engine to CPU"
     }
 }
 
@@ -579,8 +630,8 @@ fn profile(header: &GgufHeader, file_name: &str, types: TensorTypes) -> Result<P
         bail!(
             "its architecture is {architecture}, so it was made for another program. Hex runs \
              only GGUF files converted with transcribe.cpp (Parakeet, Whisper, Qwen3-ASR, \
-             Cohere Transcribe, SenseVoice, or GigaAM); for a model in Hex's list, download \
-             it from the list instead"
+             Cohere Transcribe, SenseVoice, GigaAM, or Granite Speech); for a model in \
+             Hex's list, download it from the list instead"
         );
     }
     let Some(variant) = header.string("stt.variant") else {
@@ -594,9 +645,14 @@ fn profile(header: &GgufHeader, file_name: &str, types: TensorTypes) -> Result<P
     }
     let unsupported = header.unsupported_tensor_types(types);
     if !unsupported.is_empty() {
+        let k_quant_lab = k_quant_hint(
+            types.k_quants || !header.uses_k_quants(),
+            cfg!(target_os = "macos"),
+            crate::labs::k_quants_need_cpu(),
+        );
         bail!(
             "it has {} tensors; Hex runs only {} weights {}. \
-             Quantize it to Q8_0 with transcribe-quantize",
+             Quantize it to Q8_0 with transcribe-quantize{k_quant_lab}",
             unsupported.join(", "),
             types.names(),
             types.platform()
@@ -628,6 +684,11 @@ fn profile(header: &GgufHeader, file_name: &str, types: TensorTypes) -> Result<P
         license: header.string("general.license").map(str::to_owned),
         repository: header.string("general.repo_url").map(str::to_owned),
         k_quants: header.uses_k_quants(),
+        language_prompt: architecture == "parakeet"
+            && header
+                .string_arrays
+                .get(PROMPT_LOCALES)
+                .is_some_and(|locales| !locales.is_empty()),
     })
 }
 
@@ -727,19 +788,26 @@ fn copy_and_record(
         .and_then(|data| serde_json::from_slice::<Manifest>(&data).ok())
         .filter(|manifest| manifest.sha256 == sha256);
     // The same file again: an intact copy stays; a missing or changed one is
-    // replaced by this copy, keeping the import's name.
+    // replaced by this copy, keeping the import's name. Either way what the
+    // header declares is read again, so an import recorded by an older Hex
+    // picks up languages and prompts it now understands.
     if let Some(existing) = existing.clone().filter(|_| intact(&file, &sha256)) {
         fs::remove_file(partial)?;
-        if let Some(name) = name {
-            write_manifest(
-                directory,
-                id,
-                &Manifest {
-                    name: valid_name(name)?,
-                    ..existing
+        write_manifest(
+            directory,
+            id,
+            &Manifest {
+                name: match name {
+                    Some(name) => valid_name(name)?,
+                    None => existing.name.clone(),
                 },
-            )?;
-        }
+                languages: profile.languages,
+                detects_language: profile.detects_language,
+                k_quants: profile.k_quants,
+                language_prompt: profile.language_prompt,
+                ..existing
+            },
+        )?;
         return Ok(id);
     }
     crate::durable::sync_file(partial)?;
@@ -774,6 +842,7 @@ fn copy_and_record(
             path: None,
             origin: None,
             k_quants: profile.k_quants,
+            language_prompt: profile.language_prompt,
         },
     )?;
     tracing::info!(id = id.as_str(), bytes, "imported a speech model");
@@ -965,6 +1034,7 @@ fn record_in_place(
             path: Some(path.to_path_buf()),
             origin: origin.map(str::to_owned),
             k_quants: profile.k_quants,
+            language_prompt: profile.language_prompt,
         },
     )?;
     // The same file imported by copy before: the file in place replaces
@@ -1100,19 +1170,19 @@ mod tests {
         let definition = definition(id);
         assert_eq!(definition.name, "Parakeet primeLine");
         assert_eq!(definition.id, TranscriptionModelId::Custom(id));
-        assert_eq!(definition.languages, ["en", "de"]);
+        assert_eq!(definition.languages.as_ref(), ["en", "de"].as_slice());
         assert!(!definition.accepts_language_hint && !definition.streams);
         assert!(is_registered(id));
-        let ModelRuntime::Gguf(artifact) = definition.runtime else {
+        let ModelRuntime::Gguf(artifact) = &definition.runtime else {
             unreachable!("imports are GGUF files")
         };
         assert_eq!(artifact.bytes, fs::metadata(&source).unwrap().len());
         assert_eq!(
-            artifact.sha256,
+            artifact.sha256.as_ref(),
             super::super::models::sha256_hex(&source, None).unwrap()
         );
         assert!(
-            super::super::models::model_path(definition)
+            super::super::models::model_path(&definition)
                 .unwrap()
                 .is_file()
         );
@@ -1124,7 +1194,7 @@ mod tests {
         assert_eq!(super::definition(id).name, "primeLine");
         // A copy whose time moved but whose contents match repairs; one
         // that changed stays refused.
-        let copy = super::super::models::model_path(super::definition(id)).unwrap();
+        let copy = super::super::models::model_path(&super::definition(id)).unwrap();
         let receipt = receipt_path(&copy);
         let written = fs::read(&receipt).unwrap();
         fs::write(&receipt, br#"{"bytes":0,"sha256":"","modified_ns":0}"#).unwrap();
@@ -1164,6 +1234,121 @@ mod tests {
         fs::remove_dir_all(models).unwrap();
     }
 
+    /// The registry keeps one definition per import: renaming replaces it,
+    /// and the old one is freed once nothing reads it.
+    #[test]
+    fn renaming_many_times_keeps_one_entry_and_frees_earlier_definitions() {
+        let models = temporary_models_dir();
+        let source = models.join("rename-Q8_0.gguf");
+        fs::write(&source, parakeet("Renamed primeLine")).unwrap();
+        let id = import(&source, None, &AtomicBool::new(false)).unwrap();
+        // The loop keeps the last build strongly, so the check does not
+        // depend on the shared registry still holding it when another test
+        // thread refreshes it; every earlier build is kept as a weak handle
+        // and must be freed.
+        let mut earlier = Vec::new();
+        let mut current = None;
+        for index in 0..64 {
+            rename(id, &format!("Name {index}")).unwrap();
+            let build = match definition(id) {
+                ModelRef::Custom(definition) => definition,
+                ModelRef::Static(_) => unreachable!("an import gets a custom definition"),
+            };
+            if let Some(previous) = current.replace(build) {
+                earlier.push(Arc::downgrade(&previous));
+            }
+        }
+        let current = current.expect("a definition per rename");
+        assert_eq!(registry().entries.len(), 1);
+        assert_eq!(current.name, "Name 63");
+        assert_eq!(earlier.len(), 63);
+        assert!(
+            earlier.iter().all(|weak| weak.upgrade().is_none()),
+            "every earlier definition is freed once nothing reads it"
+        );
+        let weak = Arc::downgrade(&current);
+        drop(current);
+        remove(id).unwrap();
+        let _ = definition(id);
+        assert!(
+            weak.upgrade().is_none(),
+            "the removed import's definition is freed"
+        );
+        super::super::models::set_test_models_dir(None);
+        fs::remove_dir_all(models).unwrap();
+    }
+
+    /// A reader that took a snapshot keeps the name it read; the next read
+    /// sees the rename.
+    #[test]
+    fn a_held_snapshot_keeps_its_name_across_a_rename() {
+        let models = temporary_models_dir();
+        let source = models.join("snapshot-Q8_0.gguf");
+        fs::write(&source, parakeet("Snapshot primeLine")).unwrap();
+        let id = import(&source, None, &AtomicBool::new(false)).unwrap();
+        let held = definition(id);
+        assert_eq!(held.name, "Snapshot primeLine");
+        rename(id, "Renamed").unwrap();
+        assert_eq!(definition(id).name, "Renamed");
+        assert_eq!(held.name, "Snapshot primeLine");
+        remove(id).unwrap();
+        super::super::models::set_test_models_dir(None);
+        fs::remove_dir_all(models).unwrap();
+    }
+
+    /// Removing an import drops its definition once the last reader lets go;
+    /// until then the snapshot stays valid, and the id reads as the
+    /// placeholder.
+    #[test]
+    fn removing_an_import_frees_its_definition_after_the_last_reader() {
+        let models = temporary_models_dir();
+        let source = models.join("removed-Q8_0.gguf");
+        fs::write(&source, parakeet("Removed primeLine")).unwrap();
+        let id = import(&source, None, &AtomicBool::new(false)).unwrap();
+        let held = definition(id);
+        let weak = match &held {
+            ModelRef::Custom(definition) => Arc::downgrade(definition),
+            ModelRef::Static(_) => unreachable!("an import gets a custom definition"),
+        };
+        remove(id).unwrap();
+        assert!(!is_registered(id));
+        assert_eq!(held.name, "Removed primeLine");
+        let placeholder = definition(id);
+        assert_eq!(placeholder.name, "Imported model");
+        assert!(!placeholder.available());
+        drop(held);
+        assert!(
+            weak.upgrade().is_none(),
+            "the removed import's definition is freed"
+        );
+        super::super::models::set_test_models_dir(None);
+        fs::remove_dir_all(models).unwrap();
+    }
+
+    /// An in-place change rebuilds the definition for the new file, and a
+    /// snapshot taken before it keeps reading the old one.
+    #[test]
+    fn an_in_place_path_change_rebuilds_the_definition() {
+        let models = temporary_models_dir();
+        let first = models.join("in-place-first.gguf");
+        fs::write(&first, parakeet("In place primeLine")).unwrap();
+        let id = import(&first, Some("Mine"), &AtomicBool::new(false)).unwrap();
+        let before = definition(id);
+        let before_path = super::super::models::model_path(&before).unwrap();
+        let second = models.join("second.gguf");
+        fs::write(&second, parakeet("In place primeLine")).unwrap();
+        assert_eq!(add_in_place(&second, &AtomicBool::new(false)).unwrap(), id);
+        let after = definition(id);
+        assert_eq!(super::super::models::model_path(&after).unwrap(), second);
+        assert_eq!(
+            super::super::models::model_path(&before).unwrap(),
+            before_path
+        );
+        remove(id).unwrap();
+        super::super::models::set_test_models_dir(None);
+        fs::remove_dir_all(models).unwrap();
+    }
+
     #[test]
     fn a_file_added_in_place_is_recorded_by_path_copied_nowhere_and_forgetting_leaves_it() {
         let models = temporary_models_dir();
@@ -1178,7 +1363,7 @@ mod tests {
         assert_eq!(status(id), Status::Ready);
         let model = definition(id);
         assert_eq!(model.name, "Mine");
-        assert_eq!(super::super::models::model_path(model).unwrap(), source);
+        assert_eq!(super::super::models::model_path(&model).unwrap(), source);
         let added = imported()
             .into_iter()
             .find(|import| import.definition.id == TranscriptionModelId::Custom(id))
@@ -1228,7 +1413,7 @@ mod tests {
             invalidate();
             assert_eq!(status(id), Status::Ready);
             let model = definition(id);
-            assert_eq!(super::super::models::model_path(model).unwrap(), copy);
+            assert_eq!(super::super::models::model_path(&model).unwrap(), copy);
             assert_eq!(model.name, "Mine");
         }
         super::super::models::set_test_models_dir(None);
@@ -1258,7 +1443,7 @@ mod tests {
         invalidate();
         assert_eq!(status(id), Status::Ready);
         assert_eq!(
-            super::super::models::model_path(definition(id)).unwrap(),
+            super::super::models::model_path(&definition(id)).unwrap(),
             chosen
         );
         super::super::models::set_test_models_dir(None);
@@ -1419,6 +1604,21 @@ mod tests {
         let profile = profile(&header, "file", TensorTypes::STANDARD).unwrap();
         assert_eq!(profile.architecture, "gigaam");
         assert_eq!(family(&profile.architecture), "GigaAM");
+        let cohere2_header = gguf_header::tests::read_header(gguf(
+            &[
+                ("general.architecture", "cohere_v2"),
+                ("general.name", "Cohere Transcribe 2.0"),
+                ("stt.variant", "cohere-transcribe-2.0"),
+            ],
+            &[("general.languages", &["en", "fr"])],
+            &[("stt.capability.lang_detect", true)],
+            &[("a", 0, 8), ("b", 8, 64)],
+        ));
+        let cohere2 = super::profile(&cohere2_header, "file", TensorTypes::STANDARD).unwrap();
+        assert_eq!(cohere2.architecture, "cohere_v2");
+        assert_eq!(family(&cohere2.architecture), "Cohere Transcribe 2");
+        assert!(cohere2.detects_language);
+        assert!(takes_language_hint(&cohere2.architecture, false));
         let manifest = Manifest {
             name: profile.name.clone(),
             metadata_name: profile.name,
@@ -1435,6 +1635,7 @@ mod tests {
             path: None,
             origin: None,
             k_quants: false,
+            language_prompt: false,
         };
         let definition = build(CustomModelId::from_sha256(&manifest.sha256), &manifest);
         assert!(!definition.accepts_language_hint);
@@ -1442,8 +1643,9 @@ mod tests {
             definition.supports_language_detection,
             "a no-hint import whose header detects the language offers Auto"
         );
-        assert!(takes_language_hint("whisper"));
-        assert!(!takes_language_hint("parakeet"));
+        assert!(takes_language_hint("whisper", false));
+        assert!(!takes_language_hint("parakeet", false));
+        assert!(takes_language_hint("parakeet", true));
         // A hint-taking family still needs the header's detection.
         let whisper = build(
             CustomModelId::from_sha256(&manifest.sha256),
@@ -1457,6 +1659,125 @@ mod tests {
         );
         assert!(whisper.accepts_language_hint);
         assert!(!whisper.supports_language_detection);
+    }
+
+    #[test]
+    fn every_catalog_family_can_be_imported_from_its_file() {
+        // Someone whose in-app download fails can add the catalog's own file
+        // instead (#3859), so no catalog family is refused as foreign.
+        for model in super::super::models::MODELS {
+            if let ModelRuntime::Gguf(artifact) = &model.runtime {
+                let known = ARCHITECTURES
+                    .iter()
+                    .any(|(name, _)| *name == artifact.architecture);
+                assert!(known, "{} can't be imported", artifact.architecture);
+                // A Parakeet takes one only when its header declares a prompt.
+                if artifact.architecture != "parakeet" {
+                    assert_eq!(
+                        takes_language_hint(artifact.architecture, false),
+                        model.accepts_language_hint,
+                        "{}: an import takes a hint as its catalog entry does",
+                        model.name
+                    );
+                }
+            }
+        }
+        let header = gguf_header::tests::read_header(gguf(
+            &[
+                ("general.architecture", "granite_speech5_ctc"),
+                ("general.name", "Granite Speech 5.0"),
+                ("stt.variant", "granite-speech-5.0-470m-turboctc"),
+            ],
+            &[("general.languages", &["en", "fr", "ja"])],
+            &[],
+            &[("a", 8, 64)],
+        ));
+        let granite = profile(&header, "file", TensorTypes::STANDARD).unwrap();
+        assert_eq!(family(&granite.architecture), "Granite Speech");
+        assert!(
+            !granite.detects_language,
+            "the pinned file leaves lang_detect off"
+        );
+        let manifest = Manifest {
+            name: granite.name.clone(),
+            metadata_name: granite.name,
+            architecture: granite.architecture,
+            variant: granite.variant,
+            languages: granite.languages,
+            detects_language: granite.detects_language,
+            bytes: 1,
+            sha256: "3c".repeat(32),
+            source: "file".into(),
+            license: None,
+            repository: None,
+            imported_at: 0,
+            path: None,
+            origin: None,
+            k_quants: false,
+            language_prompt: false,
+        };
+        let definition = build(CustomModelId::from_sha256(&manifest.sha256), &manifest);
+        assert!(!definition.accepts_language_hint);
+        assert!(
+            definition.supports_language(super::super::models::AUTO_LANGUAGE),
+            "an imported Granite offers Auto as its catalog entry does"
+        );
+    }
+
+    #[test]
+    fn a_parakeet_with_a_language_prompt_lists_bokmal_and_takes_the_selected_language() {
+        let header = gguf_header::tests::read_header(gguf(
+            &[
+                ("general.architecture", "parakeet"),
+                ("general.name", "Norwegian Parakeet"),
+                ("stt.variant", "parakeet-tdt-0.6b-v3"),
+                ("stt.parakeet.prompt.field", "target_lang"),
+            ],
+            &[
+                ("general.languages", &["nb", "nn"]),
+                (PROMPT_LOCALES, &["nb", "nn"]),
+            ],
+            &[],
+            &[("a", 8, 64)],
+        ));
+        let profile = profile(&header, "file", TensorTypes::STANDARD).unwrap();
+        assert_eq!(profile.languages, ["nb", "nn"]);
+        assert!(profile.language_prompt);
+        let manifest = Manifest {
+            name: profile.name.clone(),
+            metadata_name: profile.name,
+            architecture: profile.architecture,
+            variant: profile.variant,
+            languages: profile.languages,
+            detects_language: profile.detects_language,
+            bytes: 1,
+            sha256: "2b".repeat(32),
+            source: "file".into(),
+            license: None,
+            repository: None,
+            imported_at: 0,
+            path: None,
+            origin: None,
+            k_quants: false,
+            language_prompt: profile.language_prompt,
+        };
+        let definition = build(CustomModelId::from_sha256(&manifest.sha256), &manifest);
+        assert_eq!(definition.language_choices(), ["nb", "nn"]);
+        assert_eq!(
+            super::super::models::language_name("nb"),
+            "Norwegian Bokmål"
+        );
+        assert_eq!(definition.runtime_language_hint("nn"), Some("nn"));
+        assert_eq!(definition.runtime_language_hint("nb"), Some("nb"));
+        // A plain Parakeet still hears the language itself.
+        let plain = build(
+            CustomModelId::from_sha256(&manifest.sha256),
+            &Manifest {
+                language_prompt: false,
+                ..manifest
+            },
+        );
+        assert_eq!(plain.runtime_language_hint("nn"), None);
     }
 
     #[test]
@@ -1519,7 +1840,10 @@ mod tests {
         let refused = reason(quantized.clone(), TensorTypes::STANDARD);
         assert!(refused.contains("Q4_K (1) tensors"), "{refused}");
         assert!(
-            refused.contains("Hex runs only F32, F16, and Q8_0 weights on Metal and Vulkan"),
+            refused.contains(&format!(
+                "Hex runs only F32, F16, and Q8_0 weights {}",
+                TensorTypes::STANDARD.platform()
+            )),
             "{refused}"
         );
         // Labs › Smaller model files runs the K quants, so the same header
@@ -1596,8 +1920,8 @@ mod tests {
         // selection gate names LabsOff, as for Parakeet Ultra: the saved
         // choice stays saved and the listener runs the fallback.
         let model = definition(id);
-        assert!(!model.available_where(false));
-        assert!(model.available_where(true));
+        assert!(!model.available_where(false, false));
+        assert!(model.available_where(true, false));
         let saved = TranscriptionSelection {
             model: TranscriptionModelId::Custom(id),
             language: "en".into(),
@@ -1624,12 +1948,32 @@ mod tests {
             import_with_types(&plain, None, &AtomicBool::new(false), TensorTypes::STANDARD)
                 .unwrap();
         assert!(!uses_k_quants(plain_id));
-        assert!(definition(plain_id).available_where(false));
-        assert!(definition(plain_id).available_where(true));
+        assert!(definition(plain_id).available_where(false, false));
+        assert!(definition(plain_id).available_where(true, false));
         remove(plain_id).unwrap();
         remove(id).unwrap();
         assert!(!is_registered(id));
         super::super::models::set_test_models_dir(None);
         fs::remove_dir_all(models).unwrap();
+    }
+
+    /// On Linux and Windows a refused K-quant import names only what is
+    /// still missing: the lab and the CPU engine, or just the engine once
+    /// the lab is on (#3590).
+    #[test]
+    fn a_k_quant_refusal_names_only_what_is_missing() {
+        assert_eq!(k_quant_hint(true, false, true), "");
+        assert_eq!(
+            k_quant_hint(false, true, false),
+            ", or turn on Labs › Smaller model files"
+        );
+        let both = k_quant_hint(false, false, false);
+        assert!(
+            both.contains("Labs › Smaller model files") && both.contains("CPU"),
+            "{both}"
+        );
+        let engine = k_quant_hint(false, false, true);
+        assert!(!engine.contains("Labs"), "{engine}");
+        assert!(engine.contains("set the speech engine to CPU"), "{engine}");
     }
 }

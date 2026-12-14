@@ -3,7 +3,8 @@
 //! (Windows: WinINet's per-user settings, a PAC file or WPAD, then WinHTTP's
 //! machine proxy; macOS: the network's proxy settings). Linux has only the
 //! environment variables. Answers are kept for a minute per scheme and host,
-//! since WPAD can take seconds.
+//! since WPAD can take seconds. Old answers are evicted, and at most 256
+//! hosts are kept even when transformations contact new hosts continuously.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -15,6 +16,7 @@ mod macos;
 mod windows;
 
 const KEEP: Duration = Duration::from_secs(60);
+const MAX_ANSWERS: usize = 256;
 
 /// Each scheme and host's proxy, and when it was looked up.
 type Answers = HashMap<String, (Instant, Option<String>)>;
@@ -35,14 +37,30 @@ pub fn proxy_for(url: &str) -> Option<ureq::Proxy> {
     let proxy = match cached {
         Some(proxy) => proxy,
         None => {
-            let proxy = resolve(&parsed, &host);
-            if let Some(proxy) = &proxy {
-                tracing::info!(host, proxy = %redact(proxy), "using a proxy");
+            let (source, proxy) = resolve(&parsed, &host);
+            match &proxy {
+                Some(proxy) => {
+                    tracing::info!(
+                        host,
+                        proxy = %redact(proxy),
+                        source = source.as_str(),
+                        "using a proxy"
+                    );
+                }
+                // Only a setting's answer is worth a line: with no proxy
+                // settings at all, hosts stay out of the log (a transform's
+                // `fetch` goes through here too).
+                None if source != Source::NoSettings => {
+                    tracing::info!(host, source = source.as_str(), "connecting without a proxy");
+                }
+                None => {}
             }
-            ANSWERS
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert(key, (Instant::now(), proxy.clone()));
+            remember(
+                &mut ANSWERS.lock().unwrap_or_else(|error| error.into_inner()),
+                key,
+                proxy.clone(),
+                Instant::now(),
+            );
             proxy
         }
     };
@@ -56,39 +74,111 @@ pub fn proxy_for(url: &str) -> Option<ureq::Proxy> {
     }
 }
 
-fn resolve(url: &url::Url, host: &str) -> Option<String> {
+fn remember(answers: &mut Answers, key: String, proxy: Option<String>, now: Instant) {
+    answers.retain(|_, (at, _)| now.saturating_duration_since(*at) < KEEP);
+    if answers.len() >= MAX_ANSWERS && !answers.contains_key(&key) {
+        let oldest = answers
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            answers.remove(&oldest);
+        }
+    }
+    answers.insert(key, (now, proxy));
+}
+
+/// Where a proxy answer came from, named in logs so a failed download on a
+/// managed network shows which setting Hex followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    /// `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY`.
+    Environment,
+    /// An environment proxy is set, but `NO_PROXY` exempts the host.
+    NoProxy,
+    /// The signed-in Windows user's PAC file or WPAD.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    WindowsPac,
+    /// The signed-in Windows user's manual proxy (or its bypass list).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    WindowsUser,
+    /// The machine-wide WinHTTP proxy.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    WindowsMachine,
+    /// macOS' network proxy settings.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    MacosSystem,
+    /// No proxy setting applies.
+    NoSettings,
+}
+
+impl Source {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Source::Environment => "environment",
+            Source::NoProxy => "environment, exempted by NO_PROXY",
+            Source::WindowsPac => "Windows user PAC or WPAD",
+            Source::WindowsUser => "Windows user settings",
+            Source::WindowsMachine => "Windows machine WinHTTP proxy",
+            Source::MacosSystem => "macOS network settings",
+            Source::NoSettings => "no proxy settings",
+        }
+    }
+}
+
+fn resolve(url: &url::Url, host: &str) -> (Source, Option<String>) {
     let environment = |name: &str| {
         std::env::var(name)
             .ok()
             .or_else(|| std::env::var(name.to_lowercase()).ok())
-            .filter(|value| !value.trim().is_empty())
     };
-    let from_environment = if url.scheme() == "https" {
+    match from_environment(url, host, environment) {
+        Some(answer) => answer,
+        None => {
+            let (source, proxy) = system(url.as_str(), host);
+            (source, proxy.map(|proxy| with_scheme(&proxy)))
+        }
+    }
+}
+
+/// The environment's answer for `url`, read through `variable` (an upper case
+/// name; callers also try lower case), or `None` when no proxy variable is set.
+fn from_environment(
+    url: &url::Url,
+    host: &str,
+    variable: impl Fn(&str) -> Option<String>,
+) -> Option<(Source, Option<String>)> {
+    let environment = |name: &str| variable(name).filter(|value| !value.trim().is_empty());
+    let proxy = if url.scheme() == "https" {
         environment("HTTPS_PROXY")
     } else {
         environment("HTTP_PROXY")
     }
-    .or_else(|| environment("ALL_PROXY"));
-    if let Some(proxy) = from_environment {
-        let bypassed = environment("NO_PROXY").is_some_and(|list| no_proxy_matches(&list, host));
-        return (!bypassed).then(|| with_scheme(&proxy));
-    }
-    system(url.as_str(), host).map(|proxy| with_scheme(&proxy))
+    .or_else(|| environment("ALL_PROXY"))?;
+    let bypassed = environment("NO_PROXY").is_some_and(|list| no_proxy_matches(&list, host));
+    Some(if bypassed {
+        (Source::NoProxy, None)
+    } else {
+        (Source::Environment, Some(with_scheme(&proxy)))
+    })
 }
 
 #[cfg(windows)]
-fn system(url: &str, host: &str) -> Option<String> {
+fn system(url: &str, host: &str) -> (Source, Option<String>) {
     windows::proxy(url, host)
 }
 
 #[cfg(target_os = "macos")]
-fn system(url: &str, _host: &str) -> Option<String> {
-    macos::proxy(url)
+fn system(url: &str, _host: &str) -> (Source, Option<String>) {
+    match macos::proxy(url) {
+        Some(proxy) => (Source::MacosSystem, Some(proxy)),
+        None => (Source::NoSettings, None),
+    }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn system(_url: &str, _host: &str) -> Option<String> {
-    None
+fn system(_url: &str, _host: &str) -> (Source, Option<String>) {
+    (Source::NoSettings, None)
 }
 
 /// `proxy` as a URL: a bare `host:port`, as system settings write it, is an
@@ -229,6 +319,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn proxy_answers_stay_bounded_across_new_hosts() {
+        let mut answers = Answers::new();
+        let now = Instant::now();
+        for cycle in 0..10_000 {
+            remember(
+                &mut answers,
+                format!("https://{cycle}.example.com"),
+                None,
+                now,
+            );
+        }
+        eprintln!(
+            "retained proxy answers after 10000 new hosts: {}",
+            answers.len()
+        );
+        assert!(answers.len() <= 256);
+    }
+
+    #[test]
+    fn proxy_answers_remove_expired_hosts_when_another_host_is_used() {
+        let mut answers = Answers::new();
+        let now = Instant::now();
+        remember(&mut answers, "https://old.example.com".into(), None, now);
+        remember(
+            &mut answers,
+            "https://new.example.com".into(),
+            None,
+            now + KEEP,
+        );
+        assert_eq!(answers.len(), 1);
+        assert!(answers.contains_key("https://new.example.com"));
+    }
+
+    #[test]
+    fn proxy_answers_replace_in_place_and_evict_the_oldest_resolution() {
+        let mut answers = Answers::new();
+        let now = Instant::now();
+        for i in 0..MAX_ANSWERS {
+            remember(
+                &mut answers,
+                i.to_string(),
+                None,
+                now + Duration::from_millis(i as u64),
+            );
+        }
+        let later = now + Duration::from_secs(1);
+        remember(
+            &mut answers,
+            "0".into(),
+            Some("http://proxy:80".into()),
+            later,
+        );
+        assert_eq!(answers.len(), MAX_ANSWERS);
+        assert!(answers.contains_key("1"));
+        remember(&mut answers, "new".into(), None, later);
+        assert_eq!(answers.len(), MAX_ANSWERS);
+        assert!(!answers.contains_key("1"));
+        assert_eq!(answers["0"].1.as_deref(), Some("http://proxy:80"));
+        assert!(answers["new"].1.is_none());
+    }
+
+    #[test]
     fn no_proxy_covers_hosts_and_domains() {
         let list = "localhost, .corp.example,internal.net:8080 10.0.0.1";
         assert!(no_proxy_matches(list, "localhost"));
@@ -293,6 +445,44 @@ mod tests {
             ])
             .as_deref(),
             Some("p:3128")
+        );
+    }
+
+    #[test]
+    fn environment_proxies_name_their_source() {
+        type Pairs = &'static [(&'static str, &'static str)];
+        fn variables(pairs: Pairs) -> impl Fn(&str) -> Option<String> {
+            move |name| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        }
+        let url = url::Url::parse("https://huggingface.co/x").unwrap();
+        assert_eq!(
+            from_environment(
+                &url,
+                "huggingface.co",
+                variables(&[("HTTPS_PROXY", "p:3128")])
+            ),
+            Some((Source::Environment, Some("http://p:3128".into())))
+        );
+        assert_eq!(
+            from_environment(
+                &url,
+                "huggingface.co",
+                variables(&[("ALL_PROXY", "p:1"), ("NO_PROXY", "huggingface.co")])
+            ),
+            Some((Source::NoProxy, None))
+        );
+        assert_eq!(
+            from_environment(&url, "huggingface.co", variables(&[("HTTPS_PROXY", " ")])),
+            None
+        );
+        assert_eq!(
+            from_environment(&url, "huggingface.co", variables(&[("HTTP_PROXY", "p:80")])),
+            None
         );
     }
 

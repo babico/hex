@@ -11,10 +11,8 @@
 //! files are owner-only.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, TryLockError, mpsc};
-use std::thread;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -22,8 +20,10 @@ use serde::{Deserialize, Serialize};
 #[cfg(hex_capture)]
 pub mod annotations;
 pub mod captures;
+mod deferred;
 #[cfg(target_os = "macos")]
 pub(crate) mod paste_source;
+mod persistence;
 pub mod playback;
 pub mod recordings;
 pub mod stats;
@@ -31,6 +31,10 @@ pub mod stats;
 pub(crate) mod timeline;
 pub mod usage;
 pub mod versions;
+mod worker;
+#[cfg(test)]
+mod worker_tests;
+pub use worker::History;
 
 pub use recordings::Recording;
 pub use versions::{HistoryVersion, Transcript};
@@ -86,6 +90,18 @@ impl HistoryRetention {
             Self::Month => Some(30 * 24 * HOUR_MS),
         }
     }
+}
+
+/// How a retained history entry may be reused by Paste Last or Copy Recent Dictations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PasteReuse {
+    /// Reusable as Paste Last, Copy Recent Dictation, and in the Paste Last picker.
+    Paste,
+    /// Cancelled dictation whose local words were kept: excluded from Paste Last
+    /// and Copy Recent Dictation, but shown flagged and pickable in the picker.
+    CancelledRecovery,
+    /// Not reusable (retention off, expired, Printed/VoiceAction, or blank).
+    None,
 }
 
 /// Which successful output produced an entry.
@@ -290,7 +306,9 @@ pub struct HistoryStore {
     /// Labs › Dictation stats' daily rollup, beside the store.
     usage: PathBuf,
     recording_cap: u64,
-    entries: Vec<HistoryEntry>,
+    /// Copy-on-write with `disk_entries` and in-flight save snapshots so loading
+    /// and snapshotting do not duplicate up to 16 MiB of retained history.
+    entries: std::sync::Arc<Vec<HistoryEntry>>,
     next_id: u64,
     retention: HistoryRetention,
     prune_pending: bool,
@@ -299,10 +317,18 @@ pub struct HistoryStore {
     /// listener and the History pane in separate processes, so each store
     /// rereads the file when another process changed it.
     file_state: Option<(SystemTime, u64)>,
+    /// Last disk snapshot, for merging external edits with deferred local records.
+    disk_entries: std::sync::Arc<Vec<HistoryEntry>>,
     /// Changes whenever what a search could return may have changed: a
     /// record, delete, edit, clear, prune, retention change, or a reread of
     /// another process's write. The History pane searches again only then.
     revision: u64,
+    /// Whether mutations wait for the history worker to save them, so a
+    /// paste never waits on the file ([`History`] sets it once its worker runs).
+    defer_saves: bool,
+    /// Deferred changes not yet on disk.
+    unsaved: bool,
+    deferred: deferred::Deferred,
 }
 
 fn file_state(path: &std::path::Path) -> Option<(SystemTime, u64)> {
@@ -311,11 +337,8 @@ fn file_state(path: &std::path::Path) -> Option<(SystemTime, u64)> {
 }
 
 impl HistoryStore {
-    /// Open the store, recover from unreadable content, and prune expired
-    /// entries. A malformed file is preserved beside the store instead of
-    /// being silently destroyed.
-    pub fn open(path: PathBuf, retention: HistoryRetention, now_ms: u64) -> Self {
-        let mut store = Self {
+    pub(super) fn empty(path: PathBuf, retention: HistoryRetention) -> Self {
+        Self {
             #[cfg(all(target_os = "macos", hex_capture))]
             cancel_generation: 0,
             #[cfg(target_os = "macos")]
@@ -324,46 +347,98 @@ impl HistoryStore {
             usage: usage::path(&path),
             recording_cap: recordings::MAX_RECORDING_BYTES,
             path,
-            entries: Vec::new(),
+            entries: Default::default(),
             next_id: 1,
             retention,
             prune_pending: false,
             prune_error_reported: false,
             file_state: None,
+            disk_entries: Default::default(),
             revision: 0,
-        };
-        store.file_state = file_state(&store.path);
-        match fs::read(&store.path) {
+            defer_saves: false,
+            unsaved: false,
+            deferred: deferred::Deferred::default(),
+        }
+    }
+
+    pub(super) fn entries_mut(&mut self) -> &mut Vec<HistoryEntry> {
+        std::sync::Arc::make_mut(&mut self.entries)
+    }
+
+    fn load_from_disk(&mut self) {
+        self.file_state = file_state(&self.path);
+        match fs::read(&self.path) {
             Ok(bytes) => match serde_json::from_slice::<LoadedHistory>(&bytes) {
-                Ok(loaded) if loaded.version == VERSION => {
+                Ok(mut loaded) if loaded.version == VERSION => {
                     let max_entry_id = loaded.entries.iter().map(|entry| entry.id).max();
-                    store.next_id = loaded
+                    self.next_id = loaded
                         .next_id
                         .max(max_entry_id.map_or(1, |id| id.saturating_add(1)));
-                    store.entries = loaded.entries;
-                    store.entries.sort_by_key(|entry| entry.id);
+                    loaded.entries.sort_by_key(|entry| entry.id);
+                    let shared = std::sync::Arc::new(loaded.entries);
+                    self.disk_entries = std::sync::Arc::clone(&shared);
+                    self.entries = shared;
                 }
                 Ok(loaded) => {
                     tracing::warn!(version = loaded.version, "unsupported history version");
-                    store.preserve_corrupt();
+                    self.preserve_corrupt();
                 }
                 Err(error) => {
-                    tracing::warn!(%error, path = %store.path.display(), "history file is malformed");
-                    store.preserve_corrupt();
+                    tracing::warn!(%error, path = %self.path.display(), "history file is malformed");
+                    self.preserve_corrupt();
                 }
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                tracing::warn!(%error, path = %store.path.display(), "could not read history");
+                tracing::warn!(%error, path = %self.path.display(), "could not read history");
             }
         }
+    }
+
+    /// Open the store, recover from unreadable content, and prune expired
+    /// entries. A malformed file is preserved beside the store instead of
+    /// being silently destroyed.
+    pub fn open(path: PathBuf, retention: HistoryRetention, now_ms: u64) -> Self {
+        let mut store = Self::empty(path, retention);
+        store.load_from_disk();
         store.expire(now_ms);
+        store
+    }
+
+    /// Open and prune in memory with deferred saves enabled so the background
+    /// worker can expose loaded entries immediately before flushing any prune.
+    pub(super) fn open_deferred(path: PathBuf, retention: HistoryRetention, now_ms: u64) -> Self {
+        let mut store = Self::empty(path, retention);
+        store.load_from_disk();
+        store.defer_saves = true;
+        store.prune(now_ms);
         store
     }
 
     /// Rereads the file if another process wrote it since this store last
     /// read or wrote it. An unreadable file keeps the entries in memory.
     pub fn sync(&mut self) {
+        // A deferred record stays in memory until the background worker writes
+        // it, so reads never serialize or fsync on the UI thread and a reread
+        // never drops an unsaved record.
+        if self.unsaved || self.defer_saves {
+            return;
+        }
+        self.sync_from_disk();
+    }
+
+    /// Read-only sync for UI polls and queries: while a deferred dictation
+    /// record is queued for the background worker, serve the in-memory state
+    /// without running a synchronous `sync_all` + rename on the UI thread.
+    #[cfg(test)]
+    fn sync_for_read(&mut self) {
+        if self.unsaved || self.defer_saves {
+            return;
+        }
+        self.sync_from_disk();
+    }
+
+    fn sync_from_disk(&mut self) {
         let current = file_state(&self.path);
         if current == self.file_state {
             return;
@@ -380,7 +455,7 @@ impl HistoryStore {
             }),
             Err(_) => None,
         };
-        let Some(loaded) = loaded else {
+        let Some(mut loaded) = loaded else {
             tracing::warn!(path = %self.path.display(), "could not reread the changed history");
             return;
         };
@@ -389,8 +464,10 @@ impl HistoryStore {
             .next_id
             .max(loaded.next_id)
             .max(max_entry_id.map_or(1, |id| id.saturating_add(1)));
-        self.entries = loaded.entries;
-        self.entries.sort_by_key(|entry| entry.id);
+        loaded.entries.sort_by_key(|entry| entry.id);
+        let shared = std::sync::Arc::new(loaded.entries);
+        self.disk_entries = std::sync::Arc::clone(&shared);
+        self.entries = shared;
         self.touch();
     }
 
@@ -435,16 +512,24 @@ impl HistoryStore {
         // retains, so enabling Labs › Dictation stats doesn't make the
         // dialog's totals drop. The new entry is added after, exactly once.
         let yearly = crate::labs::history_stats();
-        let seed = (yearly && !self.usage.exists()).then(|| self.usage_seed(now_ms));
+        let seed =
+            (yearly && !self.defer_saves && !self.usage.exists()).then(|| self.usage_seed(now_ms));
+        if yearly && self.defer_saves {
+            self.queue_usage(now_ms, words, audio_ms);
+        }
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        let recording_bytes = draft.recording.as_ref().map_or(0, |recording| {
-            recordings::write(&self.recordings, id, recording).unwrap_or_else(|error| {
-                tracing::warn!(%error, "could not keep the dictation's recording");
-                0
-            })
+        let recording_bytes = draft.recording.map_or(0, |recording| {
+            if self.defer_saves {
+                self.queue_recording(id, recording)
+            } else {
+                recordings::write(&self.recordings, id, &recording).unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not keep the dictation's recording");
+                    0
+                })
+            }
         });
-        self.entries.push(HistoryEntry {
+        self.entries_mut().push(HistoryEntry {
             cancelled,
             id,
             timestamp_ms: now_ms,
@@ -474,18 +559,18 @@ impl HistoryStore {
             versions: Vec::new(),
         });
         self.prune(now_ms);
-        self.persist()?;
+        self.save_record()?;
         // Labs › Dictation stats: a daily rollup that outlives retention. It
         // holds no text or applications, and never fails a record: capture
         // and paste never wait on this file.
-        if yearly {
+        if yearly && !self.defer_saves {
             self.note_usage(seed, now_ms, words, audio_ms);
         }
         #[cfg(target_os = "macos")]
         if self
             .entries
             .last()
-            .is_some_and(|e| e.id == id && !e.cancelled && self.pasteable(e, now_ms))
+            .is_some_and(|e| e.id == id && self.paste_reuse(e, now_ms) == PasteReuse::Paste)
         {
             self.recovery = None;
         }
@@ -496,7 +581,7 @@ impl HistoryStore {
     fn usage_seed(&self, now_ms: u64) -> usage::Usage {
         let cutoff = self.retention.cutoff(now_ms);
         let mut seed = usage::Usage::default();
-        for entry in &self.entries {
+        for entry in self.entries.iter() {
             if cutoff.is_none_or(|cutoff| entry.timestamp_ms >= cutoff) {
                 seed.add(
                     stats::local_day(entry.timestamp_ms),
@@ -531,9 +616,9 @@ impl HistoryStore {
         let Some(index) = self.entries.iter().position(|entry| entry.id == id) else {
             return Ok(false);
         };
-        let removed = self.entries.remove(index);
+        let removed = self.entries_mut().remove(index);
         if let Err(error) = self.persist() {
-            self.entries.insert(index, removed);
+            self.entries_mut().insert(index, removed);
             return Err(error);
         }
         Ok(true)
@@ -543,24 +628,31 @@ impl HistoryStore {
     /// unknown ids are ignored. A failed save restores every removed entry
     /// where it was, so the deletion can be retried.
     pub fn delete_many(&mut self, ids: &[u64]) -> io::Result<usize> {
+        let drop_ids: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        if !self
+            .entries
+            .iter()
+            .any(|entry| drop_ids.contains(&entry.id))
+        {
+            return Ok(0);
+        }
         let mut removed = Vec::new();
         let mut kept = Vec::with_capacity(self.entries.len());
-        for (index, entry) in std::mem::take(&mut self.entries).into_iter().enumerate() {
-            if ids.contains(&entry.id) {
+        let previous = std::mem::take(self.entries_mut());
+        for (index, entry) in previous.into_iter().enumerate() {
+            if drop_ids.contains(&entry.id) {
                 removed.push((index, entry));
             } else {
                 kept.push(entry);
             }
         }
-        self.entries = kept;
+        self.entries = std::sync::Arc::new(kept);
         let count = removed.len();
-        if count == 0 {
-            return Ok(0);
-        }
         if let Err(error) = self.persist() {
+            let entries = self.entries_mut();
             for (index, entry) in removed {
-                let at = index.min(self.entries.len());
-                self.entries.insert(at, entry);
+                let at = index.min(entries.len());
+                entries.insert(at, entry);
             }
             return Err(error);
         }
@@ -597,12 +689,13 @@ impl HistoryStore {
         let Some(index) = self.entries.iter().position(|entry| entry.id == id) else {
             return Ok(false);
         };
-        let previous = self.entries[index].clone();
-        if !change(&mut self.entries[index]) {
+        let mut updated = self.entries[index].clone();
+        if !change(&mut updated) {
             return Ok(false);
         }
+        let previous = std::mem::replace(&mut self.entries_mut()[index], updated);
         if let Err(error) = self.persist() {
-            self.entries[index] = previous;
+            self.entries_mut()[index] = previous;
             return Err(error);
         }
         Ok(true)
@@ -610,6 +703,9 @@ impl HistoryStore {
 
     /// Where entry `id`'s recording is, if it kept one.
     pub fn recording_path(&self, id: u64) -> Option<PathBuf> {
+        if self.deferred.recording_pending(id) {
+            return None;
+        }
         self.entries
             .iter()
             .find(|entry| entry.id == id && entry.has_recording())
@@ -618,7 +714,11 @@ impl HistoryStore {
 
     /// Entry `id`'s kept recording, when it kept one and the file is still
     /// there (Labs › Copy dictation audio).
+    #[cfg(test)]
     pub fn saved_recording(&self, id: u64) -> Option<PathBuf> {
+        if self.deferred.recording_pending(id) {
+            return None;
+        }
         self.entries
             .iter()
             .find(|entry| entry.id == id)
@@ -628,11 +728,12 @@ impl HistoryStore {
     /// The newest entry that kept its audio and still has the file within
     /// `now_ms`'s retention, if any (Labs › Copy dictation audio's menu and
     /// tray item).
+    #[cfg(test)]
     pub fn newest_recording(&self, now_ms: u64) -> Option<PathBuf> {
         let cutoff = self.retention.cutoff(now_ms);
         self.entries()
             .filter(|entry| cutoff.is_none_or(|cutoff| entry.timestamp_ms >= cutoff))
-            .find_map(|entry| recordings::saved(&self.recordings, entry))
+            .find_map(|entry| self.saved_recording(entry.id))
     }
 
     /// Delete every entry, and the Labs › Dictation stats rollup with them. A
@@ -653,7 +754,12 @@ impl HistoryStore {
                 return Err(error);
             }
         }
-        usage::clear(&self.usage);
+        if self.defer_saves {
+            self.deferred.clear_usage();
+            self.save_record()?;
+        } else {
+            usage::clear(&self.usage);
+        }
         Ok(())
     }
 
@@ -692,16 +798,19 @@ impl HistoryStore {
 
     /// Whether a Labs › Dictation stats rollup file exists, even with no
     /// retained entries: Clear all history must still be able to delete it.
+    #[cfg(test)]
     pub fn has_usage(&self) -> bool {
         self.usage.exists()
     }
 
     /// The daily rollup, bounded to its most recent days.
+    #[cfg(test)]
     pub fn usage(&self) -> usage::Usage {
         self.usage_at(now_ms())
     }
 
     /// [`Self::usage`] at an explicit time, whose local day bounds the days.
+    #[cfg(test)]
     pub fn usage_at(&self, now_ms: u64) -> usage::Usage {
         usage::Usage::load(self.usage_path(), stats::local_day(now_ms))
     }
@@ -729,25 +838,44 @@ impl HistoryStore {
             .collect()
     }
 
+    /// Single source of truth for whether `entry` is reusable for Paste Last
+    /// or Copy Recent Dictations at `now_ms`.
+    pub(crate) fn paste_reuse(&self, entry: &HistoryEntry, now_ms: u64) -> PasteReuse {
+        if self.retention.is_off()
+            || !self
+                .retention
+                .cutoff(now_ms)
+                .is_none_or(|cutoff| entry.timestamp_ms >= cutoff)
+            || !matches!(
+                entry.kind,
+                HistoryKind::Dictation | HistoryKind::Raw | HistoryKind::Send
+            )
+            || entry.final_text.trim().is_empty()
+        {
+            return PasteReuse::None;
+        }
+        if entry.cancelled {
+            PasteReuse::CancelledRecovery
+        } else {
+            PasteReuse::Paste
+        }
+    }
+
     /// The newest `count` entries within retention that a paste could
-    /// reuse: never a printed one or one with no text, as Paste Last.
+    /// reuse: never a printed, voice-action, cancelled, or blank one.
     /// Nothing while retention is Off.
     pub fn recent(&self, count: usize, now_ms: u64) -> Vec<&HistoryEntry> {
-        if self.retention.is_off() {
-            return Vec::new();
-        }
-        let cutoff = self.retention.cutoff(now_ms);
         self.entries()
-            .filter(|entry| cutoff.is_none_or(|cutoff| entry.timestamp_ms >= cutoff))
-            .filter(|entry| !entry.cancelled && entry.kind != HistoryKind::Printed)
-            .filter(|entry| !entry.final_text.trim().is_empty())
+            .filter(|entry| self.paste_reuse(entry, now_ms) == PasteReuse::Paste)
             .take(count)
             .collect()
     }
 
     /// The idle worker's expiry: reread whatever another process wrote first,
     /// so pruning never writes a stale copy over its records or deletions.
+    #[cfg(test)]
     fn expire_shared(&mut self, now_ms: u64) {
+        let _ = self.save_unsaved();
         self.sync();
         self.expire(now_ms);
     }
@@ -766,13 +894,16 @@ impl HistoryStore {
 
     fn prune(&mut self, now_ms: u64) -> bool {
         let mut changed = false;
-        if let Some(cutoff) = self.retention.cutoff(now_ms) {
-            let before = self.entries.len();
-            self.entries.retain(|entry| entry.timestamp_ms >= cutoff);
-            changed |= self.entries.len() != before;
+        if let Some(cutoff) = self.retention.cutoff(now_ms)
+            && self.entries.iter().any(|entry| entry.timestamp_ms < cutoff)
+        {
+            self.entries_mut()
+                .retain(|entry| entry.timestamp_ms >= cutoff);
+            changed = true;
         }
         if self.entries.len() > MAX_ENTRIES {
-            self.entries.drain(..self.entries.len() - MAX_ENTRIES);
+            let excess = self.entries.len() - MAX_ENTRIES;
+            self.entries_mut().drain(..excess);
             changed = true;
         }
         let mut total: usize = self.entries.iter().map(HistoryEntry::text_bytes).sum();
@@ -781,59 +912,60 @@ impl HistoryStore {
             total -= self.entries[remove].text_bytes();
             remove += 1;
         }
-        self.entries.drain(..remove);
-        changed |= remove > 0;
+        if remove > 0 {
+            self.entries_mut().drain(..remove);
+            changed = true;
+        }
         // Past the recordings' own cap the oldest entries keep their text.
         let mut recorded: u64 = self.entries.iter().map(|entry| entry.recording_bytes).sum();
-        for entry in &mut self.entries {
-            if recorded <= self.recording_cap {
-                break;
-            }
-            if entry.has_recording() {
-                recorded -= entry.recording_bytes;
-                entry.recording_bytes = 0;
-                changed = true;
+        if recorded > self.recording_cap {
+            let cap = self.recording_cap;
+            for entry in self.entries_mut() {
+                if recorded <= cap {
+                    break;
+                }
+                if entry.has_recording() {
+                    recorded -= entry.recording_bytes;
+                    entry.recording_bytes = 0;
+                    changed = true;
+                }
             }
         }
         self.prune_pending |= changed;
+        if self.defer_saves && changed {
+            self.unsaved = true;
+            self.cancel_recordings();
+        }
         if changed {
             self.touch();
         }
         changed
     }
 
-    /// Saves the entries. Every change to them goes through here, so it
-    /// moves the revision whether or not the save works (a failed save may
-    /// keep the change, as a record does, or roll it back).
-    fn persist(&mut self) -> io::Result<()> {
-        self.touch();
-        let saved = SavedHistory {
-            version: VERSION,
-            next_id: self.next_id,
-            entries: &self.entries,
+    /// Labs › YOLO mode: a send whose Return never went (Escape, another app
+    /// in front, or a newer dictation) is recorded as a dictation.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn mark_unsent(&mut self, id: u64) -> io::Result<bool> {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == id && entry.kind == HistoryKind::Send)
+        else {
+            return Ok(false);
         };
-        let json = serde_json::to_vec(&saved).map_err(io::Error::other)?;
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+        self.entries_mut()[index].kind = HistoryKind::Dictation;
+        self.save_record()?;
+        Ok(true)
+    }
+
+    /// A record's save: left for the history worker while one runs, so the
+    /// paste that recorded it never waits on the file; saved now otherwise.
+    fn save_record(&mut self) -> io::Result<()> {
+        if !self.defer_saves {
+            return self.persist();
         }
-        let temporary = self.path.with_extension("json.tmp");
-        {
-            let mut file = fs::File::create(&temporary)?;
-            restrict_to_owner(&file)?;
-            file.write_all(&json)?;
-            file.sync_all()?;
-        }
-        fs::rename(&temporary, &self.path)?;
-        self.file_state = file_state(&self.path);
-        self.prune_pending = false;
-        self.prune_error_reported = false;
-        // Whatever left History, or lost its audio, loses its file.
-        let entries = &self.entries;
-        recordings::sweep(&self.recordings, self.next_id, |id| {
-            entries
-                .iter()
-                .any(|entry| entry.id == id && entry.has_recording())
-        });
+        self.touch();
+        self.unsaved = true;
         Ok(())
     }
 
@@ -842,159 +974,6 @@ impl HistoryStore {
         if let Err(error) = fs::rename(&self.path, &backup) {
             tracing::warn!(%error, "could not preserve the malformed history file");
         }
-    }
-}
-
-/// Thread-safe shared handle over one history store.
-#[derive(Clone)]
-pub struct History {
-    store: Arc<Mutex<HistoryStore>>,
-    // Only handles own senders: dropping the last clone wakes and stops the worker.
-    _shutdown: mpsc::Sender<()>,
-}
-
-impl History {
-    pub fn new(store: HistoryStore) -> Self {
-        Self::with_clock(store, PRUNE_INTERVAL, now_ms)
-    }
-
-    fn with_clock(
-        store: HistoryStore,
-        interval: Duration,
-        clock: impl Fn() -> u64 + Send + 'static,
-    ) -> Self {
-        let store = Arc::new(Mutex::new(store));
-        let (shutdown, stopped) = mpsc::channel();
-        let worker_store = Arc::clone(&store);
-        if let Err(error) = thread::Builder::new()
-            .name("history-retention".into())
-            .spawn(move || {
-                while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(interval) {
-                    let mut store = match worker_store.try_lock() {
-                        Ok(store) => store,
-                        Err(TryLockError::WouldBlock) => continue,
-                        Err(TryLockError::Poisoned(error)) => error.into_inner(),
-                    };
-                    store.expire_shared(clock());
-                }
-            })
-        {
-            tracing::warn!(%error, "could not start history retention worker");
-        }
-        Self {
-            store,
-            _shutdown: shutdown,
-        }
-    }
-
-    /// Open the default store in Application Support.
-    pub fn open_default(retention: HistoryRetention) -> color_eyre::Result<Self> {
-        let path = crate::app_paths::support_dir()?.join("history.json");
-        Ok(Self::new(HistoryStore::open(path, retention, now_ms())))
-    }
-
-    pub fn record(&self, draft: HistoryDraft) -> io::Result<Option<u64>> {
-        self.synced().record(draft, now_ms())
-    }
-
-    pub fn delete(&self, id: u64) -> io::Result<bool> {
-        self.synced().delete(id)
-    }
-
-    /// Delete every entry in `ids` with one save ([`HistoryStore::delete_many`]).
-    pub fn delete_many(&self, ids: &[u64]) -> io::Result<usize> {
-        self.synced().delete_many(ids)
-    }
-
-    pub fn clear(&self) -> io::Result<()> {
-        self.synced().clear()
-    }
-
-    pub fn replace_text(&self, id: u64, transcript: Transcript) -> io::Result<bool> {
-        self.synced().replace_text(id, transcript, now_ms())
-    }
-
-    pub fn restore_version(&self, id: u64, index: usize) -> io::Result<bool> {
-        self.synced().restore_version(id, index)
-    }
-
-    pub fn recording_path(&self, id: u64) -> Option<PathBuf> {
-        self.synced().recording_path(id)
-    }
-
-    /// Labs › Dictation stats' daily rollup, read from disk (the caller
-    /// gates it on the lab).
-    pub fn usage(&self) -> usage::Usage {
-        self.synced().usage()
-    }
-
-    /// Whether a Labs › Dictation stats rollup file exists, even with no
-    /// retained entries.
-    pub fn has_usage(&self) -> bool {
-        self.synced().has_usage()
-    }
-
-    /// Entry `id`'s kept recording, when the file is still there
-    /// ([`HistoryStore::saved_recording`]).
-    pub fn saved_recording(&self, id: u64) -> Option<PathBuf> {
-        self.synced().saved_recording(id)
-    }
-
-    /// The newest entry's kept recording within `now_ms`'s retention, when
-    /// the file is still there ([`HistoryStore::newest_recording`]).
-    pub fn newest_recording(&self, now_ms: u64) -> Option<PathBuf> {
-        self.synced().newest_recording(now_ms)
-    }
-
-    pub fn set_retention(&self, retention: HistoryRetention) -> io::Result<()> {
-        self.synced().set_retention(retention, now_ms())
-    }
-
-    /// Bounded snapshot of matching entries, newest first.
-    #[allow(dead_code)]
-    pub fn search(&self, query: &str) -> Vec<HistoryEntry> {
-        self.search_at(query).1
-    }
-
-    /// The store's revision ([`HistoryStore::revision`]), after picking up
-    /// another process's write.
-    pub fn revision(&self) -> u64 {
-        self.synced().revision(now_ms())
-    }
-
-    /// [`History::search`] with the revision it was read at.
-    pub fn search_at(&self, query: &str) -> (u64, Vec<HistoryEntry>) {
-        let now = now_ms();
-        let mut store = self.synced();
-        let revision = store.revision(now);
-        let entries = store.search(query, now).into_iter().cloned().collect();
-        (revision, entries)
-    }
-
-    /// The newest `count` reusable entries, newest first
-    /// ([`HistoryStore::recent`]).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn recent(&self, count: usize) -> Vec<HistoryEntry> {
-        self.synced()
-            .recent(count, now_ms())
-            .into_iter()
-            .cloned()
-            .collect()
-    }
-
-    /// The text entry `id` inserted, if it is still retained.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn final_text(&self, id: u64) -> Option<String> {
-        self.synced()
-            .entries()
-            .find(|entry| entry.id == id)
-            .map(|entry| entry.final_text.clone())
-    }
-
-    fn synced(&self) -> std::sync::MutexGuard<'_, HistoryStore> {
-        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
-        store.sync();
-        store
     }
 }
 
@@ -1019,6 +998,7 @@ fn restrict_to_owner(_file: &fs::File) -> io::Result<()> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, mpsc};
     use std::time::UNIX_EPOCH;
 
     fn temp_path(name: &str) -> PathBuf {
@@ -1191,12 +1171,14 @@ mod tests {
         assert_eq!(recording_ids(&path), [kept]);
 
         // The entry cap takes the oldest entry's audio with it.
-        store.entries = (0..MAX_ENTRIES + 1)
-            .map(|offset| HistoryEntry {
-                id: kept + offset as u64,
-                ..store.entries[0].clone()
-            })
-            .collect();
+        store.entries = std::sync::Arc::new(
+            (0..MAX_ENTRIES + 1)
+                .map(|offset| HistoryEntry {
+                    id: kept + offset as u64,
+                    ..store.entries[0].clone()
+                })
+                .collect(),
+        );
         store.next_id = kept + MAX_ENTRIES as u64 + 1;
         store.prune(day_ms + 1_002);
         store.persist().unwrap();
@@ -1338,6 +1320,30 @@ mod tests {
     }
 
     #[test]
+    fn revision_read_does_not_flush_a_deferred_save_on_the_caller_thread() {
+        let path = temp_path("deferred-read");
+        let mut store = HistoryStore::open(path.clone(), HistoryRetention::Forever, 0);
+        store.defer_saves = true;
+        store.record(draft("fresh dictation"), 1_000).unwrap();
+        assert!(
+            store.unsaved,
+            "record should remain deferred for the worker"
+        );
+        assert!(
+            !path.exists(),
+            "deferred record must not have written history.json yet"
+        );
+        store.sync_for_read();
+        assert!(
+            store.unsaved && !path.exists(),
+            "UI read sync must not synchronously persist deferred records"
+        );
+        let revision = store.revision(1_000);
+        assert!(revision > 0);
+        assert!(store.unsaved && !path.exists());
+    }
+
+    #[test]
     fn the_revision_moves_only_when_a_search_could_change() {
         let path = temp_path("revision");
         let day_ms = HistoryRetention::Day.max_age_ms().unwrap();
@@ -1474,6 +1480,7 @@ mod tests {
             while ticked.recv_timeout(Duration::from_secs(2)).unwrap() != now {}
             // The clock is sampled under the lock; acquiring it waits for that prune.
             drop(history.synced());
+            history.flush();
         };
         fs::OpenOptions::new()
             .write(true)
@@ -1599,12 +1606,14 @@ mod tests {
         let path = temp_path("caps");
         let mut store = HistoryStore::open(path, HistoryRetention::Forever, 0);
         store.record(draft("entry"), 0).unwrap();
-        store.entries = (0..MAX_ENTRIES + 5)
-            .map(|id| HistoryEntry {
-                id: id as u64,
-                ..store.entries[0].clone()
-            })
-            .collect();
+        store.entries = std::sync::Arc::new(
+            (0..MAX_ENTRIES + 5)
+                .map(|id| HistoryEntry {
+                    id: id as u64,
+                    ..store.entries[0].clone()
+                })
+                .collect(),
+        );
         store.prune(0);
         assert_eq!(store.len(), MAX_ENTRIES);
         assert_eq!(store.entries[0].id, 5, "the oldest entries are evicted");
@@ -1623,12 +1632,14 @@ mod tests {
         let per_entry = 2 * big.len() + 8;
         let fits = MAX_TOTAL_TEXT_BYTES / per_entry;
         store.record(draft(&big), 0).unwrap();
-        store.entries = (0..fits + 3)
-            .map(|id| HistoryEntry {
-                id: id as u64,
-                ..store.entries[0].clone()
-            })
-            .collect();
+        store.entries = std::sync::Arc::new(
+            (0..fits + 3)
+                .map(|id| HistoryEntry {
+                    id: id as u64,
+                    ..store.entries[0].clone()
+                })
+                .collect(),
+        );
         store.prune(0);
         let total: usize = store
             .entries()
@@ -1695,6 +1706,121 @@ mod tests {
         assert!(texts(&store, 5).is_empty(), "Off lists nothing");
     }
 
+    #[test]
+    fn paste_reuse_unifies_recent_final_text_and_paste_source_rules() {
+        let path = temp_path("paste-reuse");
+        let now = now_ms();
+        let mut store = HistoryStore::open(path, HistoryRetention::Day, now);
+        let dict_id = store.record(draft("dictated"), now).unwrap().unwrap();
+        let raw_id = store
+            .record(
+                HistoryDraft {
+                    kind: HistoryKind::Raw,
+                    ..draft("raw")
+                },
+                now + 1,
+            )
+            .unwrap()
+            .unwrap();
+        let send_id = store
+            .record(
+                HistoryDraft {
+                    kind: HistoryKind::Send,
+                    ..draft("sent")
+                },
+                now + 2,
+            )
+            .unwrap()
+            .unwrap();
+        let voice_action_id = store
+            .record(
+                HistoryDraft {
+                    kind: HistoryKind::VoiceAction,
+                    ..draft("action")
+                },
+                now + 3,
+            )
+            .unwrap()
+            .unwrap();
+        let printed_id = store
+            .record(
+                HistoryDraft {
+                    kind: HistoryKind::Printed,
+                    ..draft("printed")
+                },
+                now + 4,
+            )
+            .unwrap()
+            .unwrap();
+        let cancelled_id = store
+            .record_result(draft("cancelled words"), now + 5, true)
+            .unwrap()
+            .unwrap();
+
+        let check = now + 6;
+        assert_eq!(
+            store.paste_reuse(store.entry(dict_id).unwrap(), check),
+            PasteReuse::Paste
+        );
+        assert_eq!(
+            store.paste_reuse(store.entry(raw_id).unwrap(), check),
+            PasteReuse::Paste
+        );
+        assert_eq!(
+            store.paste_reuse(store.entry(send_id).unwrap(), check),
+            PasteReuse::Paste
+        );
+        assert_eq!(
+            store.paste_reuse(store.entry(voice_action_id).unwrap(), check),
+            PasteReuse::None
+        );
+        assert_eq!(
+            store.paste_reuse(store.entry(printed_id).unwrap(), check),
+            PasteReuse::None
+        );
+        assert_eq!(
+            store.paste_reuse(store.entry(cancelled_id).unwrap(), check),
+            PasteReuse::CancelledRecovery
+        );
+
+        let recent_ids: Vec<_> = store.recent(10, check).into_iter().map(|e| e.id).collect();
+        assert_eq!(recent_ids, [send_id, raw_id, dict_id]);
+
+        #[cfg(target_os = "macos")]
+        {
+            let picker_ids: Vec<_> = store
+                .paste_rows(10, check)
+                .into_iter()
+                .map(|row| (row.id, row.cancelled))
+                .collect();
+            assert_eq!(
+                picker_ids,
+                [
+                    (paste_source::Id::Retained(cancelled_id), true),
+                    (paste_source::Id::Retained(send_id), false),
+                    (paste_source::Id::Retained(raw_id), false),
+                    (paste_source::Id::Retained(dict_id), false),
+                ]
+            );
+            assert_eq!(
+                store.resolve_paste(paste_source::Id::Retained(voice_action_id), check),
+                None
+            );
+            assert_eq!(
+                store.resolve_paste(paste_source::Id::Retained(cancelled_id), check),
+                Some("cancelled words")
+            );
+        }
+
+        let history = History::new(store);
+        assert_eq!(history.final_text(dict_id).as_deref(), Some("dictated"));
+        assert_eq!(history.final_text(voice_action_id), None);
+        assert_eq!(history.final_text(printed_id), None);
+        assert_eq!(history.final_text(cancelled_id), None);
+        history.set_retention(HistoryRetention::Off).unwrap();
+        assert_eq!(history.final_text(dict_id), None);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn failed_paste_appears_once_and_clear_invalidates_even_a_selected_session_row() {
@@ -1702,7 +1828,10 @@ mod tests {
         let mut store = HistoryStore::open(path.clone(), HistoryRetention::Day, 100);
         let older = store.record(draft("older"), 100).unwrap().unwrap();
         let before = fs::read(&path).unwrap();
-        store.recover_paste("could not insert".into(), 101);
+        store.recover_paste(
+            crate::dictation::paste_last::LastDictation::new("could not insert".into(), false),
+            101,
+        );
         let rows = store.paste_rows(8, 102);
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -1910,6 +2039,49 @@ mod tests {
 
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn sync_does_not_flush_deferred_records_on_ui_reads_and_worker_backs_off_write_errors() {
+        let path = temp_path("sync-deferred");
+        let mut raw = HistoryStore::open(path.clone(), HistoryRetention::Week, 0);
+        raw.defer_saves = true;
+        raw.record(draft("deferred"), 1_000).unwrap();
+        assert!(raw.unsaved);
+
+        // UI-side sync() must never write or fsync a deferred record.
+        raw.sync();
+        assert!(raw.unsaved);
+        assert!(
+            !path.exists(),
+            "sync() must not write history.json synchronously"
+        );
+
+        // Block writes with a directory at .json.tmp and ensure repeated reads
+        // never clear or drop the deferred record, then recover via worker.
+        raw.defer_saves = false;
+        let store = HistoryStore::open(path.clone(), HistoryRetention::Week, 0);
+        let temporary = path.with_extension("json.tmp");
+        fs::create_dir_all(&temporary).unwrap();
+        let history = History::with_clock(store, Duration::from_millis(40), || 2_000);
+        history.record(draft("first")).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        // Repeated UI reads while write fails stay O(1) and preserve the entry.
+        for _ in 0..5 {
+            assert_eq!(history.search("").len(), 1);
+        }
+        assert!(!path.exists());
+
+        // Once disk recovers, the backoff timer flushes the record without new writes.
+        fs::remove_dir_all(&temporary).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(path.exists(), "background worker flushed after backoff");
+        let saved: LoadedHistory = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.entries.len(), 1);
+        assert_eq!(saved.entries[0].final_text, "first");
     }
 
     #[test]

@@ -12,7 +12,9 @@ use super::Ui;
 use super::controls::Paint;
 use crate::desktop::i18n::{tr, tr_named};
 use crate::transcription::model_details::{ModelDetails, details};
-use crate::transcription::models::{ModelDefinition, TranscriptionModelId, language_name};
+use crate::transcription::models::{
+    AUTO_LANGUAGE, ModelDefinition, TranscriptionModelId, language_name,
+};
 
 /// Which card's details are open, and whether its benchmark table is.
 #[derive(Default)]
@@ -87,7 +89,7 @@ pub(super) fn section(ui: &Ui, p: Paint, model: &ModelDefinition) -> Option<El> 
         .join(", ");
     let memory = match details.peak_memory {
         Some((memory, hardware)) => tr_named(
-            "Peak memory: {memory} on {hardware}; not measured on other hardware",
+            "Peak memory: {memory} on {hardware}. Not measured on other hardware.",
             &[("memory", memory), ("hardware", hardware)],
         ),
         None => tr("Peak memory: not measured").to_owned(),
@@ -99,7 +101,22 @@ pub(super) fn section(ui: &Ui, p: Paint, model: &ModelDefinition) -> Option<El> 
         .gap(6.0)
         .pt(4.0)
         // Reading the details never chooses the card's model.
-        .on_press(|_: &mut Ui| {})
+        .on_press(|_: &mut Ui| {});
+    // These hear the language from the audio; the list rows leave it to here.
+    if matches!(
+        model.id,
+        TranscriptionModelId::Orukeet
+            | TranscriptionModelId::FluidSpeechPro
+            | TranscriptionModelId::ParakeetUltra
+    ) && ui.settings.transcription.language != AUTO_LANGUAGE
+    {
+        section = section.child(line(
+            p,
+            "note",
+            tr("It hears the language from the audio, not from your setting").to_owned(),
+        ));
+    }
+    section = section
         .child(line(
             p,
             "languages",
@@ -134,7 +151,7 @@ pub(super) fn section(ui: &Ui, p: Paint, model: &ModelDefinition) -> Option<El> 
 /// conditions beside them. They rank nothing in Hex.
 fn published(ui: &Ui, p: Paint, details: &ModelDetails) -> El {
     let open = ui.picker.details.published;
-    let label = tr("Published benchmarks; not measured in Hex");
+    let label = tr("Published benchmarks. Not measured in Hex.");
     let disclosure = Button::new(label)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)

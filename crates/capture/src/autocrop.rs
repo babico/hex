@@ -12,7 +12,9 @@
 //!    outside, and the menu). A window bigger than `big_window` of the screen is not a useful
 //!    crop, so the crop focuses on the activity inside it (input, where the cursor rested, what a
 //!    click or scroll changed), with `context` of the window as margin. With no window log, the
-//!    activity box gets the same margin against the screen.
+//!    activity box gets the same margin against the screen. A panel-sized change of the
+//!    keyframe's own far from the input and the resting cursor (`own_change`, below
+//!    `big_window`: a panel that opened away from the pointer) joins the crop too.
 //! 4. Pad, grow to the minimum size, cap the zoom, normalise the aspect, keep it on screen.
 //! 5. Neighbouring crops that overlap by `merge_iou` become one, and the zoom changes at most
 //!    `zoom_step` (by area) between neighbours. Keyframes with no activity reuse the previous
@@ -30,54 +32,12 @@ use serde::{Deserialize, Serialize};
 use crate::model::{InteractionEvent, Keyframe, Mark, RgbaFrame, SCALE, Stroke, TargetFrame};
 use crate::windows::{CursorSample, WindowSnapshot};
 
-/// `[x0, y0, x1, y1]`, normalized to the capture.
-pub type Rect = [f32; 4];
+mod changes;
+mod rect;
 
-pub const FULL: Rect = [0.0, 0.0, 1.0, 1.0];
-
-pub fn area(r: Rect) -> f32 {
-    (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0)
-}
-
-pub fn union(a: Rect, b: Rect) -> Rect {
-    [
-        a[0].min(b[0]),
-        a[1].min(b[1]),
-        a[2].max(b[2]),
-        a[3].max(b[3]),
-    ]
-}
-
-pub fn intersect(a: Rect, b: Rect) -> Rect {
-    [
-        a[0].max(b[0]),
-        a[1].max(b[1]),
-        a[2].min(b[2]),
-        a[3].min(b[3]),
-    ]
-}
-
-pub fn iou(a: Rect, b: Rect) -> f32 {
-    let i = area(intersect(a, b));
-    let u = area(a) + area(b) - i;
-    if u <= 0.0 { 0.0 } else { i / u }
-}
-
-pub fn contains(outer: Rect, inner: Rect) -> bool {
-    const E: f32 = 1e-4;
-    inner[0] >= outer[0] - E
-        && inner[1] >= outer[1] - E
-        && inner[2] <= outer[2] + E
-        && inner[3] <= outer[3] + E
-}
-
-fn clip01(r: Rect) -> Rect {
-    intersect(r, FULL)
-}
-
-fn union_opt(a: Option<Rect>, b: Rect) -> Rect {
-    a.map_or(b, |a| union(a, b))
-}
+pub use changes::change_regions;
+pub use rect::{FULL, Rect, area, contains, intersect, iou, union};
+use rect::{clip01, fits, union_opt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,6 +127,11 @@ pub struct Settings {
     /// Regions that changed on screen within this distance (pt) of a click, drag or scroll are
     /// part of the activity: the page it scrolled, the popover it opened.
     pub cause_reach: f32,
+    /// A region that changed since the previous keyframe, covers at least this much of the
+    /// screen (but less than `big_window`) and lies more than `cause_reach` from the input and
+    /// the resting cursor is part of that keyframe's activity: a panel that opened away from the
+    /// pointer. 0 is off.
+    pub own_change: f32,
     /// When more than half of a crop around activity is blank rows on one side of it (a prompt
     /// at the bottom of an empty terminal), grow that way to the nearest content within this
     /// many points, plus `content_extra` of it.
@@ -212,6 +177,7 @@ impl Default for Settings {
             snap_in: 60.0,
             trim: 24.0,
             cause_reach: 40.0,
+            own_change: 0.1,
             content_reach: 360.0,
             content_extra: 160.0,
         }
@@ -233,10 +199,6 @@ impl Settings {
 
     pub fn from_engine_config(config: &crate::handoff::EngineConfig) -> Option<Self> {
         Self::from_config(config.autocrop.as_ref())
-    }
-
-    pub fn configured() -> Option<Self> {
-        Self::from_engine_config(&crate::handoff::engine_config())
     }
 }
 
@@ -396,7 +358,9 @@ impl Input {
         cursor: &[CursorSample],
         changes: &[Vec<Rect>],
     ) -> Self {
-        let (sw, sh) = (frame.width.max(1.0) as f32, frame.height.max(1.0) as f32);
+        let (fw, fh) = (frame.width.max(1.0) as f32, frame.height.max(1.0) as f32);
+        let (lw, lh) = frame.logical_size();
+        let (sw, sh) = (lw as f32, lh as f32);
         let mut items = Vec::new();
         for s in strokes {
             let pts: Vec<_> = s.timed_points();
@@ -491,7 +455,7 @@ impl Input {
                         Win {
                             id: w.id,
                             app: w.app.clone(),
-                            rect: [x / sw, y / sh, (x + ww) / sw, (y + wh) / sh],
+                            rect: [x / fw, y / fh, (x + ww) / fw, (y + wh) / fh],
                             layer: w.layer,
                             regular: w.regular,
                             frontmost: w.frontmost,
@@ -548,16 +512,13 @@ impl Input {
         }
     }
 
+    /// The windows of the latest snapshot at or before `t`. None before the first snapshot: the
+    /// window log starts after the screen capture, and a later layout may not match the frame.
     fn windows_at(&self, t: u64, s: &Settings) -> Vec<&Win> {
-        let Some(first) = self.snapshots.first() else {
+        let taken = self.snapshots.partition_point(|(st, _)| *st <= t);
+        let Some(snap) = taken.checked_sub(1).map(|i| &self.snapshots[i]) else {
             return Vec::new();
         };
-        let snap = self
-            .snapshots
-            .iter()
-            .take_while(|(st, _)| *st <= t)
-            .last()
-            .unwrap_or(first);
         snap.1
             .iter()
             .filter(|w| {
@@ -1192,8 +1153,9 @@ impl Ctx<'_> {
             v.dedup();
             v
         };
-        // The box: deliberate input and where the cursor rested; what changed on screen only
-        // when there is nothing else.
+        // The box: deliberate input and where the cursor rested, plus what changed near input or
+        // a panel-sized change far from both; all of what changed only when there is nothing
+        // else.
         let ink = bbox(
             kept.iter()
                 .filter(|p| p.kind.deliberate())
@@ -1231,6 +1193,26 @@ impl Ctx<'_> {
             (Some(a), Some(b)) => Some(union(a, b)),
             (a, b) => a.or(b),
         };
+        // A panel-sized change of this keyframe well away from the input and the resting cursor
+        // (Quick Settings or the Start menu opened by a shortcut) is what the keyframe shows.
+        // Window-sized repaints and small changes stay out; with no input or resting cursor the
+        // changes are the activity already.
+        let own = rested.and_then(|r| {
+            let near = [r[0] - rx, r[1] - ry, r[2] + rx, r[3] + ry];
+            self.input
+                .items
+                .iter()
+                .filter(|it| it.kind == Kind::Change && k.is_some() && it.keyframe == k)
+                .filter_map(|it| bbox(it.pts.iter().map(|&(x, y, _)| (x, y))))
+                .filter(|b| {
+                    s.own_change > 0.0
+                        && area(*b) >= s.own_change
+                        && area(*b) < s.big_window
+                        && area(intersect(*b, near)) <= 0.0
+                })
+                .fold(None, |o: Option<Rect>, b| Some(union_opt(o, b)))
+        });
+        let rested = rested.map(|r| own.map_or(r, |o| union(r, o)));
         let activity = rested.or_else(|| bbox(kept.iter().map(|p| (p.x, p.y))));
 
         let mut snapped: Vec<&Win> = Vec::new();
@@ -1282,7 +1264,13 @@ impl Ctx<'_> {
             } else {
                 // The window is most of the screen: look at the activity inside it.
                 let core = activity.unwrap_or(u);
-                let r = intersect(self.margin(core, u), u);
+                // A margin that fits keeps its size: `shape_in` slides it inside the window.
+                let r = self.margin(core, u);
+                let r = if contains(u, core) && fits(r, u) {
+                    r
+                } else {
+                    intersect(r, u)
+                };
                 within = u;
                 let reason = format!("around the activity in {}", apps(&snapped).join(" + "));
                 (r, CropKind::Focus, reason, apps(&snapped))
@@ -1310,6 +1298,16 @@ impl Ctx<'_> {
         {
             rect = union(rect, panel);
             reason.push_str(" + its menu");
+        }
+        if let Some(own) = own
+            && !contains(rect, own)
+        {
+            rect = union(rect, own);
+            reason.push_str(" + what changed on screen");
+        }
+        if let Some(own) = own {
+            // A Focus crop may not shrink back into its window past the panel.
+            within = union(within, own);
         }
         for (win, hits) in chrome_hits.values() {
             let r = clip01(win.rect);
@@ -1652,91 +1650,8 @@ pub fn crop_view(
     }
 }
 
-/// Coarse regions that differ between two frames (of any sizes, compared by position), as
-/// normalized `[x0, y0, x1, y1]` boxes, largest first.
-pub fn change_regions(prev: &RgbaFrame, cur: &RgbaFrame) -> Vec<Rect> {
-    const COLS: usize = 64;
-    const SAMPLES: usize = 8;
-    if prev.width < COLS as u32 || cur.width < COLS as u32 || prev.height < 8 || cur.height < 8 {
-        return Vec::new();
-    }
-    let (w, h) = (cur.width as usize, cur.height as usize);
-    let cell = w / COLS;
-    let rows = (h / cell).max(1);
-    let luma = |f: &RgbaFrame, nx: f32, ny: f32| {
-        let x = ((nx * f.width as f32) as usize).min(f.width as usize - 1);
-        let y = ((ny * f.height as f32) as usize).min(f.height as usize - 1);
-        let i = (y * f.width as usize + x) * 4;
-        // A buffer shorter than its stated size reads as black past its end.
-        f.rgba.get(i..i + 3).map_or(0, |p| {
-            (u32::from(p[0]) * 3 + u32::from(p[1]) * 6 + u32::from(p[2])) / 10
-        })
-    };
-    let mut changed = vec![false; COLS * rows];
-    for row in 0..rows {
-        for col in 0..COLS {
-            let mut diff = 0_u64;
-            for sy in 0..SAMPLES {
-                for sx in 0..SAMPLES {
-                    let nx = (col as f32 + (sx as f32 + 0.5) / SAMPLES as f32) / COLS as f32;
-                    let ny = (row as f32 + (sy as f32 + 0.5) / SAMPLES as f32) / rows as f32;
-                    diff += u64::from(luma(prev, nx, ny).abs_diff(luma(cur, nx, ny)));
-                }
-            }
-            let n = (SAMPLES * SAMPLES) as u64;
-            // Scrawl's keyframe badge sits in a top corner and differs on every frame.
-            let badge =
-                row * cell < h * 6 / 100 && !(COLS * 6 / 100..COLS * 94 / 100).contains(&col);
-            changed[row * COLS + col] = !badge && diff / n >= 10;
-        }
-    }
-    // Connected changed cells (8-neighbour) become one box; lone cells are noise.
-    let mut seen = vec![false; changed.len()];
-    let mut boxes = Vec::new();
-    for start in 0..changed.len() {
-        if !changed[start] || seen[start] {
-            continue;
-        }
-        let mut stack = vec![start];
-        seen[start] = true;
-        let (mut c0, mut r0, mut c1, mut r1, mut count) = (COLS, rows, 0, 0, 0);
-        while let Some(i) = stack.pop() {
-            let (r, c) = (i / COLS, i % COLS);
-            (c0, r0, c1, r1) = (c0.min(c), r0.min(r), c1.max(c), r1.max(r));
-            count += 1;
-            for dr in -1_i32..=1 {
-                for dc in -1_i32..=1 {
-                    let (nr, nc) = (r as i32 + dr, c as i32 + dc);
-                    if nr < 0 || nc < 0 || nr >= rows as i32 || nc >= COLS as i32 {
-                        continue;
-                    }
-                    let j = nr as usize * COLS + nc as usize;
-                    if changed[j] && !seen[j] {
-                        seen[j] = true;
-                        stack.push(j);
-                    }
-                }
-            }
-        }
-        if count >= 2 {
-            boxes.push((
-                (c1 - c0 + 1) * (r1 - r0 + 1),
-                [
-                    c0 as f32 / COLS as f32,
-                    r0 as f32 / rows as f32,
-                    (c1 + 1) as f32 / COLS as f32,
-                    (r1 + 1) as f32 / rows as f32,
-                ],
-            ));
-        }
-    }
-    boxes.sort_by_key(|b| std::cmp::Reverse(b.0));
-    boxes.into_iter().take(8).map(|(_, b)| b).collect()
-}
-
 /// Keyframes ready to write: annotated, and cropped when the capture is a Screen capture and the
-/// crop is worth it. The second value is the info for `scrawl.json` and the full annotated
-/// frames (for `frames-full/`), present only when something was cropped.
+/// crop is worth it. The second value records crop geometry; no duplicate full images are kept.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn annotate_and_crop(
     selected: Vec<(Keyframe, RgbaFrame)>,
@@ -1751,7 +1666,7 @@ pub fn annotate_and_crop(
     cursor: &[CursorSample],
 ) -> (
     Vec<(Keyframe, RgbaFrame)>,
-    Option<(crate::model::AutocropInfo, Vec<(Keyframe, RgbaFrame)>)>,
+    Option<crate::model::AutocropInfo>,
 ) {
     use crate::render::annotate_keyframe_marks_in_place;
     let plan = settings
@@ -1811,9 +1726,8 @@ pub fn annotate_and_crop(
         return (frames, None);
     };
     let mut cropped = Vec::with_capacity(selected.len());
-    let mut full = Vec::with_capacity(selected.len());
     let mut infos = Vec::with_capacity(selected.len());
-    let (w, h) = (target.frame.width, target.frame.height);
+    let (w, h) = target.frame.logical_size();
     let results: Vec<_> = std::thread::scope(|scope| {
         let workers: Vec<_> = selected
             .into_iter()
@@ -1822,7 +1736,7 @@ pub fn annotate_and_crop(
                 scope.spawn(move || {
                     let out = if crop.kind == CropKind::Full {
                         annotate_keyframe_marks_in_place(&mut raw, &kf, strokes, marks, events);
-                        raw.clone()
+                        raw
                     } else {
                         let mut out = crop_frame(&raw, crop.rect);
                         let view = crop_view(crop.rect, &kf, strokes, marks, events);
@@ -1833,7 +1747,6 @@ pub fn annotate_and_crop(
                             &view.marks,
                             &view.events,
                         );
-                        annotate_keyframe_marks_in_place(&mut raw, &kf, strokes, marks, events);
                         out
                     };
                     let r = crop.rect.map(f64::from);
@@ -1847,57 +1760,24 @@ pub fn annotate_and_crop(
                         reason: crop.reason.clone(),
                         apps: crop.apps.clone(),
                     };
-                    (crop_info, (kf.clone(), out), (kf, raw))
+                    (crop_info, (kf, out))
                 })
             })
             .collect();
         workers.into_iter().map(|w| w.join().unwrap()).collect()
     });
-    for (crop_info, crop_pair, full_pair) in results {
+    for (crop_info, crop_pair) in results {
         infos.push(crop_info);
         cropped.push(crop_pair);
-        full.push(full_pair);
     }
     let info = crate::model::AutocropInfo {
         label: label(&crops).unwrap_or_else(|| "the activity".into()),
-        full_frames: "frames-full".into(),
-        full_contact_sheet: "contact-sheet-full.png".into(),
+        full_frames: String::new(),
+        full_contact_sheet: String::new(),
         crops: infos,
         changes,
     };
-    (cropped, Some((info, full)))
-}
-
-/// Writes the full keyframes and contact sheet that sit beside a cropped bundle's.
-pub fn write_full_frames(
-    dir: &std::path::Path,
-    info: &crate::model::AutocropInfo,
-    frames: &[(Keyframe, RgbaFrame)],
-    sheet: &RgbaFrame,
-) -> anyhow::Result<()> {
-    let out = dir.join(&info.full_frames);
-    std::fs::create_dir_all(&out)?;
-    std::thread::scope(|scope| -> anyhow::Result<()> {
-        let workers: Vec<_> = frames
-            .iter()
-            .map(|(kf, frame)| {
-                let out = &out;
-                scope.spawn(move || -> anyhow::Result<()> {
-                    let name = std::path::Path::new(&kf.file)
-                        .file_name()
-                        .unwrap_or_default();
-                    crate::render::save_png(frame, &out.join(name))
-                })
-            })
-            .collect();
-        crate::render::save_png(sheet, &dir.join(&info.full_contact_sheet))?;
-        for worker in workers {
-            worker
-                .join()
-                .map_err(|_| anyhow::anyhow!("PNG encoding worker panicked"))??;
-        }
-        Ok(())
-    })
+    (cropped, Some(info))
 }
 
 #[cfg(test)]
@@ -1997,6 +1877,23 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_before_the_first_window_snapshot_sees_no_windows() {
+        let windows = [WindowSnapshot {
+            t: 1_000,
+            windows: vec![window(1, "Later", [100, 100, 600, 400], true)],
+        }];
+        let crop = |t| {
+            let input = Input::new(FRAME, 2_000, &[t], &[], &[], &windows, &[], &[]);
+            compute(&input, &Settings::default()).remove(0)
+        };
+        assert_eq!(crop(1_000).snapped, [1]);
+        assert_eq!(crop(1_500).snapped, [1]);
+        let early = crop(500);
+        assert_eq!(early.rect, FULL, "{early:?}");
+        assert!(early.snapped.is_empty(), "{early:?}");
+    }
+
+    #[test]
     fn crop_view_moves_ink_and_clicks_into_the_crop() {
         let r = [0.25, 0.5, 0.75, 1.0];
         let stroke = Stroke {
@@ -2027,7 +1924,7 @@ mod tests {
         let mut frame = solid(100, 50, 0);
         for y in 10..20 {
             for x in 40..60 {
-                frame.rgba[(y * 100 + x) * 4] = 255;
+                frame.rgba_mut()[(y * 100 + x) * 4] = 255;
             }
         }
         let out = crop_frame(&frame, [0.4, 0.2, 0.6, 0.4]);
@@ -2042,7 +1939,7 @@ mod tests {
         for y in 400..800 {
             for x in 1280..1920 {
                 let i = (y * 2560 + x) * 4;
-                big.rgba[i..i + 3].copy_from_slice(&[230, 230, 230]);
+                big.rgba_mut()[i..i + 3].copy_from_slice(&[230, 230, 230]);
             }
         }
         let regions = change_regions(&small, &big);
@@ -2066,7 +1963,7 @@ mod tests {
                 if x % 7 < 4 {
                     for dy in 0..4 {
                         let i = ((y + dy) * 1728 + x) * 4;
-                        frame.rgba[i..i + 3].copy_from_slice(&[20, 20, 20]);
+                        frame.rgba_mut()[i..i + 3].copy_from_slice(&[20, 20, 20]);
                     }
                 }
             }
@@ -2095,12 +1992,12 @@ mod tests {
         for (w, h) in [(640, 360), (320, 180), (1920, 1080)] {
             let mut frame = solid(w, h, 255);
             let last = frame.rgba.len() - 4;
-            frame.rgba[last..last + 3].copy_from_slice(&[0, 0, 0]);
+            frame.rgba_mut()[last..last + 3].copy_from_slice(&[0, 0, 0]);
             let content = Content::from_frame(&frame, [1920.0, 1080.0]);
             assert_eq!((content.cols, content.rows), (640, 360));
         }
         let mut short = solid(640, 360, 255);
-        short.rgba.truncate(640 * 100 * 4);
+        short.rgba_mut().truncate(640 * 100 * 4);
         Content::from_frame(&short, [1920.0, 1080.0]);
     }
 
@@ -2113,8 +2010,9 @@ mod tests {
             t_ms: 0,
             width: w,
             height: h,
-            rgba: (0..len).map(|i| (i * 37 % 251) as u8).collect(),
+            rgba: std::sync::Arc::new((0..len).map(|i| (i * 37 % 251) as u8).collect()),
             badge_top_right: false,
+            mark_badges: Vec::new(),
         };
         let px = |w: u32, h: u32| w as usize * h as usize * 4;
         let mut frames = Vec::new();
@@ -2202,7 +2100,7 @@ mod tests {
                     // Letters with a 4 px space between words.
                     if x % 48 < 44 {
                         let i = (y * 1728 + x) * 4;
-                        frame.rgba[i..i + 3].copy_from_slice(&[220, 220, 220]);
+                        frame.rgba_mut()[i..i + 3].copy_from_slice(&[220, 220, 220]);
                     }
                 }
             }
@@ -2263,8 +2161,103 @@ mod tests {
         assert_eq!(s.min_w, Settings::default().min_w);
     }
 
+    /// Crops for a click and resting cursor at (0.1, 0.8) in keyframe 0 and keyframe 1's
+    /// `change`, with one window at `bounds`.
+    fn crops_with_change(bounds: [i32; 4], change: Rect) -> Vec<Crop> {
+        let windows = vec![WindowSnapshot {
+            t: 0,
+            windows: vec![window(1, "Explorer", bounds, true)],
+        }];
+        let events = [click(1_000, 0.1, 0.8)];
+        let cursor = [CursorSample(1_000, 0.1, 0.8)];
+        let clock = [0.95, 0.95, 0.99, 0.99];
+        let changes = [vec![clock], vec![change]];
+        let input = Input::new(
+            FRAME,
+            10_000,
+            &[1_000, 6_000],
+            &[],
+            &events,
+            &windows,
+            &cursor,
+            &changes,
+        );
+        let crops = compute(&input, &Settings::default());
+        let r = crops[0].rect;
+        assert!(
+            contains(r, [0.1, 0.8, 0.1, 0.8]) && !contains(r, clock),
+            "{r:?}"
+        );
+        crops
+    }
+
     #[test]
-    fn screen_captures_crop_to_the_window_used_and_keep_the_full_frames() {
+    fn a_click_by_the_edge_of_a_big_window_keeps_its_margin() {
+        let frame = TargetFrame {
+            width: 1920.0,
+            height: 1080.0,
+            scale: 1.0,
+            ..FRAME
+        };
+        let windows = [WindowSnapshot {
+            t: 0,
+            windows: vec![window(1, "Editor", [0, 40, 1920, 1040], true)],
+        }];
+        let crop = |y: f32| {
+            let events = [click(1_000, 0.5, y)];
+            let input = Input::new(frame, 2_000, &[1_000], &[], &events, &windows, &[], &[]);
+            let c = compute(&input, &Settings::default()).remove(0);
+            assert_eq!(c.kind, CropKind::Focus, "{c:?}");
+            assert!(contains(c.rect, [0.5, y, 0.5, y]), "{c:?}");
+            assert!(contains(c.within.unwrap(), c.rect), "{c:?}");
+            c.rect
+        };
+        let (edge, middle) = (crop(0.05), crop(0.5));
+        let height = |r: Rect| r[3] - r[1];
+        assert!(
+            (height(edge) - height(middle)).abs() * 1080.0 < 0.5,
+            "edge {edge:?}, middle {middle:?}"
+        );
+    }
+
+    const EXPLORER: [i32; 4] = [0, 670, 540, 370];
+
+    #[test]
+    fn a_panel_that_opens_away_from_the_pointer_joins_its_keyframe() {
+        let panel = [0.70, 0.39, 0.98, 0.97];
+        let c = &crops_with_change(EXPLORER, panel)[1];
+        assert!(
+            contains(c.rect, [0.1, 0.8, 0.1, 0.8]) && contains(c.rect, panel),
+            "{c:?}"
+        );
+        assert_ne!(c.kind, CropKind::Full);
+
+        // Focused inside a big window that the panel is outside of, the panel still survives.
+        let c = &crops_with_change([0, 0, 1200, 1117], panel)[1];
+        assert_eq!(c.kind, CropKind::Focus, "{c:?}");
+        assert!(
+            contains(c.rect, [0.1, 0.8, 0.1, 0.8]) && contains(c.rect, panel),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn repaints_and_small_changes_away_from_the_pointer_stay_out_of_the_crop() {
+        let window = [0.0, 0.59, 0.32, 0.94];
+        for change in [
+            FULL,
+            [0.35, 0.0, 1.0, 1.0],
+            [0.8, 0.1, 0.9, 0.2],
+            [0.0, 0.1, 0.5, 0.78],
+        ] {
+            let c = &crops_with_change(EXPLORER, change)[1];
+            assert_eq!(c.kind, CropKind::Window, "{change:?}: {c:?}");
+            assert!(contains(window, c.rect), "{change:?}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn screen_captures_crop_without_duplicate_full_images() {
         let target = TargetInfo {
             mode: CaptureMode::Display,
             app: None,
@@ -2295,9 +2288,21 @@ mod tests {
             &windows,
             &[],
         );
-        let (info, full) = cropped.expect("cropped");
+        let info = cropped.expect("cropped");
         assert_eq!((frames[0].1.width, frames[0].1.height), (600, 400));
-        assert_eq!((full[0].1.width, full[0].1.height), (1728, 1117));
+        assert!(info.full_frames.is_empty() && info.full_contact_sheet.is_empty());
+        let json = serde_json::to_value(&info).unwrap();
+        assert!(json.get("fullFrames").is_none() && json.get("fullContactSheet").is_none());
+        assert_eq!(
+            serde_json::from_value::<crate::model::AutocropInfo>(json).unwrap(),
+            info
+        );
+        let mut legacy = serde_json::to_value(&info).unwrap();
+        legacy["fullFrames"] = "frames-full".into();
+        legacy["fullContactSheet"] = "contact-sheet-full.png".into();
+        let legacy: crate::model::AutocropInfo = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.full_frames, "frames-full");
+        assert_eq!(legacy.full_contact_sheet, "contact-sheet-full.png");
         let c = &info.crops[0];
         assert_eq!((c.x, c.y, c.width, c.height), (100.0, 100.0, 600.0, 400.0));
         assert_eq!((c.kind, info.label.as_str()), (CropKind::Window, "Finder"));

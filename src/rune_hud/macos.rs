@@ -2,6 +2,13 @@
 //! bar, in it, or out of the notch (`hud_placement`), from `NSScreen`'s
 //! metrics, and kept on every Space. The main thread's pump hands it the
 //! listener's events.
+//!
+//! A start's reveal needs no extra pre-paint here: the HUD's overlay prewarms
+//! and macOS keeps its panel, so Rune commits and draws the reveal frame into
+//! that retained panel at alpha zero before it orders the panel in
+//! (`show_fading` → `refresh_for_reveal_at`), and the first frame on screen
+//! is the current one. The pump only has to keep frames coming while
+//! [`DictationIndicatorUi::animating`] is true.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -12,7 +19,7 @@ use objc2_app_kit::{
     NSApplication, NSEvent, NSScreen, NSStatusBar, NSWindow, NSWindowCollectionBehavior,
 };
 use objc2_foundation::{NSNumber, NSRect, NSString};
-use rune::{DisplayTarget, OverlayHandle, OverlayPlacement};
+use rune::{DisplayTarget, NativeDisplayId, OverlayHandle, OverlayPlacement};
 
 use super::{Hud, HudEvent, HudSender, LIVE_TEXT_GAP, WINDOW, rehome, set_live_text};
 use crate::app_settings::IndicatorPosition;
@@ -22,14 +29,10 @@ use crate::rune_ui::live_text::Spot;
 /// `NSStatusWindowLevel`: over other apps' windows, under the menu bar.
 const STATUS_LEVEL: isize = 25;
 
-/// The screen under the pointer (else the main one) as `hud_placement`
-/// reads it, the primary screen's top, which Rune's global space hangs
-/// from, the screen's backing scale, and its `NSScreenNumber`, which Rune's
-/// `NativeDisplayId::MacOS` pins an overlay to.
-pub(crate) fn pointer_screen(
+fn pointer_screen_at(
     mtm: MainThreadMarker,
+    pointer: (f64, f64),
 ) -> Option<(hud_placement::Screen, f64, f64, Option<u32>)> {
-    let pointer = NSEvent::mouseLocation();
     let screens = NSScreen::screens(mtm);
     let primary = screens.iter().next()?;
     // The half-open rule Rune resolves `UnderPointer` with (closed at a
@@ -41,39 +44,61 @@ pub(crate) fn pointer_screen(
         .iter()
         .find(|screen| {
             let frame = screen.frame();
-            pointer.x >= frame.origin.x
-                && pointer.x < frame.origin.x + frame.size.width
-                && pointer.y > frame.origin.y
-                && pointer.y <= frame.origin.y + frame.size.height
+            pointer.0 >= frame.origin.x
+                && pointer.0 < frame.origin.x + frame.size.width
+                && pointer.1 > frame.origin.y
+                && pointer.1 <= frame.origin.y + frame.size.height
         })
         .or_else(|| NSScreen::mainScreen(mtm))?;
-    let rect = |r: NSRect| hud_placement::Rect {
-        x: r.origin.x,
-        y: r.origin.y,
-        width: r.size.width,
-        height: r.size.height,
-    };
-    let metrics = hud_placement::Screen {
-        frame: rect(screen.frame()),
-        visible: rect(screen.visibleFrame()),
-        safe_top: screen.safeAreaInsets().top,
-        aux_left: screen.auxiliaryTopLeftArea().size.width,
-        aux_right: screen.auxiliaryTopRightArea().size.width,
-        bar: NSStatusBar::systemStatusBar().thickness(),
-    };
     Some((
-        metrics,
+        screen_metrics(&screen),
         primary.frame().origin.y + primary.frame().size.height,
         screen.backingScaleFactor(),
         screen_number(&screen),
     ))
 }
 
+/// The screen under the pointer (else the main one) as `hud_placement`
+/// reads it, the primary screen's top, which Rune's global space hangs
+/// from, the screen's backing scale, and its `NSScreenNumber`, which Rune's
+/// `NativeDisplayId::MacOS` pins an overlay to.
+pub(crate) fn pointer_screen(
+    mtm: MainThreadMarker,
+) -> Option<(hud_placement::Screen, f64, f64, Option<u32>)> {
+    let pointer = NSEvent::mouseLocation();
+    pointer_screen_at(mtm, (pointer.x, pointer.y))
+}
+
+fn screen_metrics(screen: &NSScreen) -> hud_placement::Screen {
+    let rect = |r: NSRect| hud_placement::Rect {
+        x: r.origin.x,
+        y: r.origin.y,
+        width: r.size.width,
+        height: r.size.height,
+    };
+    hud_placement::Screen {
+        frame: rect(screen.frame()),
+        visible: rect(screen.visibleFrame()),
+        safe_top: screen.safeAreaInsets().top,
+        aux_left: screen.auxiliaryTopLeftArea().size.width,
+        aux_right: screen.auxiliaryTopRightArea().size.width,
+        bar: NSStatusBar::systemStatusBar().thickness(),
+    }
+}
+
+/// Metrics for the display whose `NSScreenNumber` (`CGDirectDisplayID`) is `id`.
+pub(crate) fn screen_by_id(mtm: MainThreadMarker, id: u32) -> Option<hud_placement::Screen> {
+    NSScreen::screens(mtm)
+        .iter()
+        .find(|screen| screen_number(screen) == Some(id))
+        .map(|screen| screen_metrics(&screen))
+}
+
 /// The screen's `NSScreenNumber` (`CGDirectDisplayID`), the id Rune's
 /// `NativeDisplayId::MacOS` matches: winit reports a monitor's native id
 /// the same way (`CGDisplayGetDisplayIDFromUUID`), so a measured notch can
 /// pin the panel to the display it was read on.
-fn screen_number(screen: &NSScreen) -> Option<u32> {
+pub(crate) fn screen_number(screen: &NSScreen) -> Option<u32> {
     let description = screen.deviceDescription();
     let key = NSString::from_str("NSScreenNumber");
     let number = description.objectForKey(&key)?;
@@ -86,10 +111,7 @@ fn content(island_spread: f32) -> hud_placement::Content {
     let (width, height) = WINDOW;
     hud_placement::Content {
         window: (f64::from(width), f64::from(height)),
-        plate: (
-            f64::from(width) - 24.0,
-            f64::from(crate::rune_hud::dot_scope::PLATE_HEIGHT),
-        ),
+        plate: (f64::from(width) - 24.0, f64::from(super::plate_height())),
         island_spread: f64::from(island_spread),
     }
 }
@@ -159,13 +181,33 @@ fn apply_behavior(panel: &NSWindow) {
     panel.setCollectionBehavior(intended_behavior());
 }
 
-/// Orders the panel out, applies its behaviors, and orders it back in
-/// regardless, so the window server applies them to whichever Space is active.
+/// The behaviors a re-home orders the panel in with: the intended ones with
+/// `MoveToActiveSpace` in place of `CanJoinAllSpaces` (AppKit takes only one
+/// of the two). Writing the intended mask back does not move a panel the
+/// window server has tied to one Space, notably another application's
+/// full-screen Space while Hex is a Regular (Dock) app (#2875); ordering it in
+/// with this one should put it on the active Space, as AppKit documents for
+/// `MoveToActiveSpace` (not yet observed fixing #2875 on hardware).
+fn pull_behavior() -> NSWindowCollectionBehavior {
+    let all_spaces = NSWindowCollectionBehavior::CanJoinAllSpaces.0;
+    NSWindowCollectionBehavior(
+        (intended_behavior().0 & !all_spaces) | NSWindowCollectionBehavior::MoveToActiveSpace.0,
+    )
+}
+
+/// Orders the panel out, orders it back in regardless with
+/// [`pull_behavior`] so it should land on whichever Space is active, then
+/// writes the intended behaviors so it joins every Space from there. That
+/// write has no clear first, unlike [`apply_behavior`]: the mask is
+/// [`pull_behavior`] at that point, so the write is a change AppKit applies,
+/// and a clear would leave the shown panel without `FullScreenAuxiliary` on
+/// another application's full-screen Space, which could move it off again.
 /// This reorders the panel but leaves Rune's presence state and alpha alone.
 fn rehome_panel(panel: &NSWindow) {
     panel.orderOut(None);
-    apply_behavior(panel);
+    panel.setCollectionBehavior(pull_behavior());
     panel.orderFrontRegardless();
+    panel.setCollectionBehavior(intended_behavior());
 }
 
 /// The pump's handle on the HUD (main thread).
@@ -175,8 +217,12 @@ pub(crate) struct DictationIndicatorUi {
     /// new window, with a new number, when it remakes the overlay.
     panel: Option<(u32, Retained<NSWindow>)>,
     /// This show's re-home attempts: a stranding gets a bounded few, and a
-    /// panel seen on the active Space or a hide starts the budget over.
+    /// panel seen on the active Space, a hide, or a new dictation starts the
+    /// budget over.
     rehome: rehome::Rehome,
+    /// A hide was sent for a finished HUD stranded on another Space, and
+    /// `shown` has not flipped yet: send it once.
+    hiding_stranded: bool,
 }
 
 impl DictationIndicatorUi {
@@ -185,17 +231,27 @@ impl DictationIndicatorUi {
             hud,
             panel: None,
             rehome: rehome::Rehome::default(),
+            hiding_stranded: false,
         }
     }
 
     pub(crate) fn handle(&mut self, event: HudEvent) {
+        if matches!(&event, HudEvent::Started) {
+            // Each dictation gets its own re-home attempts, even when a
+            // stranded HUD never got to hide since the last one (#3690).
+            self.rehome.started();
+            self.hiding_stranded = false;
+        }
         self.hud.send(event);
     }
 
     /// Whether the HUD wants the display's frames: the pump ticks every
-    /// frame only while it does.
+    /// frame only while it is both shown and animating.
     pub(crate) fn animating(&self) -> bool {
-        self.hud.animating.load(Ordering::Acquire)
+        super::wants_frame(
+            self.hud.animating.load(Ordering::Acquire),
+            self.hud.shown.load(Ordering::Acquire),
+        )
     }
 
     /// Keeps a showing HUD on the pointer's screen and the active Space, and
@@ -206,16 +262,17 @@ impl DictationIndicatorUi {
         if !shown {
             // Each show gets a fresh budget.
             self.rehome.hide();
-        } else if let Some(mtm) = MainThreadMarker::new() {
+            self.hiding_stranded = false;
+            return;
+        }
+        if let Some(mtm) = MainThreadMarker::new() {
             self.rehome_on_active_space(mtm);
         }
         if !animating {
             return;
         }
         self.hud.overlay.update_if(|hud, _| {
-            if hud.shown.load(Ordering::Acquire) {
-                hud.show();
-            }
+            hud.sync_placement();
             false
         });
     }
@@ -284,15 +341,17 @@ impl DictationIndicatorUi {
     /// Puts a shown HUD back on the active Space. Changing the activation
     /// policy (the Dock icon follows Settings) can tie Rune's panel to one
     /// Space while AppKit still reports `CanJoinAllSpaces`, and Rune repairs
-    /// that only as its panel shows (#1084). Clearing the mask and setting the
-    /// intended one back makes the window server apply it again; the panel is
-    /// ordered out and back in, so this reorders the panel but leaves Rune's
+    /// that only as its panel shows (#1084). The panel is ordered out and back
+    /// in with `MoveToActiveSpace`, then given the intended mask again
+    /// ([`rehome_panel`], #2875), so this reorders the panel but leaves Rune's
     /// presence state and alpha alone. The window server applies that later,
     /// so an attempt is judged, and logged, only on a later tick: one that
     /// still finds the panel elsewhere after [`rehome::wait`] counts it and
     /// tries again with a longer wait, for at most [`rehome::MAX_REPAIRS`]
-    /// attempts, reset when the panel is seen on the active Space or the HUD
-    /// hides, so a repair that did not take cannot loop.
+    /// attempts, reset when the panel is seen on the active Space, the HUD
+    /// hides, or a dictation starts, so a repair that did not take cannot
+    /// loop. A finished HUD left stranded is hidden there
+    /// ([`Self::hide_if_stranded_and_done`]).
     fn rehome_on_active_space(&mut self, mtm: MainThreadMarker) {
         let Some((number, panel)) = self.panel(mtm) else {
             return;
@@ -338,10 +397,50 @@ impl DictationIndicatorUi {
         if decision.repair == rehome::Repair::Rehome {
             rehome_panel(&panel);
         }
+        self.hide_if_stranded_and_done(number, located);
+    }
+
+    /// Hides a HUD whose dictation ended while its panel is stuck on another
+    /// Space after every re-home failed. The HUD hides itself only from a
+    /// drawn frame, and a panel on a Space the user is not on draws none, so
+    /// it stayed "shown" there across later dictations, each of which then
+    /// reused the stuck panel instead of showing afresh (#2875, #3690). A
+    /// recording's HUD is left alone so its attempts can still land.
+    fn hide_if_stranded_and_done(&mut self, number: u32, located: rehome::Located) {
+        if self.hiding_stranded
+            || located != rehome::Located::Elsewhere
+            || !self.rehome.spent()
+            || self.hud.recording.load(Ordering::Acquire)
+        {
+            return;
+        }
+        self.hiding_stranded = true;
+        tracing::info!(
+            window = number,
+            "the dictation HUD finished on another Space; hiding it there"
+        );
+        self.hud.overlay.update_if(|hud, _| {
+            let shown = hud.is_shown();
+            hud.hide();
+            shown
+        });
     }
 }
 
 impl Hud {
+    pub(super) fn placed(&self) -> Option<hud_placement::Placed> {
+        match self.presence {
+            super::HudPresence::Shown { placed } => placed,
+            super::HudPresence::Hidden => None,
+        }
+    }
+
+    pub(super) fn set_placed(&mut self, next: hud_placement::Placed) {
+        if let super::HudPresence::Shown { placed } = &mut self.presence {
+            *placed = Some(next);
+        }
+    }
+
     /// With the HUD hidden, the live text starts where its plate would sit
     /// under the menu bar.
     pub(super) fn place_live_text_without_hud(&self) {
@@ -350,7 +449,13 @@ impl Hud {
             return;
         };
         let content = content(0.0);
-        let placed = hud_placement::place(Default::default(), &screen, content, false);
+        let placed = hud_placement::place(
+            Default::default(),
+            &screen,
+            content,
+            false,
+            hud_placement::BOTTOM_OFFSET,
+        );
         let (top, _) = hud_placement::plate_span(&placed, content);
         set_live_text(Spot::Global {
             x: (screen.frame.x + screen.frame.width / 2.0) as f32,
@@ -360,11 +465,19 @@ impl Hud {
     }
 
     pub(super) fn place_on_pointer_screen(&mut self, overlay: &OverlayHandle<Hud>) {
-        let Some((mut metrics, primary_top, _, _)) =
-            MainThreadMarker::new().and_then(pointer_screen)
-        else {
+        let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
+        let location = NSEvent::mouseLocation();
+        let pointer = (location.x, location.y);
+        let Some((mut metrics, primary_top, _, display)) = pointer_screen_at(mtm, pointer) else {
+            return;
+        };
+        let classic = crate::labs::classic_indicator();
+        if self.was_classic != classic {
+            self.was_classic = classic;
+            self.clear_placement();
+        }
         let tuning = self.model.tuning();
         if tuning.pretend_notch {
             metrics = metrics.pretending_notch();
@@ -372,40 +485,78 @@ impl Hud {
         let (width, height) = WINDOW;
         let content = content(tuning.island_spread);
         // Labs' notch indicator takes any shown position on a notched screen;
-        // Hidden and flat screens leave HUD Lab's placement standing.
+        // Classic indicator draws its own slim bar below the notch instead.
         let ears = hud_placement::notch_placement(
-            crate::labs::notch_indicator(),
+            !classic && crate::labs::notch_indicator(),
             self.position,
             &metrics,
             content,
         );
-        let placed = ears.unwrap_or_else(|| {
-            hud_placement::place(
-                tuning.placement,
+        // Labs › Indicator follows mouse takes any shown position, the notch
+        // included; Hidden never reaches here. The pump places a shown HUD on
+        // every frame, so it follows the pointer while it moves.
+        let follow = crate::labs::indicator_follows_mouse()
+            .then(|| hud_placement::near_pointer(&metrics, content, pointer));
+        let bottom = self.position == IndicatorPosition::Bottom;
+        let gap = crate::labs::hud_bottom_gap();
+        // Beside the pointer it isn't on an edge; on one, the overlay dock
+        // moves it past the meeting capsules and Annotate's surfaces there.
+        let placed = match follow {
+            Some(placed) => {
+                super::dock::release();
+                placed
+            }
+            None => super::dock::clear(
+                ears.unwrap_or_else(|| {
+                    hud_placement::place(tuning.placement, &metrics, content, bottom, gap)
+                }),
                 &metrics,
                 content,
-                self.position == IndicatorPosition::Bottom,
-            )
-        });
+                display,
+                || hud_placement::place(Default::default(), &metrics, content, bottom, gap),
+            ),
+        };
         set_live_text(live_text_beside(&placed, &metrics, content, primary_top));
-        if self.placed == Some(placed) {
+        // `placed` carries the display's absolute coordinates, so moving the
+        // pointer to another display changes it (a mirrored set is one
+        // NSScreen); the pinned display is re-sent with the new rect.
+        if self.placed() == Some(placed) {
             return;
         }
-        if self.placed.map(|old| old.over_menu_bar) != Some(placed.over_menu_bar) {
+        if self.placed().map(|old| old.over_menu_bar) != Some(placed.over_menu_bar) {
             // Above the menu bar and its status items, below their menus.
             overlay.set_macos_level(STATUS_LEVEL + isize::from(placed.over_menu_bar));
         }
-        self.placed = Some(placed);
+        self.set_placed(placed);
         self.layout = placed.layout;
         self.model.set_island(placed.layout.island);
-        // Rune's global rect: points from the primary screen's top-left, y down.
         let (x, top) = placed.top_left;
-        overlay.set_display(DisplayTarget::Primary);
-        overlay.set_placement(Some(OverlayPlacement::Rect {
-            x: x as f32,
-            y: (primary_top - top) as f32,
-            width,
-            height,
-        }));
+        match display {
+            // Pin the overlay to the screen the placement was measured on,
+            // with a rect in that screen's own top-down points. In Rune's
+            // AppKit path this resolves to the same frame as the global Primary
+            // rect; the pin keeps the request's display explicit.
+            Some(id) => {
+                let (local_x, local_y) = hud_placement::local_rect(placed.top_left, metrics.frame);
+                overlay.set_display(DisplayTarget::Native(NativeDisplayId::MacOS(id)));
+                overlay.set_placement(Some(OverlayPlacement::Rect {
+                    x: local_x as f32,
+                    y: local_y as f32,
+                    width,
+                    height,
+                }));
+            }
+            // No screen number: keep the old global rect against the primary,
+            // the only space Rune documents for a Rect there.
+            None => {
+                overlay.set_display(DisplayTarget::Primary);
+                overlay.set_placement(Some(OverlayPlacement::Rect {
+                    x: x as f32,
+                    y: (primary_top - top) as f32,
+                    width,
+                    height,
+                }));
+            }
+        }
     }
 }

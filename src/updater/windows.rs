@@ -10,6 +10,7 @@
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use color_eyre::eyre::{Result, WrapErr, bail};
 use fs2::FileExt;
@@ -43,6 +44,13 @@ const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstal
 /// The activated `hex.exe`.
 #[derive(Clone, Debug)]
 pub struct Staged(PathBuf);
+
+#[cfg(test)]
+impl Staged {
+    pub fn dummy() -> Self {
+        Self(PathBuf::new())
+    }
+}
 
 /// Why this copy of Hex can't update itself; the window says so beside
 /// Download update, with what to do.
@@ -216,9 +224,18 @@ pub fn stage(file: &Path, console: Option<&Path>, version: &str) -> Result<Stage
     let console_staging = support.join("updates").join("hex.com.staging");
     let _ = fs::remove_file(&staging);
     let _ = fs::remove_file(&console_staging);
-    fs::copy(file, &staging)?;
+    // Both paths live under %APPDATA%\hex\updates on the same NTFS volume:
+    // hard-linking avoids writing the entire binary a second time and avoids an
+    // extra Defender on-close scan, falling back to copy across volumes.
+    link_or_copy(file, &staging)?;
+    // Flush before running `--version` so Windows never stalls image mapping on
+    // dirty cache pages (covering the cross-volume copy fallback too); running
+    // `validate_executable` on this flushed inode warms both Defender and the
+    // image loader ahead of `activate`.
+    sync_file(&staging)?;
     if let Some(console) = console {
-        fs::copy(console, &console_staging)?;
+        link_or_copy(console, &console_staging)?;
+        sync_file(&console_staging)?;
     }
     let console_staging = console.map(|_| console_staging);
     let activation = validate_executable(&staging, version)
@@ -240,8 +257,8 @@ pub fn stage(file: &Path, console: Option<&Path>, version: &str) -> Result<Stage
     if let Err(error) = crate::windows::login_item::repoint(&executable) {
         tracing::warn!(%error, "could not repoint Launch at login to the updated Hex");
     }
-    if let Err(error) = repoint_start_menu_shortcut(&executable) {
-        tracing::warn!(%error, "could not repoint the Start Menu shortcut to the updated Hex");
+    if let Err(error) = repoint_shortcuts(&support, &executable) {
+        tracing::warn!(%error, "could not repoint shortcuts to the updated Hex");
     }
     if let Err(error) = update_uninstall_entry(version) {
         tracing::warn!(%error, "could not update the Apps & Features version");
@@ -279,41 +296,214 @@ pub fn verify_authenticode(file: &Path, signer: &str) -> Result<()> {
     Ok(())
 }
 
-/// Retarget the installer-created Start Menu shortcut at the activated
-/// version, so pinned and Start Menu launches follow updates. Only a
-/// shortcut carrying the installer's managed description is touched.
-fn repoint_start_menu_shortcut(executable: &Path) -> Result<()> {
+/// Retarget every shortcut that belongs to this install in one PowerShell
+/// run: the Start Menu, Desktop, and taskbar pins. Only a shortcut whose
+/// target is `hex.exe` in this install's `versions\<version>` folder is
+/// touched; its arguments and name stay, and an icon from an old version
+/// follows. A managed Start Menu link that still exists but reads as empty
+/// (zero-filled, for example) is recreated as the installer writes it. One bad
+/// folder or file never stops the rest.
+fn repoint_shortcuts(support: &Path, executable: &Path) -> Result<()> {
     let Some(appdata) = dirs::config_dir() else {
         return Ok(());
     };
-    let shortcut = appdata.join(r"Microsoft\Windows\Start Menu\Programs\Hex.lnk");
-    if !shortcut.exists() {
-        return Ok(());
-    }
-    let status = background_process::command("powershell.exe")
+    let folders = shortcut_folders(&appdata, dirs::desktop_dir());
+    retarget_shortcuts(&folders, support, executable)
+}
+
+/// The Start Menu Programs root, the taskbar pins folder, and the Desktop
+/// from `dirs::desktop_dir` (so OneDrive redirection is followed), in that
+/// order: the Desktop may be a slow network location, so it goes last. An
+/// absent Desktop is empty and skipped.
+fn shortcut_folders(appdata: &Path, desktop: Option<PathBuf>) -> [PathBuf; 3] {
+    [
+        appdata.join(r"Microsoft\Windows\Start Menu\Programs"),
+        appdata.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"),
+        desktop.unwrap_or_default(),
+    ]
+}
+
+/// Runs the one PowerShell process over `folders` and waits for it with a
+/// bound: `stage` holds the update lock meanwhile, and a redirected Desktop on
+/// an unreachable network share can stall a shortcut read. `support\updates`
+/// holds the temporary link each save replaces its shortcut with; it is
+/// created here and cleared after the run.
+fn retarget_shortcuts(folders: &[PathBuf; 3], support: &Path, executable: &Path) -> Result<()> {
+    let [programs, taskbar, desktop] = folders;
+    let staging = support.join("updates");
+    fs::create_dir_all(&staging).wrap_err("could not create the shortcut staging folder")?;
+    let mut child = background_process::command("powershell.exe")
         .args([
             "-NoProfile",
+            "-NonInteractive",
             "-WindowStyle",
             "Hidden",
             "-Command",
-            "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:HEX_SHORTCUT); \
-             if ($s.Description -eq 'Hex managed install') { \
-             $s.TargetPath = $env:HEX_EXECUTABLE; \
-             $s.WorkingDirectory = (Split-Path -Parent $env:HEX_EXECUTABLE); \
-             $s.Save() }",
+            SHORTCUT_REPOINT_SCRIPT,
         ])
-        .env("HEX_SHORTCUT", &shortcut)
+        .env("HEX_PROGRAMS", programs)
+        .env("HEX_DESKTOP", desktop)
+        .env("HEX_TASKBAR", taskbar)
+        .env("HEX_VERSIONS", support.join("versions"))
+        .env("HEX_STAGING", &staging)
         .env("HEX_EXECUTABLE", executable)
+        .env_remove("PSModulePath")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .wrap_err("could not update the Start Menu shortcut")?;
+        .spawn()
+        .wrap_err("could not update shortcuts")?;
+    let waited = wait_for_exit(&mut child);
+    // A killed PowerShell can leave its temporary link behind; it never became
+    // a shortcut, and the next run removes it before using the path again.
+    let _ = fs::remove_file(staging.join("shortcut.tmp.lnk"));
+    let status = waited?;
     if !status.success() {
-        bail!("the Start Menu shortcut update exited with {status}");
+        bail!("the shortcut update exited with {status}");
     }
     Ok(())
 }
+
+/// How long the shortcut update may run before the update lock is released:
+/// cold PowerShell on a slow ARM machine can take many seconds.
+const SHORTCUT_UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Same-volume NTFS hard link with copy fallback.
+fn link_or_copy(source: &Path, target: &Path) -> std::io::Result<()> {
+    fs::hard_link(source, target).or_else(|_| fs::copy(source, target).map(|_| ()))
+}
+
+/// Waits for `child` via `WaitForSingleObject` without blocking Hex's update
+/// lock forever: a redirected Desktop on an unreachable network share can keep
+/// PowerShell from finishing.
+fn wait_for_exit(child: &mut std::process::Child) -> Result<std::process::ExitStatus> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let timeout_ms = SHORTCUT_UPDATE_TIMEOUT.as_millis().min(u32::MAX as u128) as u32;
+    // SAFETY: `child` owns its process handle for the duration of this wait.
+    let wait = unsafe { WaitForSingleObject(child.as_raw_handle(), timeout_ms) };
+    if wait == WAIT_OBJECT_0 {
+        return child
+            .wait()
+            .wrap_err("could not read the shortcut update exit status");
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    bail!(
+        "the shortcut update did not finish within {} s",
+        SHORTCUT_UPDATE_TIMEOUT.as_secs()
+    );
+}
+
+/// Every path arrives as an environment variable, so no path is interpolated
+/// into the script and its quoting cannot break out of it. A Start Menu link
+/// that still exists but reads as empty (zero-filled, for example) is
+/// recreated as the installer writes it. Every save writes a flushed temporary
+/// link beside the update and replaces the shortcut with it on the same
+/// volume; another volume or a failed replace falls back to the old in-place
+/// save, or copies the new link back when the replace lost the shortcut, and
+/// the recreated broken link is copied over instead. Each folder and each file
+/// is independent: a missing folder or a failed save leaves the rest alone,
+/// and the failure still reaches `stage`'s warning.
+const SHORTCUT_REPOINT_SCRIPT: &str = "\
+    $ErrorActionPreference = 'Stop'; \
+    $shell = New-Object -ComObject WScript.Shell; \
+    $executable = $env:HEX_EXECUTABLE; \
+    $working = if ($env:USERPROFILE) { $env:USERPROFILE } else { [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($executable))) }; \
+    $versions = $env:HEX_VERSIONS.TrimEnd('\\') + '\\'; \
+    $staging = $env:HEX_STAGING; \
+    $temp = if ($staging) { Join-Path $staging 'shortcut.tmp.lnk' } else { '' }; \
+    $folders = @($env:HEX_PROGRAMS, $env:HEX_TASKBAR, $env:HEX_DESKTOP); \
+    $failed = $false; \
+    $programs = $env:HEX_PROGRAMS; \
+    if ($programs) { \
+      try { \
+        $managed = Join-Path $programs 'Hex.lnk'; \
+        $broken = $false; \
+        if (Test-Path -LiteralPath $managed -PathType Leaf -ErrorAction SilentlyContinue) { \
+          try { $existing = $shell.CreateShortcut($managed); if (-not [string]$existing.TargetPath) { $broken = $true } } catch { $broken = $true } } \
+        if ($broken) { \
+          if (-not $temp) { throw 'no shortcut staging folder' } \
+          if (Test-Path -LiteralPath $temp -ErrorAction SilentlyContinue) { Remove-Item -LiteralPath $temp -Force } \
+          $fresh = $shell.CreateShortcut($temp); \
+          $fresh.TargetPath = $executable; \
+          $fresh.Arguments = 'app'; \
+          $fresh.Description = 'Hex managed install'; \
+          $fresh.WorkingDirectory = $working; \
+          $fresh.Save(); \
+          $fs = [IO.File]::Open($temp, 'Open', 'ReadWrite'); \
+          $fs.Flush($true); \
+          $fs.Close(); \
+          $replaced = $false; \
+          if ([string]::Equals([IO.Path]::GetPathRoot($temp), [IO.Path]::GetPathRoot($managed), [StringComparison]::OrdinalIgnoreCase)) { \
+            try { [IO.File]::Replace($temp, $managed, [NullString]::Value); $replaced = $true } catch { } } \
+          if (-not $replaced) { Copy-Item -LiteralPath $temp -Destination $managed -Force } \
+          Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue } \
+      } catch { \
+        $failed = $true; \
+        if ($temp -and (Test-Path -LiteralPath $temp -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue } } } \
+    foreach ($folder in $folders) { \
+      if (-not $folder) { continue } \
+      try { \
+        if (-not (Test-Path -LiteralPath $folder -ErrorAction SilentlyContinue)) { continue } \
+        foreach ($file in @(Get-ChildItem -LiteralPath $folder -Force -Filter '*.lnk' -File -ErrorAction SilentlyContinue)) { \
+          if (($file.Attributes -band 0x441000) -ne 0) { continue } \
+          $matched = $false; \
+          try { \
+            $s = $shell.CreateShortcut($file.FullName); \
+            $target = [string]$s.TargetPath; \
+            if (-not $target -or -not $target.StartsWith($versions, [StringComparison]::OrdinalIgnoreCase)) { continue } \
+            if ([IO.Path]::GetFileName($target) -ine 'hex.exe') { continue } \
+            $relative = $target.Substring($versions.Length).Split('\\'); \
+            if ($relative.Count -ne 2 -or -not $relative[0]) { continue } \
+            $matched = $true; \
+            $changed = $false; \
+            $newIcon = ''; \
+            if (-not [string]::Equals($s.TargetPath, $executable, [StringComparison]::OrdinalIgnoreCase)) { $changed = $true } \
+            if (-not [string]::Equals($s.WorkingDirectory, $working, [StringComparison]::OrdinalIgnoreCase)) { $changed = $true } \
+            $icon = [string]$s.IconLocation; \
+            $comma = $icon.LastIndexOf(','); \
+            $iconPath = if ($comma -ge 0) { $icon.Substring(0, $comma) } else { $icon }; \
+            $cleanIcon = [Environment]::ExpandEnvironmentVariables($iconPath.Trim().Trim('\"')); \
+            if ($cleanIcon.StartsWith($versions, [StringComparison]::OrdinalIgnoreCase)) { \
+              $iconRelative = $cleanIcon.Substring($versions.Length).Split('\\'); \
+              if ($iconRelative.Count -eq 2 -and $iconRelative[0] -and $iconRelative[1] -ieq 'hex.exe') { \
+                $index = if ($comma -ge 0) { $icon.Substring($comma) } else { ',0' }; \
+                $newIcon = $executable + $index; \
+                if (-not [string]::Equals($icon, $newIcon, [StringComparison]::OrdinalIgnoreCase)) { $changed = $true } } } \
+            if ($changed) { \
+              if (-not $temp) { throw 'no shortcut staging folder' } \
+              if (Test-Path -LiteralPath $temp -ErrorAction SilentlyContinue) { Remove-Item -LiteralPath $temp -Force } \
+              Copy-Item -LiteralPath $file.FullName -Destination $temp -Force; \
+              [IO.File]::SetAttributes($temp, [IO.FileAttributes]::Normal); \
+              $s = $shell.CreateShortcut($temp); \
+              $s.TargetPath = $executable; \
+              $s.WorkingDirectory = $working; \
+              if ($newIcon) { $s.IconLocation = $newIcon } \
+              $s.Save(); \
+              $fs = [IO.File]::Open($temp, 'Open', 'ReadWrite'); \
+              $fs.Flush($true); \
+              $fs.Close(); \
+              $replaced = $false; \
+              if ([string]::Equals([IO.Path]::GetPathRoot($temp), [IO.Path]::GetPathRoot($file.FullName), [StringComparison]::OrdinalIgnoreCase)) { \
+                try { [IO.File]::Replace($temp, $file.FullName, [NullString]::Value); $replaced = $true } catch { } } \
+              if (-not $replaced) { \
+                if (-not (Test-Path -LiteralPath $file.FullName -ErrorAction SilentlyContinue)) { \
+                  Copy-Item -LiteralPath $temp -Destination $file.FullName -Force } \
+                else { \
+                  $orig = $shell.CreateShortcut($file.FullName); \
+                  $orig.TargetPath = $executable; \
+                  $orig.WorkingDirectory = $working; \
+                  if ($newIcon) { $orig.IconLocation = $newIcon } \
+                  $orig.Save() } } \
+              Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue } \
+          } catch { \
+            if ($matched) { $failed = $true }; \
+            if ($temp -and (Test-Path -LiteralPath $temp -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue } } } \
+      } catch { } } \
+    if ($failed) { exit 1 }";
 
 /// Show the activated version in Apps & Features when Setup.exe installed
 /// Hex; script installs have no entry and are left alone.
@@ -510,17 +700,17 @@ pub(super) fn activate(
     let executable = version_dir.join("hex.exe");
     let staged = version_dir.join("hex.exe.partial");
     let _ = fs::remove_file(&staged);
-    fs::rename(staging, &staged)?;
+    crate::durable::rename_atomic(staging, &staged)?;
     // FlushFileBuffers requires write access on Windows, unlike fsync.
     sync_file(&staged)?;
-    fs::rename(&staged, &executable)?;
+    crate::durable::rename_atomic(&staged, &executable)?;
     if let Some(console) = console {
         let installed = version_dir.join("hex.com");
         let staged = version_dir.join("hex.com.partial");
         let _ = fs::remove_file(&staged);
-        fs::rename(console, &staged)?;
+        crate::durable::rename_atomic(console, &staged)?;
         sync_file(&staged)?;
-        fs::rename(&staged, &installed)?;
+        crate::durable::rename_atomic(&staged, &installed)?;
         validate_console(&installed, version)?;
     }
 
@@ -531,7 +721,7 @@ pub(super) fn activate(
     let pointer_partial = support.join("current-version.partial");
     fs::write(&pointer_partial, format!("{version}\n"))?;
     sync_file(&pointer_partial)?;
-    fs::rename(&pointer_partial, &pointer)?;
+    crate::durable::rename_atomic(&pointer_partial, &pointer)?;
 
     let running = crate::VERSION;
     for entry in fs::read_dir(&versions)? {
@@ -554,22 +744,37 @@ pub(super) fn activate(
 /// only starts the new version when the old process has actually exited, so
 /// a slow shutdown can never produce two running instances.
 pub fn restart_into(staged: &Staged) -> Result<()> {
-    background_process::command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &restart_script(std::process::id()),
-        ])
-        .env("HEX_EXECUTABLE", &staged.0)
+    spawn_restart_watcher(std::process::id(), &staged.0)?;
+    Ok(())
+}
+
+fn spawn_restart_watcher(pid: u32, executable: &Path) -> Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+    let script = restart_script(pid);
+    let mut cmd = background_process::command("powershell.exe");
+    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .env("HEX_EXECUTABLE", executable)
         .env_remove("PSModulePath")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        cmd.current_dir(home);
+    }
+    // Break away from any parent Job Object so exiting Hex to apply the update
+    // cannot terminate the restart watcher; fall back if the job forbids it.
+    // Do not combine DETACHED_PROCESS with CREATE_NO_WINDOW: Windows ignores
+    // CREATE_NO_WINDOW when DETACHED_PROCESS is set, and Windows PowerShell 5.1
+    // exits 0 before running -Command when detached from a console.
+    let base_flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+    cmd.creation_flags(base_flags | CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
-        .wrap_err("could not schedule the updated Hex version")?;
-    Ok(())
+        .or_else(|_| cmd.creation_flags(base_flags).spawn())
+        .wrap_err("could not schedule the updated Hex version")
 }
 
 /// The watcher waits on its own handle to the old process and asks that
@@ -580,7 +785,8 @@ fn restart_script(pid: u32) -> String {
     format!(
         "$old = Get-Process -Id {pid} -ErrorAction SilentlyContinue; \
          if ($old -and -not $old.WaitForExit(300000)) {{ exit 1 }}; \
-         Start-Process -FilePath $env:HEX_EXECUTABLE -ArgumentList 'app'"
+         $cwd = if ($env:USERPROFILE) {{ $env:USERPROFILE }} else {{ [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($env:HEX_EXECUTABLE))) }}; \
+         Start-Process -FilePath $env:HEX_EXECUTABLE -ArgumentList 'app' -WorkingDirectory $cwd"
     )
 }
 
@@ -707,6 +913,320 @@ mod tests {
         assert!(path_contains(path, r"c:\users\jo\appdata\roaming\HEX\bin"));
         assert!(!path_contains(path, r"C:\Users\Jo\AppData\Roaming\hex"));
         assert!(!path_contains("", r"C:\hex\bin"));
+    }
+
+    /// Creates all three shortcuts in one PowerShell process and returns the
+    /// managed link's icon location as stored, before any retargeting.
+    fn create_shortcuts(links: [(&Path, &Path, &str, &str, &str); 3]) -> String {
+        let mut command = background_process::command("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$shell = New-Object -ComObject WScript.Shell; \
+             foreach ($n in 1..3) { \
+               $s = $shell.CreateShortcut([Environment]::GetEnvironmentVariable('HEX_LINK_' + $n)); \
+               $s.TargetPath = [Environment]::GetEnvironmentVariable('HEX_TARGET_' + $n); \
+               $s.Description = [Environment]::GetEnvironmentVariable('HEX_DESC_' + $n); \
+               $s.Arguments = [Environment]::GetEnvironmentVariable('HEX_ARGS_' + $n); \
+               $icon = [Environment]::GetEnvironmentVariable('HEX_ICON_' + $n); \
+               if ($icon) { $s.IconLocation = $icon }; \
+               $s.Save() }; \
+             $check = $shell.CreateShortcut($env:HEX_LINK_1); \
+             [Console]::Out.Write($check.IconLocation)",
+        ]);
+        for (index, (link, target, description, arguments, icon)) in links.iter().enumerate() {
+            let number = index + 1;
+            command
+                .env(format!("HEX_LINK_{number}"), link)
+                .env(format!("HEX_TARGET_{number}"), target)
+                .env(format!("HEX_DESC_{number}"), description)
+                .env(format!("HEX_ARGS_{number}"), arguments)
+                .env(format!("HEX_ICON_{number}"), icon);
+        }
+        let output = command
+            .env_remove("PSModulePath")
+            .output()
+            .expect("could not create shortcuts");
+        assert!(
+            output.status.success(),
+            "creating shortcuts failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// Reads target, working directory, arguments, and icon for all three
+    /// links in one PowerShell process.
+    fn read_shortcuts(links: [&Path; 3]) -> [(String, String, String, String); 3] {
+        let mut command = background_process::command("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$shell = New-Object -ComObject WScript.Shell; \
+             $nl = [Environment]::NewLine; \
+             foreach ($n in 1..3) { \
+               $s = $shell.CreateShortcut([Environment]::GetEnvironmentVariable('HEX_LINK_' + $n)); \
+               [Console]::Out.Write($s.TargetPath + $nl + $s.WorkingDirectory + $nl + $s.Arguments + $nl + $s.IconLocation + $nl) }; \
+             [Console]::Out.Write('END')",
+        ]);
+        for (index, link) in links.iter().enumerate() {
+            command.env(format!("HEX_LINK_{}", index + 1), link);
+        }
+        let output = command
+            .env_remove("PSModulePath")
+            .output()
+            .expect("could not read shortcuts");
+        assert!(
+            output.status.success(),
+            "reading shortcuts failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.pop(),
+            Some("END"),
+            "unexpected shortcut output: {text}"
+        );
+        assert_eq!(lines.len(), 12, "unexpected shortcut output: {text}");
+        let (chunks, remainder) = lines.as_chunks::<4>();
+        assert!(remainder.is_empty(), "unexpected shortcut output: {text}");
+        let read = |chunk: &[&str; 4]| {
+            (
+                chunk[0].to_owned(),
+                chunk[1].to_owned(),
+                chunk[2].to_owned(),
+                chunk[3].to_owned(),
+            )
+        };
+        [read(&chunks[0]), read(&chunks[1]), read(&chunks[2])]
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hard_link_staging_and_restart_handoff_work_end_to_end() {
+        let (profile, support, old) = installed("e2e-handoff");
+        fs::write(support.join("current-version"), "3.3.0\n").unwrap();
+        let stale = support.join(r"versions\1.0.0\hex.exe");
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        fs::write(&stale, b"stale").unwrap();
+        let updates = support.join("updates");
+        fs::create_dir_all(&updates).unwrap();
+        let download = updates.join("download.exe");
+        let staging = updates.join("hex.exe.staging");
+        fs::write(&download, b"simulated-binary").unwrap();
+
+        link_or_copy(&download, &staging).unwrap();
+        sync_file(&staging).unwrap();
+        let installed = activate(&support, "9.9.9", &staging, None).unwrap();
+        assert_eq!(installed, support.join(r"versions\9.9.9\hex.exe"));
+        assert_eq!(fs::read(&installed).unwrap(), b"simulated-binary");
+        assert!(old.exists(), "previous current-version must remain intact");
+        assert!(!stale.exists(), "older unused version must be pruned");
+        assert!(
+            !staging.exists(),
+            "staging file must be moved into versions"
+        );
+        assert_eq!(
+            fs::read_to_string(support.join("current-version")).unwrap(),
+            "9.9.9\n"
+        );
+
+        // Simulate restart_script waiting on a real exiting PID and launching the target in %USERPROFILE%.
+        let marker = profile.join("relaunched.txt");
+        let target_cmd = profile.join("fake-hex.cmd");
+        let tmp_marker = profile.join("relaunched.tmp");
+        fs::write(
+            &target_cmd,
+            format!(
+                "@echo off\r\n(echo %CD% & echo %*)>\"{}\"\r\nmove /y \"{}\" \"{}\" >nul\r\n",
+                tmp_marker.display(),
+                tmp_marker.display(),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let mut old_proc = background_process::command("powershell.exe")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Milliseconds 150"])
+            .spawn()
+            .unwrap();
+        let old_pid = old_proc.id();
+        let mut watcher = spawn_restart_watcher(old_pid, &target_cmd).unwrap();
+        let _ = old_proc.wait();
+        let status = wait_for_exit(&mut watcher).unwrap();
+        assert!(status.success(), "restart watcher failed: {status}");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let recorded = fs::read_to_string(&marker)
+            .expect("restart watcher must launch the updated executable after old PID exits");
+        let lines: Vec<&str> = recorded.lines().map(str::trim).collect();
+        let expected_cwd = std::env::var("USERPROFILE").unwrap();
+        assert_eq!(
+            lines.first().copied(),
+            Some(expected_cwd.as_str()),
+            "expected relaunched CWD == {expected_cwd}, got: {lines:?}"
+        );
+        assert_eq!(
+            lines.get(1).copied(),
+            Some("app"),
+            "expected 'app' argument passed to relaunched executable, got: {lines:?}"
+        );
+        let _ = fs::remove_dir_all(&profile);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shortcuts_pointing_at_an_old_version_are_retargeted() {
+        // A long path: WScript.Shell expands an 8.3 short name (`RUNNER~1`)
+        // when it saves a shortcut, and the match is a prefix compare.
+        let local = dirs::data_local_dir().expect("a local app data folder");
+        let root = local.join(format!("hex-win-shortcuts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let support = root.join("hex");
+        let old = support.join(r"versions\1.0.0\hex.exe");
+        let new = support.join(r"versions\2.0.0\hex.exe");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::create_dir_all(new.parent().unwrap()).unwrap();
+        fs::write(&old, b"old").unwrap();
+        fs::write(&new, b"new").unwrap();
+        let folder = root.join("shortcuts");
+        fs::create_dir_all(&folder).unwrap();
+        let elsewhere = root.join("elsewhere").join("hex.exe");
+        fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        fs::write(&elsewhere, b"other").unwrap();
+
+        // The stored icon keeps `%LOCALAPPDATA%`, so the updater has to
+        // expand it before matching.
+        let icon = format!(
+            "%LOCALAPPDATA%\\{},0",
+            old.strip_prefix(&local).unwrap().display()
+        );
+        let managed = folder.join("Hex.lnk");
+        let foreign = folder.join("Foreign.lnk");
+        let unrelated = folder.join("Unrelated.lnk");
+        let stored_icon = create_shortcuts([
+            (&managed, &old, "Hex managed install", "app", &icon),
+            (&foreign, &elsewhere, "Hex managed install", "app", ""),
+            (&unrelated, &elsewhere, "", "", ""),
+        ]);
+        assert_eq!(
+            stored_icon, icon,
+            "WScript.Shell changed the stored environment-variable icon"
+        );
+
+        // Programs, taskbar, then Desktop: the shortcut folder fills the
+        // first slot.
+        let folders = [folder.clone(), PathBuf::new(), PathBuf::new()];
+        retarget_shortcuts(&folders, &support, &new).unwrap();
+
+        let [managed, foreign, unrelated] = read_shortcuts([&managed, &foreign, &unrelated]);
+        assert_eq!(managed.0, new.display().to_string());
+        let expected_working = std::env::var("USERPROFILE")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| support.display().to_string());
+        assert_eq!(managed.1, expected_working);
+        assert_eq!(managed.2, "app");
+        assert_eq!(managed.3, format!("{},0", new.display()));
+        let elsewhere = elsewhere.display().to_string();
+        // WScript's default icon location for a link that never set one.
+        assert_eq!(
+            foreign,
+            (
+                elsewhere.clone(),
+                String::new(),
+                "app".to_owned(),
+                ",0".to_owned()
+            )
+        );
+        assert_eq!(
+            unrelated,
+            (elsewhere, String::new(), String::new(), ",0".to_owned())
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_zero_filled_managed_shortcut_is_recreated() {
+        // A zero-filled Start Menu link reads as no target at all, which the
+        // update would otherwise skip forever.
+        let local = dirs::data_local_dir().expect("a local app data folder");
+        let root = local.join(format!("hex-win-broken-shortcut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let support = root.join("hex");
+        let executable = support.join(r"versions\2.0.0\hex.exe");
+        let working = executable.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&working).unwrap();
+        fs::write(&executable, b"new").unwrap();
+        // retarget_shortcuts creates the update staging folder it names here.
+        let staging = support.join("updates");
+        let folder = root.join("shortcuts");
+        fs::create_dir_all(&folder).unwrap();
+        let managed = folder.join("Hex.lnk");
+        let folders = [folder, PathBuf::new(), PathBuf::new()];
+
+        // A link the user removed stays removed: the update never creates one.
+        retarget_shortcuts(&folders, &support, &executable).unwrap();
+        assert!(
+            !managed.exists(),
+            "the update created a Start Menu link that was not there"
+        );
+
+        fs::write(&managed, vec![0u8; 1254]).unwrap();
+        retarget_shortcuts(&folders, &support, &executable).unwrap();
+
+        let output = background_process::command("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:HEX_LINK); \
+                 $nl = [Environment]::NewLine; \
+                 [Console]::Out.Write($s.TargetPath + $nl + $s.Arguments + $nl + $s.Description + $nl + $s.WorkingDirectory)",
+            ])
+            .env("HEX_LINK", &managed)
+            .env_remove("PSModulePath")
+            .output()
+            .expect("could not read the repaired shortcut");
+        assert!(
+            output.status.success(),
+            "reading the repaired shortcut failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                executable.display().to_string(),
+                "app".to_owned(),
+                "Hex managed install".to_owned(),
+                std::env::var("USERPROFILE")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| support.display().to_string()),
+            ],
+            "unexpected repaired shortcut: {text}"
+        );
+
+        let leftovers: Vec<PathBuf> = fs::read_dir(&staging)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("lnk"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "the shortcut save left temporary links: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

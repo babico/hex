@@ -31,19 +31,65 @@ pub(super) fn finish(
     indicator: DictationSink<'_>,
     pressed_cold: bool,
 ) -> Result<()> {
+    finish_hands_free(
+        Some(phrase),
+        hotkeys,
+        input,
+        worker,
+        context,
+        events,
+        indicator,
+        pressed_cold,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_at_limit(
+    hotkeys: &mut Hotkeys,
+    input: &DictationAudio,
+    worker: &DictationWorker,
+    context: &mut ContextWatch,
+    events: &mut EventLog,
+    indicator: DictationSink<'_>,
+    pressed_cold: bool,
+) -> Result<()> {
+    finish_hands_free(
+        None,
+        hotkeys,
+        input,
+        worker,
+        context,
+        events,
+        indicator,
+        pressed_cold,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_hands_free(
+    phrase: Option<String>,
+    hotkeys: &mut Hotkeys,
+    input: &DictationAudio,
+    worker: &DictationWorker,
+    context: &mut ContextWatch,
+    events: &mut EventLog,
+    indicator: DictationSink<'_>,
+    pressed_cold: bool,
+) -> Result<()> {
     if !input.is_recording() {
         return Ok(());
     }
     let Some((shortcut, action)) = hotkeys.finish_hands_free() else {
         return Ok(());
     };
-    // A `hex dictation start --print` capture answers its command, as its
-    // press would.
-    let print = hotkeys.print_for(shortcut, action);
-    tracing::info!(
-        phrase_chars = phrase.chars().count(),
-        "the stop phrase finished a hands-free dictation"
-    );
+    let (raw, print) = hotkeys.resolve_action(shortcut, action);
+    match &phrase {
+        Some(phrase) => tracing::info!(
+            phrase_chars = phrase.chars().count(),
+            "the stop phrase finished a hands-free dictation"
+        ),
+        None => tracing::info!("reached the 30-minute dictation cap; finishing hands-free capture"),
+    }
     let context = context.finish(events)?;
     finish_hotkey_dictation(
         input.captured_through(),
@@ -55,8 +101,8 @@ pub(super) fn finish(
         indicator,
         pressed_cold,
         print,
-        hotkeys.raw_capture,
-        Some(phrase),
+        raw,
+        phrase,
     )
     .map(drop)
 }

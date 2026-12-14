@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use super::watch::{FIRST_FRAME, FIRST_SURFACE, FirstFrame, HUD_BACKOFF, HUD_BACKOFF_MAX};
 use super::*;
 use crate::rune_hud::dot_scope::Tuning;
 
@@ -11,18 +12,10 @@ fn dot_uniform_layout_matches_wgsl() {
     assert_eq!(std::mem::offset_of!(DotUniforms, plate_layout), 144);
     assert_eq!(std::mem::offset_of!(DotUniforms, island), 160);
     assert_eq!(std::mem::offset_of!(DotUniforms, field), 176);
-}
-
-#[test]
-fn only_gnome_and_kde_on_wayland_keep_the_primary_display() {
-    for desktops in ["GNOME", "ubuntu:GNOME", "KDE"] {
-        assert!(keeps_primary_display(Some(desktops), true), "{desktops}");
-        assert!(!keeps_primary_display(Some(desktops), false), "{desktops}");
-    }
-    for desktops in [None, Some("sway"), Some("XFCE")] {
-        assert!(!keeps_primary_display(desktops, true));
-        assert!(!keeps_primary_display(desktops, false));
-    }
+    assert_eq!(std::mem::offset_of!(DotUniforms, ears), 192);
+    assert_eq!(std::mem::offset_of!(DotUniforms, glass), 208);
+    assert_eq!(std::mem::offset_of!(DotUniforms, wing), 224);
+    assert_eq!(std::mem::size_of::<DotUniforms>() % 16, 0);
 }
 
 #[test]
@@ -186,7 +179,13 @@ fn place_on(
     {
         return placed;
     }
-    crate::rune_hud::hud_placement::place(tuning.placement, screen, content, false)
+    crate::rune_hud::hud_placement::place(
+        tuning.placement,
+        screen,
+        content,
+        false,
+        crate::rune_hud::hud_placement::BOTTOM_OFFSET,
+    )
 }
 
 /// What the screen shows behind the window.
@@ -423,7 +422,7 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 fn a_frame_less_start_hides_once() {
     let start = Instant::now();
     let mut first_frame = FirstFrame::default();
-    first_frame.start(start, 7);
+    first_frame.start(start, 7, true);
     let early = first_frame.poll(start + Duration::from_millis(100), 7, None, None);
     assert!(early.hide.is_none());
     assert_eq!(early.reason, None);
@@ -445,7 +444,7 @@ fn a_frame_less_start_hides_once() {
 fn a_new_start_does_not_hide_on_the_previous_reason() {
     let start = Instant::now();
     let mut first_frame = FirstFrame::default();
-    first_frame.start(start, 0);
+    first_frame.start(start, 0, true);
     assert!(
         first_frame
             .poll(start + FIRST_FRAME, 0, None, None)
@@ -455,7 +454,7 @@ fn a_new_start_does_not_hide_on_the_previous_reason() {
     // The last known reason stays in Settings, but it can't hide the next
     // start before that start has had its own first-frame window.
     let next = start + FIRST_FRAME + Duration::from_millis(1);
-    first_frame.start(next, 0);
+    first_frame.start(next, 0, true);
     let tick = first_frame.poll(next + Duration::from_millis(250), 0, None, None);
     assert!(tick.hide.is_none());
     assert!(
@@ -471,9 +470,9 @@ fn a_new_start_does_not_hide_on_the_previous_reason() {
 fn a_second_start_while_pending_restarts_the_attempt() {
     let start = Instant::now();
     let mut first_frame = FirstFrame::default();
-    first_frame.start(start, 5);
+    first_frame.start(start, 5, true);
     let second = start + Duration::from_millis(900);
-    first_frame.start(second, 5);
+    first_frame.start(second, 5, true);
     // 1.5 s after the first start is only 600 ms into the second.
     let early = first_frame.poll(start + FIRST_FRAME, 5, None, None);
     assert!(
@@ -490,7 +489,7 @@ fn a_second_start_while_pending_restarts_the_attempt() {
 fn an_overlay_failure_never_hides_on_its_own() {
     let start = Instant::now();
     let mut first_frame = FirstFrame::default();
-    first_frame.start(start, 0);
+    first_frame.start(start, 0, true);
     // Rune clears the failure it replaced on the overlay thread; a poll right
     // after the start still sees the previous attempt's. A failure is only a
     // reason for Settings and the log: it never hides anything by itself.
@@ -514,7 +513,7 @@ fn an_overlay_failure_never_hides_on_its_own() {
 fn an_attempt_hides_only_once() {
     let start = Instant::now();
     let mut first_frame = FirstFrame::default();
-    first_frame.start(start, 0);
+    first_frame.start(start, 0, true);
     assert!(
         first_frame
             .poll(start + FIRST_FRAME, 0, None, None)
@@ -550,7 +549,7 @@ fn an_attempt_hides_only_once() {
 fn the_next_start_hides_again_after_a_hide() {
     let start = Instant::now();
     let mut first_frame = FirstFrame::default();
-    first_frame.start(start, 3);
+    first_frame.start(start, 3, true);
     assert!(
         first_frame
             .poll(start + FIRST_FRAME, 3, None, None)
@@ -558,10 +557,25 @@ fn the_next_start_hides_again_after_a_hide() {
             .is_some(),
         "the first attempt presented nothing"
     );
-    // The recovery is per start: the next one gets its own hide if it is
-    // frame-less too.
-    let next = start + FIRST_FRAME + Duration::from_secs(1);
-    first_frame.start(next, 4);
+    // A start during the backoff opens no attempt, so there is no second hide
+    // to make: the blocked show builds nothing, and the HUD is shown nothing.
+    let during = start + FIRST_FRAME + Duration::from_secs(1);
+    assert!(
+        !first_frame.start(during, 4, true),
+        "the HUD is backing off"
+    );
+    assert!(
+        first_frame
+            .poll(during + FIRST_FRAME, 4, None, None)
+            .hide
+            .is_none(),
+        "a refused start has no attempt to hide"
+    );
+
+    // After the cooldown the recovery is per start: that one gets its own hide
+    // if it is frame-less too.
+    let next = start + FIRST_FRAME + HUD_BACKOFF;
+    assert!(first_frame.start(next, 4, true), "the cooldown ended");
     assert!(
         first_frame
             .poll(next + FIRST_FRAME, 4, None, None)
@@ -578,17 +592,31 @@ fn the_next_start_hides_again_after_a_hide() {
 fn a_stale_attempts_hide_leaves_a_newer_start_alone() {
     let start = Instant::now();
     let mut first_frame = FirstFrame::default();
-    first_frame.start(start, 4);
+    first_frame.start(start, 4, true);
     let hide = first_frame
         .poll(start + FIRST_FRAME, 4, None, None)
         .hide
         .expect("the attempt presented nothing");
     assert!(first_frame.should_apply_hide(hide, 4));
 
-    // The next dictation starts while that hide is still queued: its start
-    // re-asserts the HUD, so the stale hide must not run.
-    let next = start + FIRST_FRAME + Duration::from_millis(120);
-    first_frame.start(next, 4);
+    // A start during the backoff opens no attempt, so it does not take the HUD
+    // over: the stale hide still applies to the attempt that decided it. That
+    // is harmless, since the refused start shows nothing (#2175).
+    let during = start + FIRST_FRAME + Duration::from_millis(120);
+    assert!(
+        !first_frame.start(during, 4, true),
+        "the HUD is backing off"
+    );
+    assert!(
+        first_frame.should_apply_hide(hide, 4),
+        "no later attempt owns the HUD"
+    );
+
+    // A stale hide can still land after the cooldown, once a later dictation
+    // has opened its own attempt: that start re-asserts the HUD, so the stale
+    // hide must not run.
+    let next = start + FIRST_FRAME + HUD_BACKOFF;
+    assert!(first_frame.start(next, 4, true), "the cooldown ended");
     assert!(
         !first_frame.should_apply_hide(hide, 4),
         "a later start owns the HUD now"
@@ -610,7 +638,7 @@ fn a_stale_attempts_hide_leaves_a_newer_start_alone() {
 fn a_hide_is_dropped_when_a_frame_presented_after_the_poll() {
     let start = Instant::now();
     let mut first_frame = FirstFrame::default();
-    first_frame.start(start, 0);
+    first_frame.start(start, 0, true);
     let hide = first_frame
         .poll(start + FIRST_FRAME, 0, None, None)
         .hide
@@ -623,6 +651,255 @@ fn a_hide_is_dropped_when_a_frame_presented_after_the_poll() {
     );
     // The same poll's hide still applies when nothing presented.
     assert!(first_frame.should_apply_hide(hide, 0));
+}
+
+/// The poll runs every 250 ms, so a slow first frame can present just after its
+/// attempt resolved frame-less. The queued recovery hide must not run, and the
+/// backoff stays: the show was still too slow to trust, but the HUD it put up
+/// belongs to this recording (#2175).
+#[test]
+fn a_late_first_frame_keeps_its_backoff_and_its_hud() {
+    let start = Instant::now();
+    let mut first_frame = FirstFrame::default();
+    first_frame.start(start, 0, true);
+    let failed = first_frame.poll(start + FIRST_FRAME, 0, None, None);
+    let hide = failed.hide.expect("the attempt presented nothing");
+    assert_eq!(failed.backoff, Some(HUD_BACKOFF));
+
+    // The first frame presents before the hide, queued for Rune's thread, lands.
+    assert!(
+        !first_frame.should_apply_hide(hide, 1),
+        "the HUD is drawing, only late"
+    );
+    assert!(first_frame.backing_off(start + FIRST_FRAME + Duration::from_secs(1)));
+    assert!(first_frame.failed(), "the show was still too slow to trust");
+    // A dictation during the backoff opens no attempt, so it shows nothing.
+    assert!(!first_frame.start(start + FIRST_FRAME + Duration::from_secs(2), 1, true));
+}
+
+/// A blocked show only stops Hex from creating one; it never takes down a HUD a
+/// late frame put up. A fresh start tears down whatever an older recording left,
+/// while building nothing (#2175).
+#[test]
+fn a_blocked_show_keeps_a_hud_that_is_up() {
+    assert!(
+        !blocked_show_hides(false, true),
+        "a late frame keeps its HUD"
+    );
+    assert!(
+        blocked_show_hides(false, false),
+        "nothing is up, so hide is harmless"
+    );
+    assert!(
+        blocked_show_hides(true, true),
+        "a blocked fresh start tears down what an older recording left"
+    );
+    assert!(
+        blocked_show_hides(true, false),
+        "a blocked fresh start hides what nothing shows"
+    );
+}
+
+/// A HUD that presented nothing is not rebuilt for at least a minute: the next
+/// show would make another window, swapchain and device on the thread that
+/// pumps Windows' messages (#2175).
+#[test]
+fn a_failed_show_backs_off_for_a_minute() {
+    let start = Instant::now();
+    let mut first_frame = FirstFrame::default();
+    assert!(first_frame.start(start, 0, true));
+    let failed = first_frame.poll(start + FIRST_FRAME, 0, None, None);
+    assert_eq!(failed.backoff, Some(HUD_BACKOFF));
+    assert!(first_frame.backing_off(start + FIRST_FRAME));
+    assert!(first_frame.backing_off(start + FIRST_FRAME + HUD_BACKOFF - Duration::from_millis(1)));
+    assert!(!first_frame.backing_off(start + FIRST_FRAME + HUD_BACKOFF));
+    assert!(first_frame.failed(), "its recording gets no further show");
+    assert_eq!(first_frame.failed_attempts(), 1);
+}
+
+/// A start during the cooldown shows nothing; the first start after it shows
+/// again.
+#[test]
+fn show_is_skipped_while_backing_off_and_allowed_after() {
+    let start = Instant::now();
+    let mut first_frame = FirstFrame::default();
+    first_frame.start(start, 0, true);
+    let failed_at = start + FIRST_FRAME;
+    first_frame.poll(failed_at, 0, None, None);
+    assert!(!first_frame.start(failed_at + Duration::from_secs(30), 0, true));
+    assert!(!first_frame.start(failed_at + HUD_BACKOFF - Duration::from_millis(1), 0, true));
+    assert!(
+        first_frame.start(failed_at + HUD_BACKOFF, 0, true),
+        "the cooldown ended"
+    );
+    assert!(!first_frame.backing_off(failed_at + HUD_BACKOFF));
+}
+
+/// Each further failed attempt doubles the wait, up to half an hour.
+#[test]
+fn consecutive_failures_double_up_to_thirty_minutes() {
+    let mut at = Instant::now();
+    let mut first_frame = FirstFrame::default();
+    let mut cooldowns = Vec::new();
+    for _ in 0..7 {
+        assert!(
+            first_frame.start(at, 0, true),
+            "the cooldown ended before this start"
+        );
+        let failed_at = at + FIRST_FRAME;
+        let cooldown = first_frame
+            .poll(failed_at, 0, None, None)
+            .backoff
+            .expect("a frame-less attempt backs off");
+        cooldowns.push(cooldown);
+        at = failed_at + cooldown;
+    }
+    assert_eq!(
+        cooldowns,
+        [
+            HUD_BACKOFF,
+            Duration::from_secs(2 * 60),
+            Duration::from_secs(4 * 60),
+            Duration::from_secs(8 * 60),
+            Duration::from_secs(16 * 60),
+            HUD_BACKOFF_MAX,
+            HUD_BACKOFF_MAX,
+        ]
+    );
+}
+
+/// A show that presents proves the HUD works: the backoff ends, and the next
+/// failure starts from the first cooldown again.
+#[test]
+fn a_success_resets_the_backoff() {
+    let mut at = Instant::now();
+    let mut first_frame = FirstFrame::default();
+    first_frame.start(at, 0, true);
+    assert_eq!(
+        first_frame.poll(at + FIRST_FRAME, 0, None, None).backoff,
+        Some(HUD_BACKOFF)
+    );
+    at += FIRST_FRAME + HUD_BACKOFF;
+    assert!(first_frame.start(at, 5, true));
+    let presented = first_frame.poll(at + FIRST_FRAME, 6, None, None);
+    assert_eq!(presented.backoff, None);
+    assert!(!first_frame.backing_off(at + FIRST_FRAME));
+    assert!(!first_frame.failed());
+    assert_eq!(first_frame.failed_attempts(), 0);
+    at += FIRST_FRAME;
+    first_frame.start(at, 6, true);
+    assert_eq!(
+        first_frame.poll(at + FIRST_FRAME, 6, None, None).backoff,
+        Some(HUD_BACKOFF),
+        "the failures start over"
+    );
+}
+
+/// A recording whose own attempt presented nothing asks for the HUD no more;
+/// only a later dictation's start can, and only after the cooldown.
+#[test]
+fn a_failed_attempt_gets_no_second_show_in_its_capture() {
+    let start = Instant::now();
+    let mut first_frame = FirstFrame::default();
+    first_frame.start(start, 0, true);
+    assert!(!first_frame.failed());
+    first_frame.poll(start + FIRST_FRAME, 0, None, None);
+    assert!(first_frame.failed());
+    assert!(!first_frame.start(start + FIRST_FRAME + Duration::from_secs(1), 0, true));
+    assert!(first_frame.failed());
+    assert!(first_frame.start(start + FIRST_FRAME + HUD_BACKOFF, 0, true));
+    assert!(!first_frame.failed());
+}
+
+/// Settings keeps the last failure's reason while the HUD backs off.
+#[test]
+fn a_backing_off_hud_still_reports_its_last_failure() {
+    let start = Instant::now();
+    let mut first_frame = FirstFrame::default();
+    first_frame.start(start, 0, true);
+    first_frame.poll(start + FIRST_FRAME, 0, None, Some("dx12 on NVIDIA"));
+    let during = first_frame.poll(
+        start + FIRST_FRAME + Duration::from_secs(1),
+        0,
+        None,
+        Some("dx12 on NVIDIA"),
+    );
+    assert_eq!(during.backoff, None, "only the resolving poll backs off");
+    assert!(
+        during
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("dx12 on NVIDIA")),
+        "{:?}",
+        during.reason
+    );
+    assert!(first_frame.backing_off(start + FIRST_FRAME + Duration::from_secs(1)));
+}
+
+/// After an idle the HUD's GPU device is rebuilt and its shaders compiled
+/// before any surface exists, which can take longer than [`FIRST_FRAME`] with
+/// FXC: the first-frame clock starts once the surface appears (#3847).
+#[test]
+fn a_cold_hud_gets_its_first_frame_budget_once_its_surface_appears() {
+    let start = Instant::now();
+    let mut first_frame = FirstFrame::default();
+    first_frame.start(start, 0, false);
+    let building = first_frame.poll(start + FIRST_FRAME, 0, None, None);
+    assert!(building.hide.is_none(), "the surface is still being built");
+    assert_eq!(building.backoff, None);
+    let surfaced = start + Duration::from_secs(3);
+    let early = first_frame.poll(surfaced, 0, None, Some("dx12 on NVIDIA"));
+    assert!(early.hide.is_none());
+    let late = surfaced + FIRST_FRAME - Duration::from_millis(1);
+    let pending = first_frame.poll(late, 0, None, Some("dx12 on NVIDIA"));
+    assert!(pending.hide.is_none());
+    let drew = first_frame.poll(late, 1, None, Some("dx12 on NVIDIA"));
+    assert!(drew.hide.is_none());
+    let resolved = first_frame.poll(surfaced + FIRST_FRAME, 1, None, Some("dx12 on NVIDIA"));
+    assert!(resolved.hide.is_none(), "the cold HUD presented");
+    assert_eq!(resolved.backoff, None);
+    assert!(!first_frame.failed());
+}
+
+/// A surfaced cold HUD that never presents still fails [`FIRST_FRAME`] after
+/// its surface appeared.
+#[test]
+fn a_cold_hud_that_surfaces_but_never_draws_still_backs_off() {
+    let start = Instant::now();
+    let mut first_frame = FirstFrame::default();
+    first_frame.start(start, 0, false);
+    let surfaced = start + Duration::from_secs(2);
+    first_frame.poll(surfaced, 0, None, Some("dx12 on NVIDIA"));
+    let resolved = first_frame.poll(surfaced + FIRST_FRAME, 0, None, None);
+    assert!(resolved.hide.is_some());
+    assert_eq!(resolved.backoff, Some(HUD_BACKOFF));
+}
+
+/// A surface that never appears fails after [`FIRST_SURFACE`], so a HUD that
+/// can't build still backs off (#2175).
+#[test]
+fn a_hud_whose_surface_never_appears_backs_off_after_the_surface_budget() {
+    let start = Instant::now();
+    let mut first_frame = FirstFrame::default();
+    first_frame.start(start, 0, false);
+    let waiting = first_frame.poll(
+        start + FIRST_SURFACE - Duration::from_millis(1),
+        0,
+        None,
+        None,
+    );
+    assert!(waiting.hide.is_none());
+    let resolved = first_frame.poll(start + FIRST_SURFACE, 0, None, None);
+    assert!(resolved.hide.is_some());
+    assert_eq!(resolved.backoff, Some(HUD_BACKOFF));
+    let reason = resolved.reason.unwrap_or_default();
+    assert!(
+        reason.contains(&format!(
+            "in {} ms; surface: none",
+            FIRST_SURFACE.as_millis()
+        )),
+        "{reason}"
+    );
 }
 
 /// `reshow_due` is the recording's own recovery: a HUD Rune declined or Hex hid
@@ -647,22 +924,35 @@ fn a_recording_asks_again_only_when_its_frames_stop() {
 }
 
 /// A HUD as `install` builds it, without its overlay: the state `handle`
-/// touches, and no GPU or Rune. `shown` is what `Hud::show` records once Rune
+/// touches, and no GPU or Rune. `shown` is what `Hud::reveal` records once Rune
 /// took the show; a HUD with no overlay can't ask it.
 fn hud(shown: bool) -> Hud {
+    let presence = if shown {
+        HudPresence::Shown {
+            #[cfg(target_os = "macos")]
+            placed: None,
+            #[cfg(not(target_os = "macos"))]
+            edge_placed: None,
+        }
+    } else {
+        HudPresence::Hidden
+    };
     Hud {
         model: IndicatorModel::new(dot_scope::lab(), Instant::now()),
+        classic: classic::ClassicModel::new(Instant::now()),
+        in_classic: false,
+        #[cfg(target_os = "macos")]
+        was_classic: false,
         drawn: None,
         layout: Layout::default(),
         position: IndicatorPosition::Top,
         this: None,
+        presence,
+        #[cfg(target_os = "macos")]
         shown: Arc::new(AtomicBool::new(shown)),
+        hover: hover_lock::HoverState::default(),
         reduce: false,
         animating: Arc::new(AtomicBool::new(false)),
-        #[cfg(target_os = "macos")]
-        placed: None,
-        #[cfg(not(target_os = "macos"))]
-        edge_placed: None,
         #[cfg(not(target_os = "macos"))]
         followed: None,
         #[cfg(not(target_os = "macos"))]
@@ -726,8 +1016,6 @@ fn the_timer_arms_from_a_start_and_stops_when_frames_stop() {
         hud.last_drawn.is_some_and(|at| at.elapsed() < RESHOW_AFTER),
         "the start is the first reference"
     );
-    // `Hud::show` records the show once Rune takes it; this HUD has no overlay.
-    hud.shown.store(true, Ordering::Release);
     windows_pacing::poll(&mut hud, 0.0, &mut rune::Tx::default());
     assert!(hud.armed, "the start's frame asks for the next");
 
@@ -738,19 +1026,135 @@ fn the_timer_arms_from_a_start_and_stops_when_frames_stop() {
 
     // Hidden, even a fresh reference arms nothing.
     hud.last_drawn = Some(Instant::now());
-    hud.shown.store(false, Ordering::Release);
+    hud.set_presence(HudPresence::Hidden);
     windows_pacing::poll(&mut hud, 0.0, &mut rune::Tx::default());
     assert!(!hud.armed);
 }
 
-/// Every start asks Rune for the HUD again, macOS included: `handle` clears
-/// `shown` before `show` asks, so a start isn't gated to the OSes whose own
-/// recovery needed it. Re-adding that gate would strand a HUD Rune hid itself.
+/// Every start clears cached placement on every OS (and `reveal` calls
+/// `overlay.show()` unconditionally), so a start isn't gated to the OSes whose
+/// own recovery needed it and never leaves a stale placement standing (#873).
 #[test]
-fn a_start_clears_shown_on_every_os() {
+fn a_start_clears_placement_on_every_os() {
     let mut hud = hud(true);
+    #[cfg(target_os = "macos")]
+    {
+        hud.set_placed(place_on(&studio_display(), Tuning::default()));
+        assert!(hud.placed().is_some());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let HudPresence::Shown { edge_placed } = &mut hud.presence {
+            *edge_placed = Some((IndicatorPosition::Top, TOP_OFFSET));
+        }
+    }
     hud.handle(HudEvent::Started);
-    assert!(!hud.shown.load(Ordering::Acquire));
+    #[cfg(target_os = "macos")]
+    assert!(hud.placed().is_none());
+    #[cfg(not(target_os = "macos"))]
+    assert!(matches!(
+        hud.presence,
+        HudPresence::Shown { edge_placed: None }
+    ));
+}
+
+/// Explicit 4-state lifecycle of `FirstFrame`: Idle -> Waiting -> Presented,
+/// Waiting -> Failed (with backoff and single hide) -> Waiting (carrying prior
+/// failure count and reason) -> Presented (clearing prior failure).
+#[test]
+fn first_frame_state_machine_transitions() {
+    let t0 = Instant::now();
+    let mut ff = FirstFrame::default();
+    assert!(matches!(ff, FirstFrame::Idle));
+    assert!(!ff.failed());
+    assert!(!ff.backing_off(t0));
+    assert_eq!(ff.failed_attempts(), 0);
+    let idle_poll = ff.poll(t0, 0, None, None);
+    assert!(idle_poll.hide.is_none());
+    assert!(idle_poll.backoff.is_none());
+    assert!(idle_poll.reason.is_none());
+
+    // Idle -> Waiting (attempt 1)
+    assert!(ff.start(t0, 10, true));
+    assert!(matches!(
+        ff,
+        FirstFrame::Waiting {
+            attempt: 1,
+            presents: 10,
+            prior: None,
+            ..
+        }
+    ));
+
+    // Waiting -> Presented (attempt 1)
+    let ok = ff.poll(t0 + FIRST_FRAME, 11, None, None);
+    assert!(ok.hide.is_none());
+    assert!(ok.backoff.is_none());
+    assert!(ok.reason.is_none());
+    assert!(matches!(ff, FirstFrame::Presented { attempt: 1 }));
+    assert!(!ff.failed());
+    assert_eq!(ff.failed_attempts(), 0);
+
+    // Presented -> Waiting (attempt 2) -> Failed (attempt 2)
+    let t1 = t0 + FIRST_FRAME;
+    assert!(ff.start(t1, 11, true));
+    assert!(matches!(ff, FirstFrame::Waiting { attempt: 2, .. }));
+    let fail = ff.poll(t1 + FIRST_FRAME, 11, None, Some("dx12"));
+    let hide = fail
+        .hide
+        .expect("Waiting -> Failed emits one recovery hide");
+    assert_eq!(hide.attempt, 2);
+    assert_eq!(fail.backoff, Some(HUD_BACKOFF));
+    assert!(matches!(
+        ff,
+        FirstFrame::Failed {
+            attempt: 2,
+            failures: 1,
+            ..
+        }
+    ));
+    assert!(ff.should_apply_hide(hide, 11));
+
+    // Failed during backoff refuses start and stays Failed
+    let t_during = t1 + FIRST_FRAME + Duration::from_secs(5);
+    assert!(!ff.start(t_during, 11, true));
+    assert!(matches!(
+        ff,
+        FirstFrame::Failed {
+            attempt: 2,
+            failures: 1,
+            ..
+        }
+    ));
+
+    // Failed after backoff -> Waiting (attempt 3), carrying prior failure
+    let t2 = t1 + FIRST_FRAME + HUD_BACKOFF;
+    assert!(ff.start(t2, 11, true));
+    assert!(matches!(
+        ff,
+        FirstFrame::Waiting {
+            attempt: 3,
+            prior: Some(_),
+            ..
+        }
+    ));
+    assert!(!ff.failed());
+    assert_eq!(ff.failed_attempts(), 1);
+    assert!(
+        !ff.should_apply_hide(hide, 11),
+        "new attempt invalidates prior hide"
+    );
+    // Prior reason stays visible while attempt 3 waits, without hiding.
+    let mid = ff.poll(t2 + Duration::from_millis(100), 11, None, None);
+    assert!(mid.hide.is_none());
+    assert!(mid.reason.is_some());
+
+    // Waiting (with prior) -> Presented clears consecutive failures & reason.
+    let recovered = ff.poll(t2 + FIRST_FRAME, 12, None, None);
+    assert!(recovered.hide.is_none());
+    assert!(recovered.reason.is_none());
+    assert!(matches!(ff, FirstFrame::Presented { attempt: 3 }));
+    assert_eq!(ff.failed_attempts(), 0);
 }
 
 /// Rune runs a poll before the frame's render, so a stall longer than
@@ -778,4 +1182,701 @@ fn a_frame_drawn_since_the_last_poll_keeps_the_timer_armed() {
     hud.last_drawn = Some(Instant::now() - RESHOW_AFTER - Duration::from_millis(1));
     windows_pacing::poll(&mut hud, 0.0, &mut rune::Tx::default());
     assert!(!hud.armed, "no frame since the last poll, and a stale one");
+}
+
+struct ResetLiquidGlassLab;
+
+impl Drop for ResetLiquidGlassLab {
+    fn drop(&mut self) {
+        crate::labs::apply(&crate::app_settings::LabsSettings::default());
+        hover_lock::set_pointer_over_hud(false);
+    }
+}
+
+#[test]
+fn default_off_uniforms_wake_and_hover_gate_match_stock_hud() {
+    let _reset = ResetLiquidGlassLab;
+    crate::labs::apply(&crate::app_settings::LabsSettings::default());
+    assert!(!crate::labs::liquid_glass_hud());
+
+    let start = Instant::now();
+    let mut hud = hud(true);
+    hud.model = IndicatorModel::new(Tuning::default(), start);
+    hud.model.handle(HudEvent::Started, start, false);
+    hud.model.handle(HudEvent::Holding(true), start, false);
+    let frame = hud
+        .model
+        .step(start + Duration::from_millis(100), 0.1, false);
+    hud.drawn = Some(frame.clone());
+
+    assert!(hud.model.is_holding());
+    assert!(
+        !hud.can_hover_lock(),
+        "hover lock stays off while lab is off"
+    );
+    hud.set_hovered(true);
+    assert!(!hud.hover.hovered);
+    assert!(!pointer_over_hud());
+    assert_eq!(hud.hover.input_mode, rune::OverlayInput::None);
+
+    let target = Target::whole((640, 256), 2.0);
+    let stock = DotUniforms::new(&frame, Layout::default(), target);
+    let off = DotUniforms::new_with_hud(&frame, Layout::default(), target, false, 0.0);
+    assert_eq!(bytes(&stock), bytes(&off));
+    assert_eq!(off.field[3], 0.0);
+    assert_eq!(off.glass, [0.0; 4]);
+    assert_eq!(off.wing, [0.0; 4]);
+}
+
+#[test]
+fn liquid_glass_starts_crisp_and_keeps_processing_and_island_stock() {
+    let start = Instant::now();
+    let tuning = Tuning::default();
+    // A tuning saved by a build that had wake and bevel choices still loads.
+    let saved: Tuning =
+        serde_json::from_str(r#"{"juice":"Coalesce","glass_bevel":0.9,"columns":40.0}"#).unwrap();
+    assert_eq!(
+        saved,
+        Tuning {
+            columns: 40.0,
+            ..tuning
+        }
+    );
+
+    // 1. A crisp start lands the capsule sharp within a few frames with its
+    //    whole field live, where stock is still fading in behind a sweep.
+    let mut stock = IndicatorModel::new(tuning, start);
+    let mut crisp = IndicatorModel::new(tuning, start);
+    stock.handle(HudEvent::Started, start, false);
+    crisp.handle(HudEvent::Started, start, false);
+    let t1 = start + Duration::from_millis(60);
+    let f_stock = stock.step_with_start(t1, 0.06, false, false);
+    let f_crisp = crisp.step_with_start(t1, 0.06, false, true);
+    assert!(f_crisp.pose.opacity > 0.9 && f_stock.pose.opacity < 0.7);
+    assert!(f_crisp.pose.softness < 0.3 && f_stock.pose.softness > 1.0);
+    assert!(f_crisp.pose.scale > 0.99);
+    assert_eq!(f_crisp.pose.grid, 1.0, "the whole field shows at once");
+    assert!(f_stock.pose.grid < 1.0, "stock sweeps it in");
+    assert_eq!(
+        f_crisp.pose.width, f_stock.pose.width,
+        "and widens as stock"
+    );
+
+    // Entering Processing directly from rest is bit-for-bit identical whether
+    // the start is crisp or not, and so is processing after a recording.
+    let mut proc_stock = IndicatorModel::new(tuning, start);
+    let mut proc_crisp = IndicatorModel::new(tuning, start);
+    proc_stock.handle(HudEvent::Submitted { job_id: 1 }, start, false);
+    proc_crisp.handle(HudEvent::Submitted { job_id: 1 }, start, false);
+    for n in 1..=30 {
+        let now = start + Duration::from_secs_f32(n as f32 / 60.0);
+        let ps = proc_stock.step_with_start(now, 1.0 / 60.0, false, false);
+        let pc = proc_crisp.step_with_start(now, 1.0 / 60.0, false, true);
+        assert_eq!(ps.dots, pc.dots, "Processing stays 100% stock monochrome");
+        assert_eq!(ps.pose, pc.pose);
+    }
+    let mut now = t1;
+    for _ in 0..360 {
+        now += Duration::from_secs_f32(1.0 / 60.0);
+        stock.step_with_start(now, 1.0 / 60.0, false, false);
+        crisp.step_with_start(now, 1.0 / 60.0, false, true);
+    }
+    stock.handle(HudEvent::Submitted { job_id: 1 }, now, false);
+    crisp.handle(HudEvent::Submitted { job_id: 1 }, now, false);
+    let ps = stock.step_with_start(now + Duration::from_millis(200), 0.2, false, false);
+    let pc = crisp.step_with_start(now + Duration::from_millis(200), 0.2, false, true);
+    // The capsule settled by a different road, so to a float's last bits.
+    let settled = |pose: dot_scope::Pose| dot_scope::Pose {
+        opacity: (pose.opacity * 1e4).round(),
+        scale: (pose.scale * 1e4).round(),
+        softness: (pose.softness * 1e4).round(),
+        reveal: (pose.reveal * 1e4).round(),
+        ..pose
+    };
+    assert_eq!(settled(ps.pose), settled(pc.pose));
+    for (a, b) in ps.dots.iter().zip(pc.dots.iter()) {
+        assert!(a[0].abs_diff(b[0]) <= 32, "{a:?} vs {b:?}");
+    }
+
+    // A cancelled crisp recording still eases out as stock: landing is how
+    // it arrives, never a floor under its opacity.
+    let mut gone_stock = IndicatorModel::new(tuning, start);
+    let mut gone_crisp = IndicatorModel::new(tuning, start);
+    for model in [&mut gone_stock, &mut gone_crisp] {
+        model.handle(HudEvent::Started, start, false);
+    }
+    let mut now = start;
+    for _ in 0..60 {
+        now += Duration::from_secs_f32(1.0 / 60.0);
+        gone_stock.step_with_start(now, 1.0 / 60.0, false, false);
+        gone_crisp.step_with_start(now, 1.0 / 60.0, false, true);
+    }
+    gone_stock.handle(HudEvent::Cancelled, now, false);
+    gone_crisp.handle(HudEvent::Cancelled, now, false);
+    let mut faded = (1.0_f32, 1.0_f32);
+    for _ in 0..6 {
+        now += Duration::from_secs_f32(1.0 / 60.0);
+        faded = (
+            gone_stock
+                .step_with_start(now, 1.0 / 60.0, false, false)
+                .pose
+                .opacity,
+            gone_crisp
+                .step_with_start(now, 1.0 / 60.0, false, true)
+                .pose
+                .opacity,
+        );
+    }
+    assert!(faded.1 < 0.95, "a crisp recording fades out: {faded:?}");
+    assert!((faded.0 - faded.1).abs() < 0.02, "as stock does: {faded:?}");
+
+    // 2. The glass uniforms carry the smoked body, the hairline's knobs, no
+    //    glow, and the right wing, while a notch island keeps its transparent
+    //    plate and stock uniforms.
+    let target = Target::whole((640, 256), 2.0);
+    let glass = DotUniforms::new_with_hud(
+        &f_crisp,
+        Layout::default(),
+        target,
+        true,
+        hover_lock::SINGLE_WING,
+    );
+    assert_eq!(glass.field[3], 1.0);
+    assert_eq!(glass.glass, [0.5, 0.5, 0.0, 0.5]);
+    assert_eq!(glass.glow, 0.0, "glass keeps its body one calm colour");
+    assert_eq!(glass.plate[3], tuning.glass_tint);
+    assert!((glass.width - (f_crisp.pose.width + hover_lock::SINGLE_WING)).abs() < 1e-4);
+    assert!((glass.wing[0] + hover_lock::SINGLE_WING * 0.5).abs() < 1e-4);
+    assert!((glass.wing[1] - f_crisp.pose.width * 0.5).abs() < 1e-4);
+
+    let island_layout = place_on(
+        &macbook(),
+        Tuning {
+            placement: dot_scope::Placement::Notch,
+            ..tuning
+        },
+    )
+    .layout;
+    let island_glass = DotUniforms::new_with_hud(&f_crisp, island_layout, target, true, 28.0);
+    assert_eq!(island_glass.plate[3], 0.0, "island plate stays transparent");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_hover_lock_transitions_to_submit_and_guards_double_click() {
+    let _reset = ResetLiquidGlassLab;
+    crate::labs::apply(&crate::app_settings::LabsSettings {
+        liquid_glass_hud: true,
+        ..Default::default()
+    });
+    assert!(crate::labs::liquid_glass_hud());
+
+    let start = Instant::now();
+    let mut hud = hud(true);
+    let placed = place_on(&studio_display(), Tuning::default());
+    hud.layout = placed.layout;
+    hud.set_placed(placed);
+    hud.model = IndicatorModel::new(Tuning::default(), start);
+    hud.model.handle(HudEvent::Started, start, false);
+    hud.model.handle(HudEvent::DemoVoice, start, false);
+    hud.model.handle(HudEvent::Holding(true), start, false);
+    for n in 1..=20 {
+        let now = start + Duration::from_millis(n * 16);
+        hud.drawn = Some(hud.model.step_with_start(now, 0.016, false, true));
+    }
+    assert!(hud.can_hover_lock());
+    assert!(hud.model.is_holding());
+    assert!(!hud.hover.step_spring(true, 1.0 / 120.0, false, None));
+    assert_eq!(hud.hover.input_mode, rune::OverlayInput::Regions);
+
+    let geom = hover_lock::WingGeom::compute(
+        hud.drawn.as_ref().unwrap(),
+        hud.layout,
+        true,
+        hud.hover.progress(),
+        hud.hover.hovered,
+    );
+    let [hx, hy, hw, hh] = geom.hover_sensor;
+    let over_pill = (hx + hw * 0.5, hy + hh * 0.5);
+
+    let mut rt = rune::Runtime::new(hud, hover_lock::view, WINDOW, rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Pointer far from the pill stays unhovered with zero native hit regions.
+    rt.pointer_move(2.0, 2.0);
+    rt.frame(1.0 / 120.0);
+    assert!(!rt.state.hover.hovered);
+    assert!(!pointer_over_hud());
+    assert!(rt.hit_regions().is_empty());
+    assert_eq!(rt.state.hover.input_mode, rune::OverlayInput::Regions);
+
+    // Pointer entering the pill arms hover and exposes a native hit region.
+    rt.pointer_move(over_pill.0, over_pill.1);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.hover.input_mode, rune::OverlayInput::Regions);
+    assert!(rt.state.hover.hovered);
+    assert!(pointer_over_hud());
+    assert!(!rt.hit_regions().is_empty());
+
+    // Clicking Lock flips holding -> hands-free and keeps hover open for Submit.
+    rt.state.lock_active();
+    assert!(!rt.state.model.is_holding());
+    assert!(rt.state.model.is_hands_free());
+    assert!(rt.state.can_hover_lock());
+
+    // Immediate second click inside SUBMIT_GUARD is ignored so double-click never submits early.
+    rt.state.submit_active();
+    assert!(
+        rt.state.model.is_hands_free(),
+        "SUBMIT_GUARD ignores immediate second click"
+    );
+
+    // Once SUBMIT_GUARD elapses, Submit finishes the hands-free demo and disarms hover.
+    rt.state.hover.locked_at =
+        Some(Instant::now() - hover_lock::SUBMIT_GUARD - Duration::from_millis(10));
+    rt.state.submit_active();
+    assert!(!rt.state.hover.hovered);
+    assert_eq!(rt.state.hover.input_mode, rune::OverlayInput::None);
+    assert!(!pointer_over_hud());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_overlay_hover_lifecycle_rearms_across_leave_and_rapid_restart_during_retraction() {
+    let _reset = ResetLiquidGlassLab;
+    crate::labs::apply(&crate::app_settings::LabsSettings {
+        liquid_glass_hud: true,
+        ..Default::default()
+    });
+    assert!(crate::labs::liquid_glass_hud());
+
+    let start = Instant::now();
+    let mut hud = hud(true);
+    let placed = place_on(&studio_display(), Tuning::default());
+    hud.layout = placed.layout;
+    hud.set_placed(placed);
+    hud.model = IndicatorModel::new(Tuning::default(), start);
+    hud.model.handle(HudEvent::Started, start, false);
+    hud.model.handle(HudEvent::DemoVoice, start, false);
+    hud.model.handle(HudEvent::Holding(true), start, false);
+    for n in 1..=20 {
+        let now = start + Duration::from_millis(n * 16);
+        hud.drawn = Some(hud.model.step_with_start(now, 0.016, false, true));
+    }
+    assert!(hud.can_hover_lock());
+    assert!(!hud.hover.step_spring(true, 1.0 / 120.0, false, None));
+    assert_eq!(hud.hover.input_mode, rune::OverlayInput::Regions);
+    hud.animating.store(false, Ordering::Release);
+
+    let geom = hover_lock::WingGeom::compute(
+        hud.drawn.as_ref().unwrap(),
+        hud.layout,
+        true,
+        hud.hover.progress(),
+        hud.hover.hovered,
+    );
+    let [hx, hy, hw, hh] = geom.hover_sensor;
+    let inside = (hx + hw * 0.5, hy + hh * 0.5);
+    let outside = (2.0, 2.0);
+    assert!(outside.0 < hx || outside.1 < hy);
+
+    let mut rt = rune::Runtime::new(hud, hover_lock::view, WINDOW, rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Unhovered recording pill mounts hud-hover-zone with zero hit regions
+    //    and zero paint instances so the compositor skips Rune's UI GPU pass.
+    assert!(rt.state.can_hover_lock());
+    assert!(!rt.state.hover.ui_built());
+    assert!(rt.state.hover.zone_mounted());
+    assert!(rt.hit_regions().is_empty());
+    assert!(rt.instances().is_empty());
+
+    // Entering hover_sensor delivers on_hover_change(true) even when animating was false.
+    rt.pointer_move(inside.0, inside.1);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.state.hover.hovered);
+    assert!(pointer_over_hud());
+    assert!(rt.state.animating.load(Ordering::Acquire));
+    assert_eq!(rt.state.hover.input_mode, rune::OverlayInput::Regions);
+    assert!(rt.state.hover.ui_built());
+    assert!(!rt.hit_regions().is_empty());
+
+    // 2. Leaving hover_sensor clears hovered and native hit regions while
+    //    keeping OverlayInput::Regions armed so hover can re-enter.
+    rt.pointer_move(outside.0, outside.1);
+    rt.frame(1.0 / 120.0);
+    assert!(!rt.state.hover.hovered);
+    assert!(!pointer_over_hud());
+    assert_eq!(rt.state.hover.input_mode, rune::OverlayInput::Regions);
+    assert!(rt.hit_regions().is_empty());
+
+    // Re-entering arms hover again and expands the wing through full button reveal.
+    rt.pointer_move(inside.0, inside.1);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.state.hover.hovered);
+    for _ in 0..90 {
+        rt.state.hover.step_spring(true, 1.0 / 120.0, false, None);
+    }
+    assert!(!rt.state.hover.animating());
+    assert!(rt.state.hover.alpha() > 0.99);
+    rt.invalidate();
+    rt.frame(1.0 / 120.0);
+    assert!(!rt.hit_regions().is_empty());
+    assert!(!rt.instances().is_empty());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("hud-lock-btn")),
+        "expanded hover wing must mount the Lock button"
+    );
+
+    // 3. Stopping recording disarms OverlayInput::None and unmounts hud-hover-zone
+    //    while the retracting button still animates out on root.
+    let stop_at = start + Duration::from_secs(2);
+    rt.state
+        .model
+        .handle(HudEvent::Submitted { job_id: 1 }, stop_at, false);
+    assert!(!rt.state.can_hover_lock());
+    for _ in 0..4 {
+        rt.state.hover.step_spring(false, 1.0 / 120.0, false, None);
+    }
+    assert!(!rt.state.hover.hovered);
+    assert!(!pointer_over_hud());
+    assert_eq!(rt.state.hover.input_mode, rune::OverlayInput::None);
+    assert!(rt.state.hover.ui_visible());
+    rt.invalidate();
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !rt.state.hover.zone_mounted(),
+        "hud-hover-zone must unmount while retracting so Rune clears hover_within"
+    );
+    assert!(rt.state.hover.ui_built());
+    assert!(rt.hit_regions().is_empty());
+    assert!(!rt.instances().is_empty());
+
+    // 4. Rapidly restarting recording mid-retraction with the pointer stationary
+    //    inside hover_sensor remounts hud-hover-zone and re-arms hovered = true.
+    let restart_at = stop_at + Duration::from_millis(40);
+    rt.state.model.handle(HudEvent::Started, restart_at, false);
+    rt.state
+        .model
+        .handle(HudEvent::DemoVoice, restart_at, false);
+    rt.state
+        .model
+        .handle(HudEvent::Holding(true), restart_at, false);
+    for n in 1..=10 {
+        let now = restart_at + Duration::from_millis(n * 16);
+        rt.state.drawn = Some(rt.state.model.step_with_start(now, 0.016, false, true));
+    }
+    assert!(rt.state.can_hover_lock());
+    assert!(rt.state.hover.ui_visible());
+    rt.state.hover.step_spring(true, 1.0 / 120.0, false, None);
+    assert_eq!(rt.state.hover.input_mode, rune::OverlayInput::Regions);
+    rt.invalidate();
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.state.hover.zone_mounted());
+    assert!(
+        rt.state.hover.hovered,
+        "rapid restart mid-retraction under a stationary pointer must re-arm hover"
+    );
+    assert!(pointer_over_hud());
+    assert!(!rt.hit_regions().is_empty());
+
+    // 5. Stopping again and letting retraction complete returns to zero UI instances.
+    let final_stop = restart_at + Duration::from_secs(1);
+    rt.state
+        .model
+        .handle(HudEvent::Submitted { job_id: 2 }, final_stop, false);
+    assert!(!rt.state.can_hover_lock());
+    for _ in 0..120 {
+        rt.state.hover.step_spring(false, 1.0 / 120.0, false, None);
+    }
+    assert!(!rt.state.hover.hovered);
+    assert!(!pointer_over_hud());
+    assert_eq!(rt.state.hover.input_mode, rune::OverlayInput::None);
+    assert!(!rt.state.hover.ui_visible());
+    assert!(!rt.state.hover.animating());
+    rt.invalidate();
+    rt.frame(1.0 / 120.0);
+    assert!(!rt.state.hover.zone_mounted());
+    assert!(!rt.state.hover.ui_built());
+    assert!(rt.hit_regions().is_empty());
+    assert!(rt.instances().is_empty());
+}
+
+#[test]
+fn dismiss_clears_animating_and_hidden_hud_never_requests_frames() {
+    let mut h = hud(false);
+    h.animating.store(true, Ordering::Release);
+    h.set_presence(HudPresence::shown());
+    assert!(wants_frame(
+        h.animating.load(Ordering::Acquire),
+        h.is_shown()
+    ));
+
+    h.hide();
+    assert!(!h.is_shown());
+    assert!(
+        !h.animating.load(Ordering::Acquire),
+        "dismiss must clear animating so an off/hidden HUD never pins the 16 ms pump"
+    );
+    assert!(!wants_frame(true, false));
+}
+
+struct ResetClassicLab;
+
+impl Drop for ResetClassicLab {
+    fn drop(&mut self) {
+        crate::labs::apply(&crate::app_settings::LabsSettings::default());
+        hover_lock::set_pointer_over_hud(false);
+    }
+}
+
+#[test]
+fn classic_indicator_lab_gates_plate_height_and_hover_lock_cleanly() {
+    let _reset = ResetClassicLab;
+    crate::labs::apply(&crate::app_settings::LabsSettings::default());
+    assert!(!crate::labs::classic_indicator());
+    assert_eq!(plate_height(), dot_scope::PLATE_HEIGHT);
+
+    crate::labs::apply(&crate::app_settings::LabsSettings {
+        classic_indicator: true,
+        liquid_glass_hud: true,
+        ..Default::default()
+    });
+    assert!(crate::labs::classic_indicator());
+    assert_eq!(plate_height(), classic::CAPSULE_HEIGHT);
+
+    let start = Instant::now();
+    let mut hud = hud(true);
+    hud.handle(HudEvent::Started);
+    hud.handle(HudEvent::Holding(true));
+    hud.drawn = Some(
+        hud.model
+            .step(start + Duration::from_millis(100), 0.1, false),
+    );
+    assert!(
+        !hud.can_hover_lock(),
+        "classic slim capsule stays click-through even when Liquid Glass HUD is also on"
+    );
+}
+
+#[test]
+fn classic_indicator_renders_red_bar_white_beam_and_blue_violet_orb_on_gpu() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Some(adapter) = block_on(instance.request_adapter(&Default::default())).ok() else {
+        eprintln!("skipping classic GPU render test: no GPU adapter");
+        return;
+    };
+
+    let render_with = |use_immediates: bool| -> Vec<Vec<[u8; 4]>> {
+        let features = if use_immediates {
+            adapter.features() & Painter::FEATURES
+        } else {
+            wgpu::Features::empty()
+        };
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: features,
+            required_limits: wgpu::Limits {
+                max_immediate_size: if features.is_empty() {
+                    0
+                } else {
+                    adapter.limits().max_immediate_size
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let painter = Painter::new(&device, format);
+        let scale = 2.0_f32;
+        let size = (
+            (CAPTURE_DOT_WINDOW.0 * scale) as u32,
+            (CAPTURE_DOT_WINDOW.1 * scale) as u32,
+        );
+        let extent = wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let row = (size.0 * 4).div_ceil(256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row * size.1),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let target = Target::whole(size, scale);
+
+        let start = Instant::now();
+        let mut model = classic::ClassicModel::new(start);
+        model.handle(&HudEvent::Started, start, false);
+        let mut quiet = model.step(start, 1.0 / 60.0, false);
+        for n in 1..=45 {
+            quiet = model.step(start + Duration::from_millis(n * 16), 1.0 / 60.0, false);
+        }
+
+        let mut loud = quiet;
+        for n in 46..=75 {
+            let now = start + Duration::from_millis(n * 16);
+            model.handle(
+                &HudEvent::Meter {
+                    average: 0.18,
+                    peak: 0.65,
+                },
+                now,
+                false,
+            );
+            loud = model.step(now, 1.0 / 60.0, false);
+        }
+
+        let sub_at = start + Duration::from_millis(1300);
+        model.handle(&HudEvent::Submitted { job_id: 1 }, sub_at, false);
+        model.handle(&HudEvent::Transcribing { job_id: 1 }, sub_at, false);
+        let mut transcribing = loud;
+        for n in 1..=25 {
+            transcribing = model.step(sub_at + Duration::from_millis(n * 16), 1.0 / 60.0, false);
+        }
+
+        let proc_at = sub_at + Duration::from_millis(500);
+        model.handle(&HudEvent::Processing { job_id: 1 }, proc_at, false);
+        let mut processing = transcribing;
+        for n in 1..=25 {
+            processing = model.step(proc_at + Duration::from_millis(n * 16), 1.0 / 60.0, false);
+        }
+
+        let island_layout = place_on(
+            &macbook(),
+            Tuning {
+                placement: dot_scope::Placement::Notch,
+                ..Tuning::default()
+            },
+        )
+        .layout;
+
+        let cases = [
+            (quiet, Layout::default()),
+            (loud, Layout::default()),
+            (transcribing, Layout::default()),
+            (processing, Layout::default()),
+            (loud, island_layout),
+        ];
+
+        cases
+            .into_iter()
+            .map(|(frame, layout)| {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let uniforms = painter.write_classic(&frame, layout, target, |buffer, data| {
+                    queue.write_buffer(buffer, 0, data)
+                });
+                painter.draw_classic(&mut encoder, &view, &uniforms);
+                encoder.copy_texture_to_buffer(
+                    texture.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(row),
+                            rows_per_image: None,
+                        },
+                    },
+                    extent,
+                );
+                queue.submit([encoder.finish()]);
+                readback
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, |result| result.unwrap());
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                let mapped = readback.slice(..).get_mapped_range().unwrap();
+                let cx = size.0 / 2;
+                let cy = size.1 / 2;
+                let px = |x: u32, y: u32| -> [u8; 4] {
+                    let off = (y * row + x * 4) as usize;
+                    [
+                        mapped[off],
+                        mapped[off + 1],
+                        mapped[off + 2],
+                        mapped[off + 3],
+                    ]
+                };
+                let samples = vec![
+                    px(0, 0),
+                    px(cx, cy),
+                    px(cx, cy - 1),
+                    px(cx + 40, cy), // +20 pt (inside 56 pt bar, outside 16 pt orb)
+                    px(cx, 4),       // inside top notch island when placed in notch
+                ];
+                drop(mapped);
+                readback.unmap();
+                samples
+            })
+            .collect()
+    };
+
+    let imm = render_with(true);
+    let buf = render_with(false);
+    for (a, b) in imm.iter().flatten().zip(buf.iter().flatten()) {
+        for ch in 0..4 {
+            assert!(
+                a[ch].abs_diff(b[ch]) <= 1,
+                "immediates vs buffer mismatch: {a:?} vs {b:?}"
+            );
+        }
+    }
+
+    // 0: Quiet recording bar -> warm red capsule across 56 pt width, transparent corner.
+    assert_eq!(imm[0][0][3], 0, "window corner stays transparent");
+    assert!(
+        imm[0][1][0] > 110 && imm[0][1][1] < 40 && imm[0][1][3] > 245,
+        "warm red center: {:?}",
+        imm[0][1]
+    );
+    assert!(
+        imm[0][3][0] > 110 && imm[0][3][3] > 245,
+        "+20 pt is inside the 56 pt bar: {:?}",
+        imm[0][3]
+    );
+
+    // 1: Loud speech -> white core beam lifts G and B channels along the beam line.
+    assert!(
+        imm[1][2][0] > 220 && imm[1][2][1] > 100 && imm[1][2][2] > 100,
+        "white beam lights up on speech: {:?}",
+        imm[1][2]
+    );
+
+    // 2: Transcribing -> 16 × 16 pt blue orb; +20 pt is now outside the orb!
+    assert!(
+        imm[2][1][2] > imm[2][1][0] * 2 && imm[2][1][3] > 245,
+        "blue transcribing orb: {:?}",
+        imm[2][1]
+    );
+    assert!(
+        imm[2][3][3] < 15,
+        "+20 pt is outside the 16 pt orb: {:?}",
+        imm[2][3]
+    );
+
+    // 3: Post-processing -> violet orb (strong blue + red, low green).
+    assert!(
+        imm[3][1][2] > 70 && imm[3][1][0] > 30 && imm[3][1][0] > imm[3][1][1] * 2,
+        "violet post-processing orb: {:?}",
+        imm[3][1]
+    );
+
+    // 4: Notch island -> solid black at top of notch (`a == 255`, `rgb == 0`).
+    assert_eq!(imm[4][4], [0, 0, 0, 255], "notch island top is solid black");
 }

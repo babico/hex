@@ -3,15 +3,21 @@
 //! Automation, so web-domain mode rules see the
 //! real host. Chromium-family browsers and Firefox expose the page URL on
 //! the UIA Document element's value pattern, which is locale-independent.
-//! The UIA read runs on a bounded helper thread; a slow or hung
-//! accessibility provider degrades to application-only context.
+//! Meeting detection reads the same pages from a microphone-holding
+//! browser's own windows, found by executable because the Chromium utility
+//! process that holds the microphone has none. The UIA reads run on bounded
+//! helper threads; a slow or hung accessibility provider degrades to
+//! application-only context.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use url::Url;
+use windows::Win32::UI::Accessibility::{IUIAutomation, IUIAutomationElement};
+use windows_sys::Win32::Foundation::{HWND, LPARAM};
 
+use crate::dictation::browser_page::BrowserPages;
 use crate::dictation::context::ContextSnapshot;
 use crate::dictation::modes::normalize_host;
 
@@ -76,6 +82,8 @@ impl PendingContext {
             .as_deref()
             .and_then(browser_url);
         ContextSnapshot {
+            transcription_model: None,
+            heard_language: None,
             application: self.application,
             browser_url,
             window_title: None,
@@ -83,8 +91,160 @@ impl PendingContext {
             screen_terms: Vec::new(),
             caret_text: None,
             bundle_name: None,
+            mode: None,
         }
     }
+}
+
+/// How long a meeting page read waits before falling back to the window
+/// titles. The watcher loop is already shielded: its `TabProbe` runs the
+/// query on a thread of its own, so this bounds that thread's wait for the
+/// accessibility provider, not the loop.
+const MEETING_READ_DEADLINE: Duration = Duration::from_secs(2);
+
+/// How many of the browser's windows one meeting probe reads. A browser with
+/// more open windows than this rarely has its call in the rest, and each
+/// window costs a UI Automation search.
+const MAX_MEETING_WINDOWS: usize = 6;
+
+/// The page a browser holding the microphone shows, for meeting detection:
+/// the addresses and titles of every visible window of its executable, since
+/// Chromium-family browsers behind another app expose a page only through
+/// their own windows' UI Automation Documents. A page or window title naming
+/// a call (a Google Meet call, a Teams page) reports that call's site; a
+/// browser with no readable call page keeps the "<browser> call detected" fallback.
+pub(crate) fn capture_for_meeting(
+    canonical_bundle_id: &str,
+) -> color_eyre::Result<ContextSnapshot> {
+    let Some(application) =
+        crate::microphone_activity::canonical_application_name(canonical_bundle_id)
+    else {
+        return Ok(ContextSnapshot::default());
+    };
+    let windows = meeting_browser_windows(canonical_bundle_id);
+    if windows.is_empty() {
+        return Ok(ContextSnapshot::default());
+    }
+    let mut pages = BrowserPages::default();
+    for &window in &windows {
+        // A window title is a whole window's, not one tab's: its browser
+        // name, Edge's profile and Edge's other-tab count are removed before
+        // detection reads it.
+        pages.push_title(
+            window_title(window)
+                .map(|title| crate::meeting::window_title::normalize_window_title(&title)),
+        );
+    }
+    if let Some(receiver) = spawn_meeting_read(windows) {
+        match receiver.recv_timeout(MEETING_READ_DEADLINE) {
+            Ok(urls) => {
+                for url in urls {
+                    pages.push_url(Some(url));
+                }
+            }
+            Err(_) => tracing::warn!(
+                "the browser page read did not finish in time; using the window titles"
+            ),
+        }
+    }
+    let (browser_url, window_title) = crate::meeting::detection::call_page(&pages);
+    Ok(ContextSnapshot {
+        application: Some(application.into()),
+        browser_url,
+        window_title,
+        ..Default::default()
+    })
+}
+
+/// The browser's visible top-level windows, non-minimized first and in
+/// z-order. A window belongs to the browser when its executable's canonical
+/// id is `canonical_bundle_id`: the process that holds a Chromium browser's
+/// microphone is an audio utility process with no window, so windows are
+/// matched by executable rather than by process.
+fn meeting_browser_windows(canonical_bundle_id: &str) -> Vec<HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+
+    let mut shown = Vec::new();
+    let mut minimized = Vec::new();
+    for window in taskbar_windows() {
+        let Some(stem) = crate::windows::input::window_process_path(window).and_then(|path| {
+            path.file_stem()
+                .map(|stem| stem.to_string_lossy().to_lowercase())
+        }) else {
+            continue;
+        };
+        if crate::microphone_activity::canonical_bundle_id_for(&stem, None)
+            != Some(canonical_bundle_id)
+        {
+            continue;
+        }
+        // SAFETY: the handle came from EnumWindows and is only queried.
+        if unsafe { IsIconic(window) } != 0 {
+            minimized.push(window);
+        } else {
+            shown.push(window);
+        }
+    }
+    shown
+        .into_iter()
+        .chain(minimized)
+        .take(MAX_MEETING_WINDOWS)
+        .collect()
+}
+
+/// The top-level windows showing an application in the taskbar: visible,
+/// titled, unowned, and not tool windows. The application catalog lists their
+/// executables; meeting detection searches a browser's for its call.
+pub(crate) fn taskbar_windows() -> Vec<HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW,
+        IsWindowVisible, WS_EX_TOOLWINDOW,
+    };
+
+    unsafe extern "system" fn collect(window: HWND, windows: LPARAM) -> i32 {
+        // SAFETY: `taskbar_windows` passes the address of its own vector.
+        let windows = unsafe { &mut *(windows as *mut Vec<HWND>) };
+        windows.push(window);
+        1
+    }
+    let mut windows: Vec<HWND> = Vec::new();
+    // SAFETY: `collect` only appends the handles EnumWindows yields, and
+    // `windows` outlives the call.
+    unsafe {
+        EnumWindows(Some(collect), (&raw mut windows) as LPARAM);
+    }
+    windows
+        .into_iter()
+        .filter(|&window| {
+            // SAFETY: the handle came from EnumWindows and is only queried.
+            unsafe {
+                IsWindowVisible(window) != 0
+                    && GetWindowTextLengthW(window) > 0
+                    && GetWindow(window, GW_OWNER).is_null()
+                    && GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0
+            }
+        })
+        .collect()
+}
+
+/// A window's title, as the taskbar shows it.
+fn window_title(window: HWND) -> Option<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+
+    // SAFETY: the handle came from EnumWindows; the buffer holds `length + 1`
+    // UTF-16 units, the most GetWindowTextW writes.
+    let length = unsafe { GetWindowTextLengthW(window) };
+    if length <= 0 {
+        return None;
+    }
+    let mut buffer = vec![0_u16; length as usize + 1];
+    let read = unsafe { GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32) };
+    if read <= 0 {
+        return None;
+    }
+    let title = String::from_utf16_lossy(&buffer[..read as usize]);
+    let title = title.trim();
+    (!title.is_empty()).then(|| title.to_string())
 }
 
 fn browser_url(url: &str) -> Option<Url> {
@@ -99,59 +259,42 @@ fn host_of(url: &str) -> Option<String> {
     browser_url(url).and_then(|url| url.host_str().map(normalize_host))
 }
 
-/// At most one UIA read runs at a time: a hung accessibility provider
-/// blocks its helper thread until it answers, and spawning more would
-/// pile blocked threads one per dictation.
-static URL_READ_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// Bound UIA provider connection and transaction waits so a hung browser tab
+/// never locks out subsequent URL or meeting reads permanently.
+const UIA_PROVIDER_TIMEOUT_MS: u32 = 1_500;
 
-fn spawn_url_read(window: isize) -> Option<mpsc::Receiver<Option<String>>> {
-    if URL_READ_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-        tracing::debug!("skipping the browser URL read; a previous read is still blocked");
-        return None;
-    }
-    let (sender, receiver) = mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("windows-uia-context".into())
-        .spawn(move || {
-            let url = read_foreground_document_url(window);
-            URL_READ_IN_FLIGHT.store(false, Ordering::Release);
-            if url.is_none() {
-                tracing::debug!("the foreground browser exposed no page URL");
-            }
-            let _ = sender.send(url);
-        });
-    match spawned {
-        Ok(_) => Some(receiver),
-        Err(_) => {
-            URL_READ_IN_FLIGHT.store(false, Ordering::Release);
-            None
-        }
-    }
+/// Reusable UI Automation reader owned by one persistent MTA worker thread:
+/// avoids per-request thread spawns and COM initialization, bounds hung
+/// providers with `IUIAutomation2` timeouts, and prefetches `Value.Value` in
+/// a single cached cross-process call.
+struct UiaDocumentReader {
+    automation: IUIAutomation,
+    document_condition: windows::Win32::UI::Accessibility::IUIAutomationCondition,
+    value_cache: windows::Win32::UI::Accessibility::IUIAutomationCacheRequest,
 }
 
-fn read_foreground_document_url(window: isize) -> Option<String> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-        CoUninitialize,
-    };
-    use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
-    use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationValuePattern, TreeScope_Descendants,
-        UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_ValuePatternId,
-    };
+impl UiaDocumentReader {
+    fn new() -> Option<Self> {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        use windows::Win32::System::Variant::{
+            VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4,
+        };
+        use windows::Win32::UI::Accessibility::{
+            AutomationElementMode_None, CUIAutomation, CUIAutomation8, IUIAutomation2,
+            UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_ValueValuePropertyId,
+        };
+        use windows::core::Interface;
 
-    unsafe {
-        if window == 0 {
-            return None;
-        }
-        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let url = (|| -> windows::core::Result<Option<String>> {
+        // SAFETY: plain COM calls on this worker's initialized MTA apartment.
+        unsafe {
             let automation: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-            let root = automation.ElementFromHandle(HWND(window as *mut _))?;
-            // An i32 VARIANT holding the Document control type; VT_I4 owns
-            // nothing, so the ManuallyDrop payload never needs dropping.
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                    .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+                    .ok()?;
+            if let Ok(timeouts) = automation.cast::<IUIAutomation2>() {
+                let _ = timeouts.SetConnectionTimeout(UIA_PROVIDER_TIMEOUT_MS);
+                let _ = timeouts.SetTransactionTimeout(UIA_PROVIDER_TIMEOUT_MS);
+            }
             let document_type = VARIANT {
                 Anonymous: VARIANT_0 {
                     Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
@@ -165,35 +308,230 @@ fn read_foreground_document_url(window: isize) -> Option<String> {
                     }),
                 },
             };
-            let condition =
-                automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &document_type)?;
-            // A browser window can hold several documents (docked
-            // DevTools, sidebars); the page is the first with a web URL.
-            let documents = root.FindAll(TreeScope_Descendants, &condition)?;
-            for index in 0..documents.Length()? {
+            let document_condition = automation
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &document_type)
+                .ok()?;
+            let value_cache = automation.CreateCacheRequest().ok()?;
+            value_cache.AddProperty(UIA_ValueValuePropertyId).ok()?;
+            value_cache
+                .SetAutomationElementMode(AutomationElementMode_None)
+                .ok()?;
+            Some(Self {
+                automation,
+                document_condition,
+                value_cache,
+            })
+        }
+    }
+
+    /// Reads the foreground browser's web URL. Tries `FindFirstBuildCache`
+    /// first so typical windows stop at the first Document without walking the
+    /// whole DOM, falling back to `FindAllBuildCache` only when an earlier
+    /// Document (such as docked DevTools or a sidebar) has no web URL.
+    fn foreground_url(&self, window: isize) -> Option<String> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Accessibility::TreeScope_Descendants;
+
+        if window == 0 {
+            return None;
+        }
+        // SAFETY: read-only UIA queries on this thread's instance.
+        unsafe {
+            let root = self
+                .automation
+                .ElementFromHandle(HWND(window as *mut _))
+                .ok()?;
+            if let Ok(first) = root.FindFirstBuildCache(
+                TreeScope_Descendants,
+                &self.document_condition,
+                &self.value_cache,
+            ) && let Some(url) = cached_document_value(&first)
+            {
+                return Some(url);
+            }
+            let documents = root
+                .FindAllBuildCache(
+                    TreeScope_Descendants,
+                    &self.document_condition,
+                    &self.value_cache,
+                )
+                .ok()?;
+            for index in 0..documents.Length().ok()? {
                 let Ok(document) = documents.GetElement(index) else {
                     continue;
                 };
-                let Ok(pattern) =
-                    document.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                else {
-                    continue;
-                };
-                let Ok(value) = pattern.CurrentValue() else {
-                    continue;
-                };
-                let value = value.to_string();
-                if value.starts_with("https://") || value.starts_with("http://") {
-                    return Ok(Some(value));
+                if let Some(url) = cached_document_value(&document) {
+                    return Some(url);
                 }
             }
-            Ok(None)
-        })();
-        if com.is_ok() {
-            CoUninitialize();
+            None
         }
-        url.ok().flatten()
     }
+
+    /// The web address of `window`'s first Document, read in one cached call.
+    fn first_document_url(&self, window: isize) -> Option<String> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Accessibility::TreeScope_Descendants;
+
+        if window == 0 {
+            return None;
+        }
+        // SAFETY: read-only UIA queries on this thread's instance.
+        unsafe {
+            let root = self
+                .automation
+                .ElementFromHandle(HWND(window as *mut _))
+                .ok()?;
+            let document = root
+                .FindFirstBuildCache(
+                    TreeScope_Descendants,
+                    &self.document_condition,
+                    &self.value_cache,
+                )
+                .ok()?;
+            cached_document_value(&document)
+        }
+    }
+}
+
+fn cached_document_value(element: &IUIAutomationElement) -> Option<String> {
+    use windows::Win32::UI::Accessibility::UIA_ValueValuePropertyId;
+    // SAFETY: reads the cached `Value.Value` property populated by `Find*BuildCache`.
+    let variant = unsafe {
+        element
+            .GetCachedPropertyValue(UIA_ValueValuePropertyId)
+            .ok()?
+    };
+    let value = variant.to_string();
+    (value.starts_with("https://") || value.starts_with("http://")).then_some(value)
+}
+
+type UrlRequest = (isize, mpsc::Sender<Option<String>>);
+type MeetingPagesRequest = (Vec<isize>, mpsc::Sender<Vec<String>>);
+
+/// Persistent single-threaded MTA worker for dictation browser URL reads.
+static URL_READ_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static URL_WORKER: std::sync::OnceLock<Option<mpsc::Sender<UrlRequest>>> =
+    std::sync::OnceLock::new();
+
+fn url_worker() -> Option<&'static mpsc::Sender<UrlRequest>> {
+    URL_WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<(isize, mpsc::Sender<Option<String>>)>();
+            std::thread::Builder::new()
+                .name("windows-uia-context".into())
+                .spawn(move || {
+                    use windows::Win32::System::Com::{
+                        COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+                    };
+                    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                    let reader = UiaDocumentReader::new();
+                    for (window, reply) in rx {
+                        let url = reader.as_ref().and_then(|r| r.foreground_url(window));
+                        URL_READ_IN_FLIGHT.store(false, Ordering::Release);
+                        if url.is_none() {
+                            tracing::debug!("the foreground browser exposed no page URL");
+                        }
+                        let _ = reply.send(url);
+                    }
+                    drop(reader);
+                    if com.is_ok() {
+                        unsafe { CoUninitialize() };
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+fn spawn_url_read(window: isize) -> Option<mpsc::Receiver<Option<String>>> {
+    if URL_READ_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        tracing::debug!("skipping the browser URL read; a previous read is still blocked");
+        return None;
+    }
+    let Some(worker) = url_worker() else {
+        URL_READ_IN_FLIGHT.store(false, Ordering::Release);
+        return None;
+    };
+    let (sender, receiver) = mpsc::channel();
+    if worker.send((window, sender)).is_err() {
+        URL_READ_IN_FLIGHT.store(false, Ordering::Release);
+        return None;
+    }
+    Some(receiver)
+}
+
+/// Persistent single-threaded MTA worker for meeting browser page reads.
+static MEETING_READ_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static MEETING_WORKER: std::sync::OnceLock<Option<mpsc::Sender<MeetingPagesRequest>>> =
+    std::sync::OnceLock::new();
+
+fn meeting_worker() -> Option<&'static mpsc::Sender<MeetingPagesRequest>> {
+    MEETING_WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<(Vec<isize>, mpsc::Sender<Vec<String>>)>();
+            std::thread::Builder::new()
+                .name("windows-uia-meeting".into())
+                .spawn(move || {
+                    use windows::Win32::System::Com::{
+                        COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+                    };
+                    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                    let reader = UiaDocumentReader::new();
+                    for (windows, reply) in rx {
+                        let urls = reader
+                            .as_ref()
+                            .map(|r| read_pages(r, windows))
+                            .unwrap_or_default();
+                        MEETING_READ_IN_FLIGHT.store(false, Ordering::Release);
+                        let _ = reply.send(urls);
+                    }
+                    drop(reader);
+                    if com.is_ok() {
+                        unsafe { CoUninitialize() };
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+fn spawn_meeting_read(windows: Vec<HWND>) -> Option<mpsc::Receiver<Vec<String>>> {
+    if MEETING_READ_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        tracing::debug!("skipping the browser page read; a previous read is still blocked");
+        return None;
+    }
+    let Some(worker) = meeting_worker() else {
+        MEETING_READ_IN_FLIGHT.store(false, Ordering::Release);
+        return None;
+    };
+    let windows: Vec<isize> = windows.into_iter().map(|window| window as isize).collect();
+    let (sender, receiver) = mpsc::channel();
+    if worker.send((windows, sender)).is_err() {
+        MEETING_READ_IN_FLIGHT.store(false, Ordering::Release);
+        return None;
+    }
+    Some(receiver)
+}
+
+/// Reads each window's page in order, stopping at the first address that
+/// names a call.
+fn read_pages(reader: &UiaDocumentReader, windows: Vec<isize>) -> Vec<String> {
+    let mut urls = Vec::new();
+    for window in windows {
+        let Some(url) = reader.first_document_url(window) else {
+            continue;
+        };
+        let names_call =
+            browser_url(&url).is_some_and(|url| crate::meeting::detection::names_call(&url));
+        urls.push(url);
+        if names_call {
+            break;
+        }
+    }
+    urls
 }
 
 #[cfg(test)]

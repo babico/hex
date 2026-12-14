@@ -6,6 +6,8 @@
 //! 30 min) for a day, then renames it `.deliver-failed.json`. Retention leaves a bundle with a
 //! pending delivery alone.
 
+pub mod annotations;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,13 +27,15 @@ const GIVE_UP_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
 /// Nor more tries than this, whatever the backoff.
 const MAX_ATTEMPTS: u32 = 20;
 
-/// Whether OpenCode answered that the session doesn't exist (HTTP 404).
-fn session_gone(err: &anyhow::Error) -> bool {
-    crate::opencode::http_status(err) == Some(404)
-        || err.chain().any(|cause| {
-            let text = cause.to_string();
-            text.contains("Session not found") || text.contains("SessionNotFoundError")
-        })
+/// Whether OpenCode permanently refused the send (HTTP 400, 401, 403, or 404).
+pub fn permanent_error(err: &anyhow::Error) -> bool {
+    matches!(
+        crate::opencode::http_status(err),
+        Some(400 | 401 | 403 | 404)
+    ) || err.chain().any(|cause| {
+        let text = cause.to_string();
+        text.contains("Session not found") || text.contains("SessionNotFoundError")
+    })
 }
 const SCAN_EVERY: Duration = Duration::from_secs(15);
 
@@ -42,6 +46,8 @@ pub enum Delivery {
     Sent { title: String },
     /// Saved on the Mac; queuing it into `title` failed and is retried (`PENDING`).
     Queued { title: String, error: String },
+    /// OpenCode answered with a permanent refusal (400, 401, 403, 404); never retried.
+    Refused { title: String, error: String },
     /// Saved on the Mac and sent nowhere (no session resolved, or routing is off).
     Saved,
 }
@@ -52,6 +58,9 @@ impl Delivery {
         match self {
             Self::Sent { title } => format!("Sent to {title}"),
             Self::Queued { title, .. } => format!("{saved} · will retry sending to {title}"),
+            Self::Refused { title, error } => {
+                format!("{saved} · {title} refused ({})", short(error))
+            }
             Self::Saved => saved.to_owned(),
         }
     }
@@ -73,6 +82,7 @@ pub fn reply_json(outcome: &Outcome, title: &str) -> serde_json::Value {
     let (delivered, state, error) = match outcome {
         Outcome::Done(Delivery::Sent { .. }) => (true, "sent", None),
         Outcome::Done(Delivery::Queued { error, .. }) => (false, "queued", Some(error.as_str())),
+        Outcome::Done(Delivery::Refused { error, .. }) => (false, "refused", Some(error.as_str())),
         Outcome::Done(Delivery::Saved) => (false, "saved", None),
         Outcome::Processing => (false, "processing", None),
         Outcome::Failed(error) => {
@@ -144,9 +154,7 @@ impl Pending {
     }
 
     pub fn write(&self, bundle: &Path) -> Result<()> {
-        let tmp = bundle.join(".deliver.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, bundle.join(PENDING))
+        crate::bundle::replace_private(&bundle.join(PENDING), &serde_json::to_vec_pretty(self)?)
             .with_context(|| format!("Could not write {}", bundle.join(PENDING).display()))
     }
 
@@ -193,9 +201,22 @@ pub fn deliver_by<T>(
             Some(sent),
         ),
         Err(err) => {
+            let permanent = permanent_error(&err);
             let error = format!("{err:#}");
+            if permanent {
+                scrawl_log(format!(
+                    "deliver: OpenCode refused send to {session} ({error}); not retrying"
+                ));
+                return (
+                    Delivery::Refused {
+                        title: title.to_owned(),
+                        error,
+                    },
+                    None,
+                );
+            }
             scrawl_log(format!(
-                "deliver: OpenCode send to {title} failed ({error}); retrying from the Mac"
+                "deliver: OpenCode send to {session} failed ({error}); retrying from the Mac"
             ));
             let pending = Pending::new(session, title, key, &error, crate::util::now_epoch_ms());
             if let Err(err) = pending.write(dir) {
@@ -218,6 +239,8 @@ pub struct Report {
     pub sent: Vec<(PathBuf, Pending)>,
     pub retrying: usize,
     pub given_up: usize,
+    /// Bundles whose retries stopped permanently, with the reason.
+    pub given_up_bundles: Vec<(PathBuf, String)>,
 }
 
 /// Tries every pending delivery in `captures` that is due at `now`.
@@ -227,28 +250,59 @@ pub fn retry_due(captures: &Path, now: u64, forward: Forward) -> Report {
 
 /// [`retry_due`] on `machine`, skipping markers another Mac wrote.
 fn retry_due_on(captures: &Path, now: u64, forward: Forward, machine: Option<&str>) -> Report {
-    let mut report = Report::default();
+    retry_matching(captures, now, forward, machine, |p| {
+        p.extension().is_some_and(|ext| ext == "scrawl") || p.join(PROMPT).is_file()
+    })
+}
+
+fn retry_matching(
+    captures: &Path,
+    now: u64,
+    forward: Forward,
+    machine: Option<&str>,
+    accepts: impl Fn(&Path) -> bool,
+) -> Report {
     let Ok(entries) = std::fs::read_dir(captures) else {
-        return report;
+        return Report::default();
     };
     let mut bundles: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            (p.extension().is_some_and(|ext| ext == "scrawl") || p.join(PROMPT).is_file())
-                && p.join(PENDING).is_file()
+            p.join(PENDING)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+                && accepts(p)
         })
         .collect();
     bundles.sort();
+    retry_selected(bundles, now, forward, machine, |_, _| true)
+}
+
+/// Retry only locations selected by the host, checking the exact pending
+/// record it authorized. A package arriving in a folder is not a send.
+fn retry_selected(
+    bundles: Vec<PathBuf>,
+    now: u64,
+    forward: Forward,
+    machine: Option<&str>,
+    authorized: impl Fn(&Path, &Pending) -> bool,
+) -> Report {
+    let mut report = Report::default();
     for dir in bundles {
         let mut pending = match Pending::read(&dir) {
             Ok(pending) => pending,
             Err(err) => {
+                let why = short(&format!("{err:#}"));
                 scrawl_log(format!("deliver: {err:#}; giving up on {}", dir.display()));
                 let _ = std::fs::rename(dir.join(PENDING), dir.join(FAILED));
                 report.given_up += 1;
+                report.given_up_bundles.push((dir, why));
                 continue;
             }
         };
+        if !authorized(&dir, &pending) {
+            continue;
+        }
         if !pending.retried_on(machine) {
             // Copied from another Mac, which retries its own; once that Mac would have given
             // up, it stops keeping the bundle from retention here.
@@ -266,7 +320,7 @@ fn retry_due_on(captures: &Path, now: u64, forward: Forward, machine: Option<&st
                 scrawl_log(format!(
                     "deliver: {} sent to {} on try {}",
                     dir.display(),
-                    pending.title,
+                    pending.session,
                     pending.attempts + 1
                 ));
                 report.sent.push((dir, pending));
@@ -274,9 +328,9 @@ fn retry_due_on(captures: &Path, now: u64, forward: Forward, machine: Option<&st
             Err(err) => {
                 pending.attempts += 1;
                 pending.last_error = short(&format!("{err:#}"));
-                // A session that's gone never comes back: no retry reaches it.
-                let gone = session_gone(&err);
-                if gone
+                // Permanent 4xx refusals (400/401/403/404) never succeed on retry.
+                let permanent = permanent_error(&err);
+                if permanent
                     || pending.attempts >= MAX_ATTEMPTS
                     || now.saturating_sub(pending.first_at) >= GIVE_UP_AFTER_MS
                 {
@@ -286,10 +340,12 @@ fn retry_due_on(captures: &Path, now: u64, forward: Forward, machine: Option<&st
                         pending.attempts,
                         pending.last_error
                     ));
+                    let why = pending.last_error.clone();
                     let _ = pending
                         .write(&dir)
                         .and_then(|()| Ok(std::fs::rename(dir.join(PENDING), dir.join(FAILED))?));
                     report.given_up += 1;
+                    report.given_up_bundles.push((dir, why));
                 } else {
                     let wait = backoff_ms(pending.attempts);
                     pending.next_at = now + wait;
@@ -486,16 +542,34 @@ mod tests {
     }
 
     #[test]
-    fn gives_up_at_once_when_the_session_is_gone() {
+    fn gives_up_at_once_on_permanent_4xx_refusals() {
         let captures = temp_captures();
-        let bundle = captures.join("scrawl-3-c.scrawl");
-        std::fs::create_dir_all(&bundle).unwrap();
-        Pending::new("ses_x", "X", None, "offline", 0)
-            .write(&bundle)
-            .unwrap();
-        let report = retry_due(&captures, 60_000, gone);
-        assert_eq!(report.given_up, 1);
-        assert!(!bundle.join(PENDING).exists() && bundle.join(FAILED).exists());
+        for status in [400_u16, 401, 403, 404] {
+            let bundle = captures.join(format!("scrawl-status-{status}.scrawl"));
+            std::fs::create_dir_all(&bundle).unwrap();
+            let outcome = deliver_by(&bundle, "ses_x", "X", None, |_, _| -> Result<()> {
+                Err(anyhow::Error::new(crate::opencode::HttpStatus(status)))
+            });
+            assert!(
+                matches!(outcome.0, Delivery::Refused { .. }),
+                "HTTP {status} must not queue a retry"
+            );
+            assert!(!bundle.join(PENDING).exists());
+
+            Pending::new("ses_x", "X", None, "offline", 0)
+                .write(&bundle)
+                .unwrap();
+            let forward: Forward = match status {
+                400 => |_, _| Err(anyhow::Error::new(crate::opencode::HttpStatus(400))),
+                401 => |_, _| Err(anyhow::Error::new(crate::opencode::HttpStatus(401))),
+                403 => |_, _| Err(anyhow::Error::new(crate::opencode::HttpStatus(403))),
+                _ => gone,
+            };
+            let report = retry_due(&captures, 60_000, forward);
+            assert_eq!(report.given_up, 1, "HTTP {status} retry gives up");
+            assert!(!bundle.join(PENDING).exists() && bundle.join(FAILED).exists());
+            let _ = std::fs::remove_file(bundle.join(FAILED));
+        }
         std::fs::remove_dir_all(captures).unwrap();
     }
 

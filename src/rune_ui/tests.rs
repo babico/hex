@@ -6,7 +6,7 @@ use rune::render::Gpu;
 use rune::text::TextSystem;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
-/// Tall enough to show every General section without scrolling.
+/// The tall reference window. Platform-specific rows may still need scrolling.
 const GOLDEN_SIZE: (f32, f32) = (980.0, 1720.0);
 /// The window's own size, for the other panes.
 const PANE_SIZE: (f32, f32) = (980.0, 760.0);
@@ -58,12 +58,62 @@ fn texts(rt: &Runtime<Ui>) -> Vec<String> {
         .collect()
 }
 
+/// The text under element `root` in the accessibility tree, in order,
+/// without the recorder's invisible sizing faces.
+fn texts_under(rt: &Runtime<Ui>, root: &str) -> Vec<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| e.path.contains(root) && !e.path.contains("/faces/size"))
+        .filter_map(|e| e.text)
+        .collect()
+}
+
 /// Presses an element by key and lets every animation settle.
 fn tap(rt: &mut Runtime<Ui>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key}"));
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     settle(rt);
+}
+
+/// Presses a lab's switch, scrolling the Labs store to it first: the store
+/// is taller than most windows.
+fn tap_lab(rt: &mut Runtime<Ui>, key: &str) {
+    for _ in 0..400 {
+        let Some(view) = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("scroll"))
+        else {
+            break;
+        };
+        let (view, target) = (view.rect, element(rt, key).rect);
+        if target[1] >= view[1] && target[1] + target[3] <= view[1] + view[3] {
+            break;
+        }
+        // A positive delta moves the content down.
+        let dy = if target[1] < view[1] { 20.0 } else { -20.0 };
+        rt.wheel(view[0] + view[2] / 2.0, view[1] + view[3] / 2.0, dy);
+        rt.frame(1.0 / 60.0);
+    }
+    tap(rt, key);
+}
+
+/// Wheels a scrolling body until `key` sits inside it, for a page taller
+/// than the window.
+fn scroll_into_view(rt: &mut Runtime<Ui>, key: &str, viewport: &str) {
+    for _ in 0..400 {
+        let view = element(rt, viewport).rect;
+        let target = element(rt, key).rect;
+        if target[1] >= view[1] && target[1] + target[3] <= view[1] + view[3] {
+            return;
+        }
+        // A positive delta moves the content down.
+        let dy = if target[1] < view[1] { 20.0 } else { -20.0 };
+        rt.wheel(view[0] + view[2] / 2.0, view[1] + view[3] / 2.0, dy);
+        rt.frame(1.0 / 60.0);
+    }
+    panic!("{key} never scrolled into {viewport}");
 }
 
 /// Opens Labs with every group unfolded, so each card is on screen.
@@ -95,7 +145,7 @@ fn tap_option(rt: &mut Runtime<Ui>, index: usize) {
     let key = format!("option{index}");
     for _ in 0..400 {
         let option = element(rt, &key).rect;
-        let list = element(rt, "listbox").rect;
+        let list = listbox(rt).rect;
         let middle = option[1] + option[3] / 2.0;
         if middle > list[1] && middle < list[1] + list[3] {
             break;
@@ -138,7 +188,7 @@ fn portal_desktops_show_what_they_granted_beside_each_recorder() {
     open_advanced(&mut rt, Pane::General);
     let shown = texts(&rt);
     for expected in [
-        "Shortcut",
+        "Dictation shortcut",
         "Your desktop granted F12",
         "Your desktop granted Ctrl+Alt+V",
     ] {
@@ -225,7 +275,7 @@ fn an_unconfirmed_portal_shortcut_is_not_called_refused() {
 }
 
 /// #1120: a check the person asked for says how it went; the hourly check
-/// alone keeps the footer's words.
+/// alone leaves the footer at the version and its refresh button.
 #[test]
 fn an_asked_update_check_says_how_it_went() {
     fn status(rt: &mut Runtime<Ui>, status: DesktopUpdateStatus) {
@@ -239,14 +289,26 @@ fn an_asked_update_check_says_how_it_went() {
     }
     let mut rt = runtime("portal", true, PANE_SIZE);
     status(&mut rt, DesktopUpdateStatus::Current);
-    assert!(texts(&rt).iter().any(|text| text == "Check for updates"));
-    tap(&mut rt, "update-status");
+    let check = element(&rt, "update-check");
+    assert_eq!(check.label.as_deref(), Some("Check for updates"));
+    assert!(
+        rt.find("update-status").is_none(),
+        "nothing asked, nothing said"
+    );
+    status(&mut rt, DesktopUpdateStatus::Checking);
+    assert!(
+        rt.find("update-status").is_none(),
+        "the hourly check is quiet"
+    );
+    status(&mut rt, DesktopUpdateStatus::Current);
+    tap(&mut rt, "update-check");
     assert!(
         sent(&rt)
             .iter()
             .any(|request| matches!(request, Request::Desktop(DesktopAction::CheckForUpdates)))
     );
     status(&mut rt, DesktopUpdateStatus::Checking);
+    assert_eq!(check.rect, element(&rt, "update-check").rect);
     assert!(
         texts(&rt)
             .iter()
@@ -287,18 +349,10 @@ fn a_refused_note_sits_with_the_shortcut_the_desktop_kept() {
 }
 
 #[test]
-fn each_panes_advanced_fold_starts_closed_and_stays_its_own() {
-    let mut rt = runtime("portal", true, TALL_SIZE);
-    assert!(
-        rt.find("avoid-bluetooth-microphone").is_none(),
-        "closed at first"
-    );
-    tap(&mut rt, "advanced-toggle");
-    tap(&mut rt, "advanced-toggle");
-    tap(&mut rt, "advanced-toggle");
-    settle(&mut rt);
+fn general_shows_every_setting_without_a_fold() {
+    let rt = runtime("portal", true, TALL_SIZE);
+    assert!(rt.find("advanced-toggle").is_none());
     assert!(rt.find("avoid-bluetooth-microphone").is_some());
-    assert_eq!(rt.state.advanced, vec![Pane::General]);
 }
 
 #[test]
@@ -333,7 +387,7 @@ fn gnome_desktops_point_to_the_clipboard_lab_until_it_is_on() {
     settle(&mut rt);
     assert!(rt.find("clipboard-restore-note").is_some());
     open_labs(&mut rt);
-    tap(&mut rt, "lab-gnome-clipboard-restore");
+    tap_lab(&mut rt, "lab-gnome-clipboard-restore");
     assert!(rt.state.settings.labs.gnome_clipboard_restore);
     tap(&mut rt, "nav-general");
     assert!(rt.find("terminal-paste").is_some(), "back on General");
@@ -409,12 +463,32 @@ fn backspace_in_an_optional_recorder_turns_the_shortcut_off() {
     ));
 }
 
+/// Labs › New settings layout: no hint under the title; an optional
+/// shortcut's recorder has a ⌫ key that turns it off, and the dictation
+/// shortcut's has none.
+#[test]
+fn the_new_layout_turns_a_shortcut_off_from_its_recorder_key() {
+    let hint = "Press Backspace to turn it off";
+    let mut rt = runtime("portal", true, TALL_SIZE);
+    rt.state.settings.labs.settings_rows = true;
+    open_advanced(&mut rt, Pane::General);
+    assert!(rt.state.settings.paste_last_hotkey.is_some());
+    tap(&mut rt, "paste-last-hotkey");
+    assert!(!texts(&rt).iter().any(|text| text == hint));
+    tap(&mut rt, "erase");
+    assert_eq!(rt.state.settings.paste_last_hotkey, None);
+    assert!(!matches!(rt.state.capture, Capture::Listening { .. }));
+
+    tap(&mut rt, "dictation-hotkey");
+    assert!(rt.find("erase").is_none());
+}
+
 #[test]
 fn choosing_an_update_channel_saves_it_and_checks_now() {
     let mut rt = runtime("portal", true, GOLDEN_SIZE);
-    tap(&mut rt, "advanced-toggle");
     assert_eq!(rt.state.settings.updates.channel, None);
     let (other, index) = other_update_channel();
+    scroll_into_view(&mut rt, "update-channel", "general-scroll");
     pick(&mut rt, "update-channel", index);
     assert_eq!(rt.state.settings.updates.channel, Some(other));
     assert_eq!(saved(&rt), 1);
@@ -444,13 +518,13 @@ fn other_update_channel() -> (crate::app_settings::UpdateChannel, usize) {
 #[test]
 fn choosing_the_channel_in_effect_keeps_following_the_build() {
     let mut rt = runtime("portal", true, GOLDEN_SIZE);
-    tap(&mut rt, "advanced-toggle");
     assert_eq!(rt.state.settings.updates.channel, None);
     let build = crate::updater::build_channel();
     let index = crate::app_settings::UpdateChannel::ALL
         .iter()
         .position(|channel| *channel == build)
         .unwrap();
+    scroll_into_view(&mut rt, "update-channel", "general-scroll");
     pick(&mut rt, "update-channel", index);
     assert_eq!(rt.state.settings.updates.channel, None);
     assert_eq!(saved(&rt), 0);
@@ -460,7 +534,6 @@ fn choosing_the_channel_in_effect_keeps_following_the_build() {
 #[test]
 fn installs_that_never_update_hide_the_update_channel() {
     let mut rt = runtime("portal", true, GOLDEN_SIZE);
-    tap(&mut rt, "advanced-toggle");
     assert!(rt.find("update-channel").is_some());
     if let Some(view) = &mut rt.state.view {
         view.update_status = DesktopUpdateStatus::PackageManager;
@@ -479,7 +552,6 @@ fn installs_that_never_update_hide_the_update_channel() {
 #[test]
 fn the_interface_language_menu_is_system_first_then_alphabetical() {
     let mut rt = runtime("portal", true, GOLDEN_SIZE);
-    tap(&mut rt, "advanced-toggle");
     let ordered = crate::desktop::i18n::language_menu_order();
     assert_eq!(ordered[0], (None, "System"));
     let deutsch = ordered
@@ -523,12 +595,10 @@ fn enabling_sends_the_listener_action() {
 #[test]
 fn the_microphone_switch_sits_beside_the_picker_and_needs_no_confirmation() {
     let mut rt = runtime("portal", true, GOLDEN_SIZE);
-    assert!(
-        rt.find("basics/microphone-mode").is_some(),
-        "in General, not Advanced"
-    );
-    let ready = "The mic stays ready so dictation starts instantly; your system shows it in use";
-    let released = "The mic opens only while you dictate; the first moment can be clipped";
+    assert!(rt.find("audio/card/microphone").is_some());
+    assert!(rt.find("audio/card/microphone-mode").is_some());
+    let ready = "The mic stays ready so dictation starts instantly. Your system shows it in use.";
+    let released = "The mic opens only while you dictate. The first moment can be clipped.";
     assert!(texts(&rt).iter().any(|text| text == ready));
     tap(&mut rt, "microphone-mode");
     assert!(rt.state.settings.release_microphone_while_idle);
@@ -781,14 +851,20 @@ fn flush(rt: &mut Runtime<Ui>) {
 /// pulsing dot of something live, Output's turning spark, or the
 /// shortcut explainer's looping demo, and under Reduce Motion, which stills
 /// them all, no scene asks for another frame.
-#[test]
-fn every_scene_stops_asking_for_frames() {
+fn check_scenes_stop_asking_for_frames(shard: usize, shards: usize) {
     const FRAME: f64 = 1.0 / 60.0;
     let wants_frame =
         |rt: &mut Runtime<Ui>| rt.frame(FRAME) || rt.has_pending_input() || rt.live_pending();
     let mut moving = Vec::new();
     let mut drawing = Vec::new();
-    for (scene, _) in SCENES.iter().filter(|(name, _)| *name != "live") {
+    for (index, (scene, _)) in SCENES
+        .iter()
+        .filter(|(name, _)| *name != "live")
+        .enumerate()
+    {
+        if index % shards != shard {
+            continue;
+        }
         let mut rt = runtime(scene, true, PANE_SIZE);
         for _ in 0..150 {
             rt.frame(1.0 / 30.0);
@@ -815,6 +891,58 @@ fn every_scene_stops_asking_for_frames() {
         drawing.is_empty(),
         "still asking for frames under Reduce Motion: {drawing:?}"
     );
+}
+
+#[test]
+fn every_scene_stops_asking_for_frames_part_0() {
+    check_scenes_stop_asking_for_frames(0, 4);
+}
+
+#[test]
+fn every_scene_stops_asking_for_frames_part_1() {
+    check_scenes_stop_asking_for_frames(1, 4);
+}
+
+#[test]
+fn every_scene_stops_asking_for_frames_part_2() {
+    check_scenes_stop_asking_for_frames(2, 4);
+}
+
+#[test]
+fn every_scene_stops_asking_for_frames_part_3() {
+    check_scenes_stop_asking_for_frames(3, 4);
+}
+
+#[test]
+fn chinese_output_controls_mount_only_for_chinese_and_persist_script_and_spacing() {
+    let mut english = runtime("mac-settings", true, GOLDEN_SIZE);
+    assert!(english.find("chinese-script").is_none());
+    assert!(english.find("cjk-spacing").is_none());
+    tap(&mut english, "nav-output");
+    assert!(english.find("cjk-spacing").is_none());
+
+    let mut zh = runtime("chinese-dictation", true, GOLDEN_SIZE);
+    assert!(zh.find("chinese-script").is_some());
+    assert!(zh.find("cjk-spacing").is_none());
+    assert_eq!(
+        a11y_value(&zh, "chinese-script-control-trigger").as_deref(),
+        Some("Simplified")
+    );
+    pick(&mut zh, "chinese-script", 1);
+    assert_eq!(
+        zh.state.settings.chinese_script,
+        crate::app_settings::ChineseScript::TraditionalTw
+    );
+    assert_eq!(
+        a11y_value(&zh, "chinese-script-control-trigger").as_deref(),
+        Some("Traditional (Taiwan)")
+    );
+    tap(&mut zh, "nav-output");
+    assert!(zh.find("cjk-spacing").is_some());
+    assert!(zh.state.settings.cjk_spacing);
+    tap(&mut zh, "cjk-spacing");
+    assert!(!zh.state.settings.cjk_spacing);
+    assert_eq!(saved(&zh), 2);
 }
 
 #[test]
@@ -845,7 +973,7 @@ fn the_modes_editor_lab_brings_modes_back_to_the_sidebar() {
     assert_eq!(rt.state.pane, Pane::Output);
     // Its card turns the editor on.
     tap(&mut rt, "nav-labs");
-    tap(&mut rt, "lab-modes-editor");
+    tap_lab(&mut rt, "lab-modes-editor");
     assert!(rt.state.settings.labs.modes_editor);
     // It joins the sidebar right after Output, and Command-3 opens it.
     tap(&mut rt, "nav-output");
@@ -912,6 +1040,74 @@ fn neutral_voice_shows_in_modes_only_with_its_lab_and_toggles_the_mode() {
     );
 }
 
+/// Labs › Paste short dictations fast's Modes row shows only with
+/// its lab and the mode's rewrite on, and sets the mode's cutoff (#3206).
+#[test]
+fn short_dictation_cutoff_shows_in_modes_only_with_its_lab() {
+    let mut rt = runtime("mac-labs", true, (980.0, 2000.0));
+    crate::labs::Feature::ModesEditor.set(&mut rt.state.settings, true);
+    rt.state
+        .settings
+        .dictation_processing
+        .default_mode
+        .post_processing
+        .enabled = true;
+    rt.invalidate();
+    settle(&mut rt);
+    tap(&mut rt, "nav-modes");
+    settle(&mut rt);
+    assert!(rt.find("skip-short-rewrites").is_none(), "off, no row");
+
+    crate::labs::Feature::SkipShortRewrites.set(&mut rt.state.settings, true);
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        rt.find("skip-short-rewrites").is_some(),
+        "on, the row shows"
+    );
+    tap(&mut rt, "skip-short-rewrites/cutoff/segment3");
+    let cutoff = |rt: &Runtime<Ui>| {
+        rt.state
+            .settings
+            .dictation_processing
+            .default_mode
+            .post_processing
+            .skip_under_words
+    };
+    assert_eq!(cutoff(&rt), 30);
+    tap(&mut rt, "skip-short-rewrites/cutoff/segment0");
+    assert_eq!(cutoff(&rt), 0, "Off always rewrites");
+}
+
+/// Labs › Rewrite as a prompt's Modes row shows only with its lab, toggles
+/// the selected mode, and turns that mode's Neutral voice off.
+#[cfg(target_os = "macos")]
+#[test]
+fn prompt_rewrite_shows_in_modes_only_with_its_lab_and_replaces_neutral_voice() {
+    let mut rt = runtime("mac-labs", true, (980.0, 2000.0));
+    crate::labs::Feature::ModesEditor.set(&mut rt.state.settings, true);
+    crate::labs::Feature::NeutralVoice.set(&mut rt.state.settings, true);
+    rt.invalidate();
+    settle(&mut rt);
+    tap(&mut rt, "nav-modes");
+    settle(&mut rt);
+    assert!(rt.find("prompt-rewrite").is_none(), "off, no row");
+
+    crate::labs::Feature::PromptRewrite.set(&mut rt.state.settings, true);
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("prompt-rewrite").is_some(), "on, the row shows");
+    tap(&mut rt, "neutral-voice");
+    tap(&mut rt, "prompt-rewrite");
+    let mode = &rt.state.settings.dictation_processing.default_mode;
+    assert!(mode.prompt_rewrite);
+    assert!(!mode.neutral_voice, "one on-device pass per mode");
+    tap(&mut rt, "neutral-voice");
+    let mode = &rt.state.settings.dictation_processing.default_mode;
+    assert!(mode.neutral_voice);
+    assert!(!mode.prompt_rewrite);
+}
+
 #[test]
 fn the_sidebar_switches_panes_and_keeps_settings() {
     let mut rt = runtime("portal", true, PANE_SIZE);
@@ -954,13 +1150,21 @@ fn switching_panes_is_instant() {
         .into_iter()
         .filter(|e| e.path.contains("/panel/"))
         .collect();
-    assert!(!panel.is_empty());
     assert!(
-        !panel.iter().any(|e| e.key.as_deref() == Some("lede")),
+        panel
+            .iter()
+            .any(|e| e.key.as_deref() == Some("output-content"))
+    );
+    assert!(
+        !panel.iter().any(|e| e.key.as_deref() == Some("labs-store")),
         "Labs left at once"
     );
-    // Output's spark turns on its own; it is not a pane transition.
-    for element in panel.iter().filter(|e| !spark(e)) {
+    // The examples animate independently. Rune's scrollbar also has its
+    // own visibility: even at rest its unpainted hit strips aren't opaque.
+    let content = panel
+        .iter()
+        .filter(|e| !spark(e) && !e.path.split('/').any(|part| part == "scroll-bar"));
+    for element in content {
         assert!(
             element.opacity >= 0.999 && !element.moving,
             "{} is still animating",
@@ -983,6 +1187,13 @@ fn element(rt: &Runtime<Ui>, key: &str) -> rune::ElementInfo {
         .into_iter()
         .find(|e| !e.exiting && (e.key.as_deref() == Some(key) || e.path.ends_with(&suffix)))
         .unwrap_or_else(|| panic!("no element {key}"))
+}
+
+fn listbox(rt: &Runtime<Ui>) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.role == "listbox")
+        .expect("no element listbox")
 }
 
 /// The sidebar's items, top to bottom, with their drawn rects.
@@ -1115,7 +1326,7 @@ fn a_settings_row_shows_no_hover_or_press_of_its_own() {
 #[test]
 fn hover_leaves_at_once() {
     let mut rt = runtime("mac-settings", true, PANE_SIZE);
-    for key in ["update-status", "dictation-hotkey", "microphone-control"] {
+    for key in ["update-check", "dictation-hotkey", "microphone-control"] {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key}"));
         rt.pointer_move(x, y);
         rt.frame(1.0 / 120.0);
@@ -1333,7 +1544,7 @@ fn unavailable_opencode_is_explained_beside_each_switch() {
 
 #[test]
 fn history_selects_deletes_and_clears_in_two_steps() {
-    let mut rt = runtime("history", true, PANE_SIZE);
+    let mut rt = runtime("history", true, TALL_SIZE);
     tap(&mut rt, "history-entry3");
     assert_eq!(rt.state.history.selected, Some(3));
     // Delete… only asks. Cancel keeps the entry.
@@ -1356,19 +1567,27 @@ fn history_selects_deletes_and_clears_in_two_steps() {
     tap(&mut rt, "history-confirm-delete");
     assert!(rt.state.history.delete_armed.is_none());
     assert!(rt.state.history.entries.iter().all(|entry| entry.id != 3));
-    // Clear all history… sits at the bottom of the retention menu and only
-    // asks; Cancel keeps everything, and only the confirmation clears.
-    tap(&mut rt, "history-retention-field-trigger");
-    let clear = menu_item(&rt, "history-retention", "Clear all history…");
-    tap(&mut rt, &clear);
+    // Clear all history is General › History's, and its button only asks;
+    // Cancel keeps everything, and only the confirmation clears.
+    tap(&mut rt, "nav-general");
+    tap(&mut rt, "history-clear");
     assert!(rt.state.history.clear_armed);
     assert_eq!(rt.state.history.entries.len(), 2);
-    assert!(rt.find("history-retention-field-trigger").is_none());
+    assert!(rt.find("history-clear").is_none());
     tap(&mut rt, "history-cancel-clear");
     assert!(!rt.state.history.clear_armed);
     assert_eq!(rt.state.history.entries.len(), 2);
-    tap(&mut rt, "history-retention-field-trigger");
-    tap(&mut rt, &clear);
+    tap(&mut rt, "history-clear");
+    assert!(focused(&rt).ends_with("history-cancel-clear"));
+    key(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.history.clear_armed);
+    assert!(focused(&rt).ends_with("history-clear"));
+    // Leaving General answers it too.
+    tap(&mut rt, "history-clear");
+    tap(&mut rt, "nav-output");
+    tap(&mut rt, "nav-general");
+    assert!(!rt.state.history.clear_armed);
+    tap(&mut rt, "history-clear");
     tap(&mut rt, "history-confirm-clear");
     assert!(rt.state.history.entries.is_empty());
 }
@@ -1395,19 +1614,17 @@ fn history_clear_removes_a_usage_rollup_with_no_entries() {
     )
     .unwrap();
     let check = history.clone();
-    let mut rt = runtime("history-empty", true, PANE_SIZE);
+    let mut rt = runtime("history-empty", true, TALL_SIZE);
     rt.state.history = history::HistoryPane::shared(Some(history));
     rt.state
         .history
         .reload(rt.state.settings.labs.history_stats);
-    rt.state.pane = Pane::History;
+    rt.state.pane = Pane::General;
     rt.invalidate();
     settle(&mut rt);
     assert!(check.has_usage(), "the rollup exists with no entries");
 
-    tap(&mut rt, "history-retention-field-trigger");
-    let clear = menu_item(&rt, "history-retention", "Clear all history…");
-    tap(&mut rt, &clear);
+    tap(&mut rt, "history-clear");
     assert!(rt.state.history.clear_armed);
     tap(&mut rt, "history-confirm-clear");
     assert!(!check.has_usage(), "Clear all deleted the rollup");
@@ -1464,15 +1681,7 @@ fn history_delete_confirmation_stops_when_the_pane_moves_on() {
             .iter()
             .any(|entry| entry.id == first)
     );
-    // Clear all history… answers it, then asks for its own confirmation.
     tap(&mut rt, &format!("history-entry{first}"));
-    tap(&mut rt, "history-delete");
-    tap(&mut rt, "history-retention-field-trigger");
-    let clear = menu_item(&rt, "history-retention", "Clear all history…");
-    tap(&mut rt, &clear);
-    assert!(rt.state.history.delete_armed.is_none());
-    assert!(rt.find("history-confirm-delete").is_none());
-    tap(&mut rt, "history-cancel-clear");
     // Leaving History answers it too.
     tap(&mut rt, "history-delete");
     tap(&mut rt, "nav-output");
@@ -1506,7 +1715,7 @@ fn history_stats_button_opens_and_closes_the_dialog() {
     );
 
     tap(&mut rt, "history-stats-open");
-    assert!(rt.state.history.stats_open);
+    assert!(rt.state.is_modal(Modal::HistoryStats));
     assert!(rt.find("history-stats-dialog").is_some());
     assert!(texts(&rt).iter().any(|text| text == "Dictation stats"));
     // Headline tiles, the daily chart, the app bars, Output's share, and
@@ -1543,7 +1752,7 @@ fn history_stats_button_opens_and_closes_the_dialog() {
     );
     assert!(rt.find("history-stats-typing").is_some());
     tap(&mut rt, "history-stats-close");
-    assert!(!rt.state.history.stats_open);
+    assert!(!rt.state.is_modal(Modal::HistoryStats));
     assert!(rt.find("history-stats-dialog").is_none());
 
     tap(&mut rt, "history-stats-open");
@@ -1556,7 +1765,7 @@ fn history_stats_button_opens_and_closes_the_dialog() {
             ..Mods::default()
         },
     );
-    assert!(rt.state.history.stats_open);
+    assert!(rt.state.is_modal(Modal::HistoryStats));
     assert_eq!(
         rt.state.pane, pane,
         "Command-1 waits while the stats dialog is open"
@@ -1564,22 +1773,34 @@ fn history_stats_button_opens_and_closes_the_dialog() {
     rt.update(on_close);
     settle(&mut rt);
     assert!(
-        !rt.state.history.stats_open,
+        !rt.state.is_modal(Modal::HistoryStats),
         "closing the window closes the dialog"
     );
+
+    tap(&mut rt, "history-stats-open");
+    vocabulary::open(&mut rt.state);
+    assert!(
+        rt.state.is_modal(Modal::Vocabulary) && !rt.state.is_modal(Modal::HistoryStats),
+        "opening another modal replaces the stats dialog"
+    );
+    vocabulary::close(&mut rt.state);
+    settle(&mut rt);
 
     tap(&mut rt, "history-stats-open");
     rt.update(|ui, tx| show(ui, Destination::History, tx));
     settle(&mut rt);
     assert!(
-        !rt.state.history.stats_open,
+        !rt.state.is_modal(Modal::HistoryStats),
         "showing History again closes the dialog"
     );
 
     tap(&mut rt, "history-stats-open");
     key(&mut rt, Key::Escape, Mods::default());
     settle(&mut rt);
-    assert!(!rt.state.history.stats_open, "Escape closes the dialog");
+    assert!(
+        !rt.state.is_modal(Modal::HistoryStats),
+        "Escape closes the dialog"
+    );
     assert!(
         focused(&rt).ends_with("history-stats-open"),
         "focus returns to Stats: {}",
@@ -1592,7 +1813,7 @@ fn history_stats_button_opens_and_closes_the_dialog() {
     rt.invalidate();
     settle(&mut rt);
     assert!(
-        !rt.state.history.stats_open,
+        !rt.state.is_modal(Modal::HistoryStats),
         "emptying the stats closes the dialog"
     );
     assert!(rt.find("history-stats-open").is_none());
@@ -1606,7 +1827,7 @@ fn history_stats_button_opens_and_closes_the_dialog() {
     rt.invalidate();
     settle(&mut rt);
     assert!(
-        !rt.state.history.stats_open,
+        !rt.state.is_modal(Modal::HistoryStats),
         "turning the lab off closes the dialog"
     );
     assert!(rt.find("history-stats-open").is_none());
@@ -1624,7 +1845,7 @@ fn history_stats_dialog_hides_sections_with_nothing_to_show() {
     });
     rt.state.settings.labs.history_stats = true;
     crate::labs::apply(&rt.state.settings.labs);
-    rt.state.history.stats_open = true;
+    rt.state.open_modal(Modal::HistoryStats);
     rt.invalidate();
     settle(&mut rt);
     assert!(rt.find("history-stats-dialog").is_some());
@@ -1638,6 +1859,161 @@ fn history_stats_dialog_hides_sections_with_nothing_to_show() {
     }
     // With no Output changes at all, its meter still reads zero.
     assert!(rt.find("history-stats-changed").is_some());
+}
+
+/// Labs › Stats on History needs both labs and something to summarize.
+#[test]
+fn history_stats_strip_needs_both_labs_and_stats() {
+    let mut rt = runtime("history", true, PANE_SIZE);
+    rt.state.history.stats = Some(history::HistoryPane::fixture_stats());
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("history-stats-strip").is_none(), "off by default");
+
+    rt.state.settings.labs.history_stats = true;
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        rt.find("history-stats-strip").is_none(),
+        "Dictation stats alone shows no strip"
+    );
+
+    rt.state.settings.labs.history_stats = false;
+    rt.state.settings.labs.history_stats_strip = true;
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        rt.find("history-stats-strip").is_none(),
+        "the strip's own switch alone shows nothing"
+    );
+
+    rt.state.settings.labs.history_stats = true;
+    rt.state.history.stats = None;
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        rt.find("history-stats-strip").is_none(),
+        "with no stats there is nothing to show"
+    );
+
+    rt.state.history.stats = Some(history::HistoryPane::fixture_stats());
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        rt.find("history-stats-strip").is_some(),
+        "both labs on and stats present, the strip shows"
+    );
+}
+
+/// The strip and the dialog's tiles draw the same six numbers from one
+/// function, so they can't drift.
+#[test]
+fn history_stats_strip_shows_the_dialogs_six_headline_numbers() {
+    let mut rt = runtime("history", true, PANE_SIZE);
+    rt.state.history.stats = Some(history::HistoryPane::fixture_stats());
+    rt.state.settings.labs.history_stats = true;
+    rt.state.settings.labs.history_stats_strip = true;
+    rt.invalidate();
+    settle(&mut rt);
+    let strip = texts_under(&rt, "history-stats-strip/");
+    assert_eq!(strip.len(), 12, "six values and six labels: {strip:?}");
+    for value in ["1,284", "128,402", "123"] {
+        assert!(
+            strip.iter().any(|text| text == value),
+            "{value} shows: {strip:?}"
+        );
+    }
+
+    tap(&mut rt, "history-stats-open");
+    let tiles = texts_under(&rt, "tiles/");
+    assert_eq!(
+        strip, tiles,
+        "the strip and the dialog show the same six values and labels"
+    );
+}
+
+/// The strip fits the smallest window in a long-language column: its cells
+/// share the row and truncate instead of running past the pane.
+#[test]
+fn history_stats_strip_fits_the_smallest_window_in_russian() {
+    let mut rt = runtime("history-stats-strip", true, (860.0, 560.0));
+    crate::desktop::i18n::apply(Some("ru"));
+    rt.invalidate();
+    settle(&mut rt);
+    let (strip, _) = rt.presented("history-stats-strip").expect("the strip");
+    for key in [
+        "dictations",
+        "words",
+        "time-saved",
+        "wpm",
+        "streak",
+        "busiest-hour",
+    ] {
+        let (cell, _) = rt
+            .presented(&format!("strip-{key}"))
+            .unwrap_or_else(|| panic!("strip-{key} draws"));
+        assert!(
+            cell[0] >= strip[0] && cell[0] + cell[2] <= strip[0] + strip[2],
+            "strip-{key} stays inside the strip: {cell:?} in {strip:?}"
+        );
+    }
+}
+
+/// The agent card's request field fits beside its actions in the smallest
+/// window: a long translation wraps inside the card instead of running
+/// under Open file and Copy agent prompt.
+#[test]
+fn output_agent_card_keeps_a_long_request_beside_its_actions() {
+    let mut rt = runtime("output", true, MIN_WINDOW_SIZE);
+    // The examples cycle in a shuffled order; pin the default order so the
+    // first example shows.
+    rt.state.output.order = Default::default();
+    crate::desktop::i18n::apply(Some("hu"));
+    rt.invalidate();
+    settle(&mut rt);
+    let (actions, _) = rt.presented("actions").expect("the agent card's actions");
+    for key in ["example-title", "example-request"] {
+        let (rect, _) = rt.presented(key).unwrap_or_else(|| panic!("{key} draws"));
+        assert!(
+            rect[0] + rect[2] <= actions[0],
+            "{key} ends before the actions: {rect:?} before {actions:?}"
+        );
+    }
+    crate::desktop::i18n::apply(None);
+}
+
+/// The full Stats button and dialog stay exactly as they were with the strip
+/// on, and the strip stays behind them.
+#[test]
+fn history_stats_button_and_dialog_still_work_with_the_strip_on() {
+    let mut rt = runtime("history", true, PANE_SIZE);
+    rt.state.history.stats = Some(history::HistoryPane::fixture_stats());
+    rt.state.settings.labs.history_stats = true;
+    rt.state.settings.labs.history_stats_strip = true;
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("history-stats-strip").is_some());
+    assert!(rt.find("history-stats-open").is_some(), "Stats still shows");
+
+    tap(&mut rt, "history-stats-open");
+    assert!(rt.state.is_modal(Modal::HistoryStats));
+    assert!(rt.find("history-stats-dialog").is_some());
+    for key in [
+        "tile-dictations",
+        "tile-words",
+        "tile-time-saved",
+        "tile-wpm",
+        "tile-streak",
+        "tile-busiest-hour",
+    ] {
+        assert!(rt.find(key).is_some(), "{key} shows");
+    }
+    tap(&mut rt, "history-stats-close");
+    assert!(!rt.state.is_modal(Modal::HistoryStats));
+    assert!(
+        rt.find("history-stats-strip").is_some(),
+        "the strip stays above the list"
+    );
 }
 
 /// The dialog's worst case in the window's least size: it stays inside the
@@ -2024,25 +2400,24 @@ fn history_command_click_deselects_the_only_selected_row() {
 }
 
 #[test]
-fn history_menu_sets_retention_and_keep_recordings() {
-    let mut rt = runtime("history-menu", true, PANE_SIZE);
-    let shown = texts(&rt);
-    assert!(shown.iter().any(|text| text == "Kept 7 days"));
-    let day = menu_item(&rt, "history-retention", "24 hours");
-    tap(&mut rt, &day);
-    assert_eq!(
-        rt.state.settings.history_retention,
-        crate::history::HistoryRetention::Day
-    );
-    assert!(texts(&rt).iter().any(|text| text == "Kept 24 hours"));
-    tap(&mut rt, "history-retention-field-trigger");
-    let audio = menu_item(&rt, "history-retention", "Keep audio too");
-    tap(&mut rt, &audio);
+fn general_sets_history_retention_and_keep_recordings() {
+    use crate::history::HistoryRetention;
+    let mut rt = runtime("history", true, TALL_SIZE);
+    tap(&mut rt, "history-settings");
+    assert_eq!(rt.state.pane, Pane::General);
+    assert!(focused(&rt).contains("history-retention-row"));
+    let index = |retention: HistoryRetention| {
+        HistoryRetention::ALL
+            .iter()
+            .position(|choice| *choice == retention)
+            .unwrap()
+    };
+    pick(&mut rt, "history-retention", index(HistoryRetention::Day));
+    assert_eq!(rt.state.settings.history_retention, HistoryRetention::Day);
+    tap(&mut rt, "history-keep-audio");
     assert!(rt.state.settings.labs.keep_recordings);
-    tap(&mut rt, "history-retention-field-trigger");
-    let off = menu_item(&rt, "history-retention", "Off");
-    tap(&mut rt, &off);
-    assert!(texts(&rt).iter().any(|text| text == "History off"));
+    pick(&mut rt, "history-retention", index(HistoryRetention::Off));
+    assert!(rt.state.settings.history_retention.is_off());
 }
 
 /// The key of `menu`'s item labelled `label`.
@@ -2143,6 +2518,77 @@ fn a_rows_copy_leaves_the_selection() {
     assert_eq!(rt.state.history.selected, Some(2));
 }
 
+/// A long row title trims before the time's place, which the hover actions
+/// take, so the icons never paint over the words.
+#[test]
+fn a_long_row_title_ends_before_the_hover_actions() {
+    let rt = runtime("captures", true, PANE_SIZE);
+    let part = |key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.path.contains("capture4/") && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("capture4 has no {key}"))
+            .rect
+    };
+    let title = part("title");
+    let actions = part("hover");
+    assert!(
+        title[0] + title[2] <= actions[0],
+        "the title ends at {} but its hover actions start at {}",
+        title[0] + title[2],
+        actions[0]
+    );
+}
+
+/// A hovered row's Copy, pressed a point inside its right edge, copies
+/// rather than scrolling when the list overflows under the scroll bar. The
+/// row fill still reaches the search field's edge, so selection stays flush.
+#[test]
+fn a_rows_copy_clears_the_scroll_bar() {
+    let mut rt = runtime("history", true, PANE_SIZE);
+    let seeds = rt.state.history.entries.clone();
+    for (index, seed) in seeds.iter().cycle().take(40).enumerate() {
+        let mut entry = seed.clone();
+        entry.id = 1_000 + index as u64;
+        rt.state.history.entries.push(entry);
+    }
+    rt.invalidate();
+    settle(&mut rt);
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("scroll-bar") && e.path.contains("history-scroll"))
+        .expect("an overflowing list shows its scroll bar");
+
+    let row = element(&rt, "history-entry1").rect;
+    rt.pointer_move(row[0] + row[2] / 2.0, row[1] + row[3] / 2.0);
+    settle(&mut rt);
+    let copy = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.path.contains("history-entry1/") && e.key.as_deref() == Some("row-copy"))
+        .expect("the row's Copy")
+        .rect;
+    let (x, y) = (copy[0] + copy[2] - 1.0, copy[1] + copy[3] / 2.0);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.history.copied,
+        Some(1),
+        "a press on the Copy's right edge copies"
+    );
+
+    let search = element(&rt, "history-search").rect;
+    let row = element(&rt, "history-entry2").rect;
+    assert!(
+        (row[0] + row[2] - (search[0] + search[2])).abs() < 0.5,
+        "the selected row ends at {} but the search field at {}",
+        row[0] + row[2],
+        search[0] + search[2]
+    );
+}
+
 #[test]
 fn history_copy_writes_the_clipboard() {
     let mut rt = runtime("history", true, PANE_SIZE);
@@ -2187,17 +2633,17 @@ fn history_search_without_matches_says_so() {
         .reload(rt.state.settings.labs.history_stats);
     rt.invalidate();
     settle(&mut rt);
-    assert!(texts(&rt).iter().all(|text| text != "No dictations match."));
+    assert!(texts(&rt).iter().all(|text| text != "No dictations match"));
     tap(&mut rt, "history-search");
     rt.paste("zebra");
     settle(&mut rt);
     assert!(rt.state.history.entries.is_empty());
     let texts = texts(&rt);
-    assert!(texts.iter().any(|text| text == "No dictations match."));
+    assert!(texts.iter().any(|text| text == "No dictations match"));
     assert!(
         texts
             .iter()
-            .all(|text| text != "No dictations retained yet.")
+            .all(|text| text != "No dictations retained yet")
     );
     let _ = std::fs::remove_dir_all(&directory);
 }
@@ -2733,7 +3179,46 @@ fn the_transcription_picker_asks_the_service_for_a_model() {
         "Whisper keeps the saved English"
     );
     tap(&mut rt, "close-picker");
-    assert!(!rt.state.picker.open);
+    assert!(!rt.state.is_modal(Modal::Picker));
+}
+
+#[test]
+fn choosing_the_selected_installed_but_unchecked_model_checks_it() {
+    use crate::transcription::models::{self, ModelRuntime};
+
+    let directory =
+        std::env::temp_dir().join(format!("hex-picker-unchecked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    models::set_test_models_dir(Some(directory.clone()));
+    let model = models::definition(TranscriptionModelId::ParakeetUnifiedEnglish);
+    let ModelRuntime::Gguf(artifact) = &model.runtime else {
+        unreachable!("Parakeet Unified English is a GGUF model")
+    };
+    std::fs::File::create(directory.join(artifact.local_name()))
+        .unwrap()
+        .set_len(artifact.bytes)
+        .unwrap();
+
+    let mut rt = runtime("picker", true, PANE_SIZE);
+    rt.state.settings.transcription = TranscriptionSelection {
+        model: model.id,
+        language: "en".into(),
+    };
+    // Readiness here comes from the filesystem: the file is installed but
+    // has no verification receipt yet.
+    rt.state.picker.installed = None;
+    picker::choose(&mut rt.state, &model);
+    assert_eq!(
+        sent(&rt),
+        [Request::ChooseModel {
+            model: model.id,
+            language: "en".into(),
+        }]
+    );
+
+    models::set_test_models_dir(None);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// Scrolls the full model list until `key` is inside it, then presses it.
@@ -2798,19 +3283,100 @@ fn a_model_without_the_saved_language_falls_back_to_its_own_visibly() {
         ),
         "{shown:?}"
     );
-    assert!(rt.find("transcription-language-control-item0").is_none());
-    tap(&mut rt, "transcription-language-control");
-    assert_eq!(rt.state.open, None, "a single language opens no menu");
+    tap(&mut rt, "transcription-language-control-trigger");
+    assert_eq!(
+        rt.state.open,
+        Some(Menu::Pick("transcription-language")),
+        "a single-language model still offers every language"
+    );
 }
 
 #[test]
-fn single_language_models_hide_the_language_row_without_a_fallback() {
-    let single = runtime("mac-settings", true, PANE_SIZE);
-    assert!(single.find("transcription-language").is_none());
-    let multi = runtime("language-menu", true, PANE_SIZE);
-    assert!(multi.find("transcription-language").is_some());
-    let fallback = runtime("language-fallback", true, PANE_SIZE);
-    assert!(fallback.find("transcription-language").is_some());
+fn language_always_sits_above_speech_model_and_switches_or_opens_the_picker() {
+    let mut rt = runtime("mac-settings", true, GOLDEN_SIZE);
+    let lang_rect = element(&rt, "transcription-language").rect;
+    let model_rect = element(&rt, "transcription").rect;
+    assert!(
+        lang_rect[1] < model_rect[1],
+        "Language {lang_rect:?} sits above Speech model {model_rect:?}"
+    );
+    let mandarin = picker::language_choices(&rt.state)
+        .iter()
+        .position(|code| *code == "zh")
+        .unwrap();
+
+    // No Mandarin model installed: picking Mandarin opens the Mandarin picker
+    // with Qwen3-ASR 0.6B and Qwen3-ASR 1.7B ready to download.
+    pick(&mut rt, "transcription-language", mandarin);
+    assert!(rt.state.is_modal(Modal::Picker));
+    assert_eq!(
+        a11y_value(&rt, "picker-language-trigger").as_deref(),
+        Some("Mandarin Chinese")
+    );
+    let shown = texts(&rt);
+    for expected in ["Qwen3-ASR 0.6B", "Qwen3-ASR 1.7B"] {
+        assert!(
+            shown.iter().any(|text| text == expected),
+            "missing {expected} in {shown:?}"
+        );
+    }
+    tap(&mut rt, "model0/action/cell/slot/choose-model");
+    assert_eq!(
+        sent(&rt),
+        [Request::ChooseModel {
+            model: TranscriptionModelId::Qwen3Asr06B,
+            language: "zh".into(),
+        }]
+    );
+
+    // An installed model speaks Mandarin: picking Mandarin switches at once.
+    let mut installed = runtime("mac-settings", true, GOLDEN_SIZE);
+    installed.state.picker.installed = Some(vec![
+        TranscriptionModelId::ParakeetUnifiedEnglish,
+        TranscriptionModelId::Qwen3Asr06B,
+    ]);
+    installed.invalidate();
+    settle(&mut installed);
+    pick(&mut installed, "transcription-language", mandarin);
+    assert!(!installed.state.is_modal(Modal::Picker));
+    assert_eq!(
+        sent(&installed),
+        [Request::ChooseModel {
+            model: TranscriptionModelId::Qwen3Asr06B,
+            language: "zh".into(),
+        }]
+    );
+}
+
+#[test]
+fn the_picker_header_switches_languages_in_place() {
+    let mut rt = runtime("picker", true, PANE_SIZE);
+    assert_eq!(
+        a11y_value(&rt, "picker-language-trigger").as_deref(),
+        Some("English")
+    );
+    tap(&mut rt, "picker-language-trigger");
+    assert_eq!(rt.state.open, Some(Menu::Pick("picker-language")));
+    key(&mut rt, Key::Escape, Mods::default());
+    assert_eq!(rt.state.open, None);
+    assert!(
+        rt.state.is_modal(Modal::Picker),
+        "Escape closes the menu first"
+    );
+
+    let mandarin = picker::language_choices(&rt.state)
+        .iter()
+        .position(|code| *code == "zh")
+        .unwrap();
+    tap(&mut rt, "picker-language-trigger");
+    tap_option(&mut rt, mandarin);
+    assert_eq!(
+        a11y_value(&rt, "picker-language-trigger").as_deref(),
+        Some("Mandarin Chinese")
+    );
+    let shown = texts(&rt);
+    assert!(shown.iter().any(|text| text == "Qwen3-ASR 0.6B"));
+    assert!(shown.iter().any(|text| text == "Qwen3-ASR 1.7B"));
 }
 
 #[test]
@@ -2881,7 +3447,7 @@ fn the_language_menu_opens_on_its_chosen_language() {
     .position(|code| *code == "fr")
     .unwrap();
     let row = element(&rt, &format!("option{french}")).rect;
-    let list = element(&rt, "listbox").rect;
+    let list = listbox(&rt).rect;
     assert!(
         row[1] >= list[1] - 0.5 && row[1] + row[3] <= list[1] + list[3] + 0.5,
         "row {row:?} outside list {list:?}"
@@ -2893,29 +3459,22 @@ fn the_language_menu_opens_on_its_chosen_language() {
     );
 }
 
-/// A mode's language menu is the same long list in the kit's `Menu`, so its
-/// press reveals the chosen row too.
+/// Labs › Vocabulary files adds Import and Export to the sheet, and only
+/// then: off, the sheet is exactly as before.
 #[test]
-fn a_modes_language_menu_opens_on_its_chosen_language() {
-    let mut rt = runtime("modes-speech", true, PANE_SIZE);
-    tap(&mut rt, "mode-speech-language-0-trigger");
-    assert_eq!(
-        rt.state.open,
-        Some(Menu::ModeSpeechLanguage(modes::Selection::Custom(0)))
-    );
-    let spanish = crate::transcription::models::menu_order(
-        &crate::transcription::models::definition(TranscriptionModelId::ParakeetV3)
-            .language_choices(),
-    )
-    .iter()
-    .position(|code| *code == "es")
-    .unwrap();
-    let row = element(&rt, &format!("mode-speech-language-0-item{spanish}")).rect;
-    let menu = element(&rt, "mode-speech-language-0-menu").rect;
-    assert!(
-        row[1] >= menu[1] - 0.5 && row[1] + row[3] <= menu[1] + menu[3] + 0.5,
-        "row {row:?} outside menu {menu:?}"
-    );
+fn the_vocabulary_sheet_offers_files_only_with_its_lab_on() {
+    let mut rt = runtime("mac-settings-vocabulary", true, GOLDEN_SIZE);
+    settle(&mut rt);
+    assert!(rt.find("add-term").is_some());
+    assert!(rt.find("import-vocabulary").is_none());
+    assert!(rt.find("export-vocabulary").is_none());
+    rt.state.settings.labs.vocabulary_files = true;
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("import-vocabulary").is_some());
+    assert!(rt.find("export-vocabulary").is_some());
+    assert!(rt.find("add-term").is_some());
+    assert!(rt.find("close-vocabulary").is_some());
 }
 
 /// General's Vocabulary row opens the sheet, and Escape closes it.
@@ -2924,12 +3483,12 @@ fn the_vocabulary_row_opens_its_sheet() {
     let mut rt = runtime("portal", true, GOLDEN_SIZE);
     tap(&mut rt, "vocabulary-control");
     settle(&mut rt);
-    assert!(rt.state.vocabulary.open);
+    assert!(rt.state.is_modal(Modal::Vocabulary));
     assert!(rt.find("add-term").is_some());
     assert!(rt.find("vocabulary-boost").is_none());
     key(&mut rt, Key::Escape, Mods::default());
     settle(&mut rt);
-    assert!(!rt.state.vocabulary.open);
+    assert!(!rt.state.is_modal(Modal::Vocabulary));
 }
 
 /// A settle frame plus an outside press closes the sheet with its exit: the runtime lands the
@@ -2972,7 +3531,7 @@ fn add_term_scrolls_the_new_row_into_view() {
         })
         .collect();
     rt.state.vocabulary = super::vocabulary::VocabularyEditor::new(&rt.state.settings.vocabulary);
-    rt.state.vocabulary.open = true;
+    rt.state.modal = Some(Modal::Vocabulary);
     rt.invalidate();
     settle(&mut rt);
     tap(&mut rt, "add-term");
@@ -3000,6 +3559,7 @@ fn the_wheel_scrolls_a_long_term_list() {
     rt.state.vocabulary = super::vocabulary::VocabularyEditor::new(&rt.state.settings.vocabulary);
     rt.invalidate();
     settle(&mut rt);
+    scroll_into_view(&mut rt, "vocabulary-control", "general-scroll");
     tap(&mut rt, "vocabulary-control");
     settle(&mut rt);
     let first = |rt: &Runtime<Ui>| element(rt, "term0").rect[1];
@@ -3069,7 +3629,7 @@ fn wheel_down(rt: &mut Runtime<Ui>, x: f32, y: f32, precise: bool) {
 /// row and in its sheet; Parakeet-based and prompt-reading models show none.
 #[test]
 fn the_vocabulary_row_says_when_the_model_ignores_the_list() {
-    let note = "Cohere Transcribe doesn't use these terms; rewriting and search still do";
+    let note = "Cohere Transcribe doesn't use these terms. Rewriting and search still do.";
     let shows_note = |rt: &Runtime<Ui>| texts(rt).iter().any(|text| text == note);
     let sheet_note = |rt: &Runtime<Ui>| {
         rt.elements()
@@ -3083,13 +3643,14 @@ fn the_vocabulary_row_says_when_the_model_ignores_the_list() {
     settle(&mut rt);
     assert!(shows_note(&rt), "{:?}", texts(&rt));
     tap(&mut rt, "vocabulary-control");
-    assert!(rt.state.vocabulary.open);
+    assert!(rt.state.is_modal(Modal::Vocabulary));
     assert!(sheet_note(&rt));
     key(&mut rt, Key::Escape, Mods::default());
     settle(&mut rt);
     for model in [
         TranscriptionModelId::UnderdogBark3Pro,
         TranscriptionModelId::WhisperLargeV3Turbo,
+        TranscriptionModelId::Qwen3Asr17B,
         TranscriptionModelId::QwenCleoAsr17B,
     ] {
         rt.state.settings.transcription.model = model;
@@ -3103,56 +3664,42 @@ fn the_vocabulary_row_says_when_the_model_ignores_the_list() {
     }
 
     let rt = runtime("vocabulary-unused", true, PANE_SIZE);
-    assert!(rt.state.vocabulary.open);
+    assert!(rt.state.is_modal(Modal::Vocabulary));
     assert!(sheet_note(&rt));
 }
 
 /// The Sounds row opens the sheet. A set's play button plays its dictation
-/// without choosing it, and pressing it again stops it; a chip plays one
-/// sound; picking a set saves it and plays it; Escape closes the sheet.
+/// without choosing it, and pressing it again stops it; picking a set saves
+/// it and plays it; Escape closes the sheet.
 #[test]
 fn the_sound_sets_sheet_plays_and_chooses_sets() {
-    use crate::feedback::{Audition, Cue, SoundSet};
+    use crate::feedback::SoundSet;
     let mut rt = runtime("portal", true, GOLDEN_SIZE);
     rt.state.settings.sound_effects = false;
     rt.state.settings.sound_effect_volume = 0.23;
     assert_eq!(rt.state.settings.sound_theme, SoundSet::Classic);
     open_advanced(&mut rt, Pane::General);
+    assert!(texts(&rt).iter().any(|text| text == "Off"));
     tap(&mut rt, "sound-set-control");
-    assert!(rt.state.sound_sets.open);
+    assert!(rt.state.is_modal(Modal::SoundSets));
     let playing = |rt: &Runtime<Ui>| rt.state.sound_sets.playing();
 
-    tap(&mut rt, "set-click/top/play");
-    assert_eq!(playing(&rt), Some((SoundSet::Click, Audition::Dictation)));
+    tap(&mut rt, "set-click/lines/top/play");
+    assert_eq!(playing(&rt), Some(SoundSet::Click));
     assert_eq!(rt.state.settings.sound_theme, SoundSet::Classic);
-    tap(&mut rt, "set-click/top/play");
+    tap(&mut rt, "set-click/lines/top/play");
     assert_eq!(playing(&rt), None);
-
-    // A single sound plays for under a second, so look before settling.
-    let (x, y) = rt.find("stage/cues/Stop").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(
-        playing(&rt),
-        Some((SoundSet::Classic, Audition::Cue(Cue::Stop)))
-    );
 
     tap(&mut rt, "set-wood");
     assert_eq!(rt.state.settings.sound_theme, SoundSet::Wood);
-    assert_eq!(playing(&rt), Some((SoundSet::Wood, Audition::Dictation)));
-    // The stage holds the HUD's window as the start sound plays.
-    for _ in 0..6 {
-        rt.frame(1.0 / 60.0);
-    }
-    let (window, _) = rt.presented("sound-sets-hud").expect("the HUD's window");
-    assert!(window[2] > 0.0 && window[3] > 0.0);
+    assert_eq!(playing(&rt), Some(SoundSet::Wood));
+    assert!(rt.find("set-wood/check/mark").is_some());
+    assert!(rt.find("set-classic/check/mark").is_none());
 
     key(&mut rt, Key::Escape, Mods::default());
     settle(&mut rt);
-    assert!(!rt.state.sound_sets.open);
+    assert!(!rt.state.is_modal(Modal::SoundSets));
     assert_eq!(playing(&rt), None);
-    assert!(texts(&rt).iter().any(|text| text == "Wood"));
     assert!(!rt.state.settings.sound_effects);
     assert_eq!(rt.state.settings.sound_effect_volume, 0.23);
 }
@@ -3160,7 +3707,10 @@ fn the_sound_sets_sheet_plays_and_chooses_sets() {
 #[test]
 fn a_download_in_progress_can_be_cancelled() {
     let mut rt = runtime("picker-downloading", true, PANE_SIZE);
-    tap(&mut rt, "model1/action/cell/slot/preparing/cancel-model");
+    // The comparison columns follow the language's recommendations, so find
+    // the downloading model's cancel control rather than a fixed column.
+    let cancel = element(&rt, "preparing/cancel-model").path;
+    tap(&mut rt, &cancel);
     assert!(matches!(sent(&rt), [Request::CancelModel]));
 }
 
@@ -3254,7 +3804,7 @@ fn the_picker_keeps_focus_inside_and_escape_returns_it() {
     tab_to(&mut rt, "transcription-control");
     key(&mut rt, Key::Text(" ".into()), Mods::default());
     settle(&mut rt);
-    assert!(rt.state.picker.open);
+    assert!(rt.state.is_modal(Modal::Picker));
     for _ in 0..12 {
         key(&mut rt, Key::Tab, Mods::default());
         assert!(
@@ -3265,7 +3815,7 @@ fn the_picker_keeps_focus_inside_and_escape_returns_it() {
     }
     key(&mut rt, Key::Escape, Mods::default());
     settle(&mut rt);
-    assert!(!rt.state.picker.open);
+    assert!(!rt.state.is_modal(Modal::Picker));
     assert!(focused(&rt).ends_with("transcription-control"));
 }
 
@@ -3292,7 +3842,7 @@ fn settings_opens_the_picker_and_names_the_model_and_language_apart() {
         "{shown:?}"
     );
     tap(&mut rt, "transcription-control");
-    assert!(rt.state.picker.open);
+    assert!(rt.state.is_modal(Modal::Picker));
 }
 
 #[test]
@@ -3369,6 +3919,276 @@ fn a_found_model_moves_on_without_a_download_and_back_returns_to_it() {
     // Back returns to the list to change the pick.
     tap(&mut rt, "back");
     assert!(rt.find("model-list").is_some());
+}
+
+/// A model this build doesn't have: an import that isn't here, which
+/// `available()` refuses the way it refuses Parakeet Ultra with its Labs
+/// switch off.
+fn unavailable_model() -> TranscriptionModelId {
+    use crate::transcription::models::CustomModelId;
+    TranscriptionModelId::Custom(
+        CustomModelId::parse("custom-0123456789abcdef").expect("a custom id"),
+    )
+}
+
+/// A model file the service is preparing: a fresh import.
+fn imported_model() -> TranscriptionModelId {
+    use crate::transcription::models::CustomModelId;
+    TranscriptionModelId::Custom(
+        CustomModelId::parse("custom-fedcba9876543210").expect("a custom id"),
+    )
+}
+
+/// A pick onboarding refuses: the saved selection can't run, so the tour
+/// marks it failed and the page names it.
+fn refused_pick(rt: &mut Runtime<Ui>) {
+    rt.update(|ui, _| {
+        let selection = TranscriptionSelection {
+            model: unavailable_model(),
+            language: "en".into(),
+        };
+        ui.settings.transcription = selection.clone();
+        ui.found.choice = Some(selection);
+    });
+    rt.update(|ui, _| {
+        onboarding::input(
+            ui,
+            crate::desktop::onboarding::Input::Grant(crate::desktop::onboarding::SetupItem::Model),
+        )
+    });
+    settle(rt);
+}
+
+/// A found file this build can't run is dropped from the scan's answer: it
+/// never fills the model step, and never holds the recommended download.
+#[test]
+fn a_found_model_this_build_cannot_run_is_not_offered() {
+    let unavailable = || {
+        let mut found = super::found::fixture_catalog(TranscriptionModelId::ParakeetV3);
+        found.catalog = Some(unavailable_model());
+        found
+    };
+    let open = |models: Vec<crate::transcription::found_models::Found>| {
+        let mut ui = portal_fixture();
+        ui.found.models = models;
+        onboarding::fixture(&mut ui, crate::desktop::onboarding::Step::Setup, false);
+        onboarding_kit::live::fixture(&mut ui, Page::Download);
+        runtime_for(ui, false, PANE_SIZE)
+    };
+
+    // What the scan finds on its own still lists it, and holds ours back.
+    let rt = open(vec![unavailable()]);
+    assert!(texts(&rt).contains(&"Choose a speech model".to_owned()));
+    assert!(sent(&rt).is_empty(), "the download waits for the list");
+
+    // The window keeps only what this build can run: no list, and the
+    // recommended model downloads by itself.
+    let rt = open(super::found::keep_usable(vec![unavailable()]));
+    assert!(!texts(&rt).contains(&"Choose a speech model".to_owned()));
+    assert!(
+        matches!(
+            sent(&rt),
+            [Request::ChooseModel { model, .. }] if *model == rt.state.settings.transcription.model
+        ),
+        "{:?}",
+        sent(&rt)
+    );
+}
+
+/// A pick that can't run says why on the page instead of waiting at "0 of
+/// N MB" for a download that never starts.
+#[test]
+fn an_unavailable_pick_fails_the_page_instead_of_downloading_forever() {
+    let mut ui = portal_fixture();
+    onboarding::fixture(&mut ui, crate::desktop::onboarding::Step::Setup, false);
+    onboarding_kit::live::fixture(&mut ui, Page::Download);
+    let mut rt = runtime_for(ui, false, PANE_SIZE);
+    assert!(matches!(sent(&rt), [Request::ChooseModel { .. }]));
+    let before = sent(&rt).len();
+
+    // The list's pick isn't a model this build has.
+    rt.update(|ui, _| {
+        let selection = TranscriptionSelection {
+            model: unavailable_model(),
+            language: "en".into(),
+        };
+        ui.settings.transcription = selection.clone();
+        ui.found.choice = Some(selection);
+        ui.found.picked = Some(1);
+    });
+    rt.update(|ui, _| {
+        onboarding::input(
+            ui,
+            crate::desktop::onboarding::Input::Grant(crate::desktop::onboarding::SetupItem::Model),
+        )
+    });
+    settle(&mut rt);
+
+    assert_eq!(sent(&rt).len(), before, "nothing is asked of the service");
+    assert_eq!(
+        rt.state.tour.as_ref().unwrap().flow.view().model,
+        crate::desktop::onboarding::ItemStatus::Failed
+    );
+    assert!(rt.state.found.picked.is_none(), "the pick is cleared");
+    assert!(
+        rt.state.error.is_none(),
+        "the reason belongs to the pick, not Settings' status: {:?}",
+        rt.state.error
+    );
+    let shown = texts(&rt);
+    assert!(
+        shown.iter().any(|text| text.ends_with("is unavailable")),
+        "{shown:?}"
+    );
+    assert!(!shown.contains(&"0 of 731 MB".to_owned()), "{shown:?}");
+    assert!(shown.contains(&"Try again".to_owned()), "{shown:?}");
+}
+
+/// Try again after a refused pick forgets that pick's reason: the next
+/// failure is the one this attempt earned, not the old one.
+#[test]
+fn retrying_after_a_refused_pick_shows_the_next_download_failure() {
+    let mut ui = portal_fixture();
+    onboarding::fixture(&mut ui, crate::desktop::onboarding::Step::Setup, false);
+    onboarding_kit::live::fixture(&mut ui, Page::Download);
+    let mut rt = runtime_for(ui, false, PANE_SIZE);
+    let before = sent(&rt).len();
+
+    // A pick that can't run: the page names it.
+    refused_pick(&mut rt);
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|text| text.ends_with("is unavailable")),
+        "the refused pick says why"
+    );
+
+    // Try again asks for the saved model and clears the old reason.
+    tap(&mut rt, "retry-download");
+    assert!(
+        rt.state.found.error.is_none(),
+        "the pick's reason goes with it"
+    );
+    assert_eq!(sent(&rt).len(), before + 1, "the retry asks again");
+
+    // That attempt fails: its own failure is what the page names.
+    rt.update(|ui, _| {
+        if let Some(view) = &mut ui.view {
+            view.transcription.preparing = None;
+            view.transcription.error =
+                Some("Couldn't reach huggingface.co: the connection was reset".into());
+        }
+    });
+    settle(&mut rt);
+    let shown = texts(&rt);
+    assert!(
+        shown
+            .iter()
+            .any(|text| text.contains("the connection was reset")),
+        "{shown:?}"
+    );
+    assert!(
+        !shown.iter().any(|text| text.ends_with("is unavailable")),
+        "the old pick's reason must not come back: {shown:?}"
+    );
+    assert!(shown.contains(&"Try again".to_owned()), "{shown:?}");
+}
+
+/// A pick the tour still reports failed keeps its actions even when the
+/// reason itself is gone (the file chooser that clears nothing, a message
+/// someone dismissed): no page is left with no way forward.
+#[test]
+fn a_failed_pick_keeps_its_actions_without_a_reason() {
+    let mut ui = portal_fixture();
+    onboarding::fixture(&mut ui, crate::desktop::onboarding::Step::Setup, false);
+    onboarding_kit::live::fixture(&mut ui, Page::Download);
+    let mut rt = runtime_for(ui, false, PANE_SIZE);
+    refused_pick(&mut rt);
+    assert!(
+        rt.find("retry-download").is_some(),
+        "the refused pick offers Try again"
+    );
+
+    rt.update(|ui, _| ui.found.error = None);
+    settle(&mut rt);
+    assert!(
+        rt.state.tour.as_ref().unwrap().flow.pick_failed(),
+        "the tour still reports the pick"
+    );
+    assert!(rt.find("retry-download").is_some(), "Try again stays");
+    assert!(rt.find("use-file").is_some(), "Use a model file… stays");
+    assert!(
+        rt.find("continue-without-model").is_some(),
+        "Continue without a model stays"
+    );
+    assert!(
+        !texts(&rt).contains(&"0 of 731 MB".to_owned()),
+        "the page never reads as a download: {:?}",
+        texts(&rt)
+    );
+}
+
+/// A model file being prepared replaces the refused pick: no stale reason and
+/// no Try again over the load, which would cancel the import.
+#[test]
+fn a_model_being_prepared_hides_the_refused_pick() {
+    let mut ui = portal_fixture();
+    onboarding::fixture(&mut ui, crate::desktop::onboarding::Step::Setup, false);
+    onboarding_kit::live::fixture(&mut ui, Page::Download);
+    let mut rt = runtime_for(ui, false, PANE_SIZE);
+    refused_pick(&mut rt);
+    assert!(
+        rt.find("retry-download").is_some(),
+        "the refused pick offers Try again"
+    );
+
+    // The import the person chose is loading; the window's settings catch up
+    // only once it is ready.
+    rt.update(|ui, _| {
+        if let Some(view) = &mut ui.view {
+            view.transcription.preparing = Some(imported_model());
+        }
+    });
+    settle(&mut rt);
+    assert!(
+        rt.find("retry-download").is_none(),
+        "no Try again over the load"
+    );
+    assert!(
+        !texts(&rt)
+            .iter()
+            .any(|text| text.ends_with("is unavailable")),
+        "the refused pick's reason stays gone: {:?}",
+        texts(&rt)
+    );
+    assert!(
+        rt.find("download-failed").is_none(),
+        "the page is not a failure while the file prepares"
+    );
+}
+
+/// Try again after a plain download failure asks for that model once.
+#[test]
+fn try_again_after_a_network_failure_asks_once() {
+    let mut ui = portal_fixture();
+    onboarding::fixture(&mut ui, crate::desktop::onboarding::Step::Setup, false);
+    onboarding_kit::live::fixture(&mut ui, Page::Download);
+    let mut rt = runtime_for(ui, false, PANE_SIZE);
+    let before = sent(&rt).len();
+    rt.update(|ui, _| {
+        if let Some(view) = &mut ui.view {
+            view.transcription.preparing = None;
+            view.transcription.error =
+                Some("Couldn't reach huggingface.co: the connection was reset".into());
+        }
+    });
+    settle(&mut rt);
+    assert!(
+        rt.find("retry-download").is_some(),
+        "the failure offers Try again"
+    );
+    tap(&mut rt, "retry-download");
+    assert_eq!(sent(&rt).len(), before + 1, "{:?}", sent(&rt));
 }
 
 #[test]
@@ -3474,7 +4294,21 @@ fn the_microphone_field_names_the_input_in_use() {
     assert_eq!(field(&mut rt).as_deref(), Some("System default, Alex Pods"));
     let texts = texts(&rt);
     assert!(texts.contains(&"not connected".to_owned()), "{texts:?}");
-    assert!(texts.contains(&"Shure MV7 isn't connected; using your Mac's input".to_owned()));
+    assert!(texts.contains(&"Shure MV7 isn't connected. Using your Mac's input.".to_owned()));
+}
+
+#[test]
+fn a_saved_microphone_that_still_opens_unlisted_stays_chosen() {
+    let mut rt = runtime("mac-microphone-missing", true, TALL_SIZE);
+    if let Ok(devices) = &mut rt.state.microphones {
+        devices.also_opens = vec!["Shure MV7".into()];
+    }
+    rt.invalidate();
+    settle(&mut rt);
+    assert_eq!(microphone_value(&mut rt).as_deref(), Some("Shure MV7"));
+    let texts = texts(&rt);
+    assert!(texts.contains(&"Shure MV7".to_owned()), "{texts:?}");
+    assert!(!texts.contains(&"not connected".to_owned()), "{texts:?}");
 }
 
 #[test]
@@ -3524,6 +4358,33 @@ fn a_passed_over_bluetooth_default_names_the_input_in_use() {
     assert!(!texts(&rt).contains(&note.to_owned()));
 }
 
+#[test]
+fn a_default_that_bypasses_the_sound_server_says_how_to_fix_it() {
+    let note = "Hex is recording from another sound card, not this microphone. Install pipewire-alsa, then restart Hex.";
+    let mut rt = runtime("mac-microphone-bluetooth", true, TALL_SIZE);
+    assert!(!texts(&rt).contains(&note.to_owned()));
+    // Both a picked microphone and System default record from the card.
+    for saved in [Some("Alex Pods".to_owned()), None] {
+        rt.state.settings.microphone = saved;
+        if let Ok(devices) = &mut rt.state.microphones {
+            devices.default_bypasses_sound_server = true;
+        }
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(texts(&rt).contains(&note.to_owned()), "{:?}", texts(&rt));
+    }
+}
+
+#[test]
+fn a_listing_change_lists_the_microphones_again() {
+    let mut rt = runtime("mac-microphone-bluetooth", true, TALL_SIZE);
+    rt.state.microphones_route = Some(crate::audio::input_listing_generation());
+    assert!(!settings::microphones_outdated(&rt.state));
+    // Linux finding that ALSA's default skips the sound server.
+    crate::audio::notify_input_listing_changed();
+    assert!(settings::microphones_outdated(&rt.state));
+}
+
 /// `HEX_ANNOTATE_SNAPS=<folder>` writes the Annotate pane, light and dark,
 /// tall enough to show How it works.
 #[cfg(hex_capture)]
@@ -3535,7 +4396,7 @@ fn annotate_pane_snapshots() {
     let folder = std::path::PathBuf::from(folder);
     std::fs::create_dir_all(&folder).unwrap();
     for dark in [false, true] {
-        let Some((width, height, pixels)) = render("mac-scrawl", dark, (PANE_SIZE.0, 1500.0))
+        let Some((width, height, pixels)) = render("mac-scrawl-open", dark, (PANE_SIZE.0, 1500.0))
         else {
             eprintln!("skipping Annotate snapshots: no GPU adapter");
             return;
@@ -3617,15 +4478,6 @@ fn golden_path(name: &str) -> std::path::PathBuf {
         .join(format!("rune-{name}.png"))
 }
 
-fn read_png(path: &std::path::Path) -> (u32, u32, Vec<u8>) {
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
-    let mut reader = decoder.read_info().unwrap();
-    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut pixels).unwrap();
-    pixels.truncate(info.buffer_size());
-    (info.width, info.height, pixels)
-}
-
 fn check_golden(scene: &str, dark: bool, size: (f32, f32)) {
     check_render(scene, dark, render(scene, dark, size));
 }
@@ -3640,67 +4492,20 @@ fn check_render(scene: &str, dark: bool, pixels: Option<(u32, u32, Vec<u8>)>) {
         eprintln!("skipping golden {name}: no GPU adapter");
         return;
     };
-    if let Some(folder) = std::env::var_os("HEX_GOLDEN_RENDERS") {
-        let folder = std::path::PathBuf::from(folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        rune::render::write_png(&folder.join(format!("{name}.png")), width, height, &pixels)
-            .unwrap();
-    }
-    let path = golden_path(&name);
-    if std::env::var_os("HEX_UPDATE_GOLDENS").is_some() {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        rune::render::write_png(&path, width, height, &pixels).unwrap();
-        return;
-    }
-    if !path.exists() {
-        let actual = std::env::temp_dir().join(format!("rune-settings-{name}-actual.png"));
-        rune::render::write_png(&actual, width, height, &pixels).unwrap();
-        let miss = format!(
-            "{} is missing; run with HEX_UPDATE_GOLDENS=1 (render at {})",
-            path.display(),
-            actual.display()
-        );
-        if !GOLDEN_MISSES.with(|misses| {
-            misses
-                .borrow_mut()
-                .as_mut()
-                .map(|misses| misses.push(miss.clone()))
-                .is_some()
-        }) {
-            panic!("{miss}");
-        }
-        return;
-    }
-    let (golden_width, golden_height, golden) = read_png(&path);
-    assert_eq!(
-        (golden_width, golden_height),
-        (width, height),
-        "{name} size changed"
-    );
-    // GPU drivers differ in the last bit of blending and glyph coverage;
-    // a layout or colour change moves far more than this.
-    let differing = pixels
-        .chunks(4)
-        .zip(golden.chunks(4))
-        .filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 12))
-        .count();
-    let limit = (width * height) as usize / 500;
-    if differing > limit {
-        let actual = std::env::temp_dir().join(format!("rune-settings-{name}-actual.png"));
-        rune::render::write_png(&actual, width, height, &pixels).unwrap();
-        let miss = format!(
-            "{name}: {differing} pixels differ (limit {limit}); actual render at {}",
-            actual.display()
-        );
-        if !GOLDEN_MISSES.with(|misses| {
-            misses
-                .borrow_mut()
-                .as_mut()
-                .map(|misses| misses.push(miss.clone()))
-                .is_some()
-        }) {
-            panic!("{miss}");
-        }
+    if let Err(miss) = crate::rune_ui::offscreen::compare_golden(
+        &name,
+        &golden_path(&name),
+        width,
+        height,
+        &pixels,
+    ) && !GOLDEN_MISSES.with(|misses| {
+        misses
+            .borrow_mut()
+            .as_mut()
+            .map(|misses| misses.push(miss.clone()))
+            .is_some()
+    }) {
+        panic!("{miss}");
     }
 }
 
@@ -3709,23 +4514,50 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The lab What's new lists first: the newest offered lab, tie-broken by
+/// its place in the registry, as the feed sorts it.
+fn newest_offered_lab(ui: &Ui) -> &'static str {
+    labs::offered_labs(ui)
+        .into_iter()
+        .max_by_key(|(feature, _)| {
+            (
+                feature.added(),
+                crate::labs::Feature::ALL
+                    .iter()
+                    .position(|known| known == feature)
+                    .unwrap_or(0),
+            )
+        })
+        .expect("the fixture offers a lab")
+        .0
+        .name()
+}
+
 #[test]
 fn whats_new_opens_controls_without_changing_them() {
     let _goldens = Goldens::collect();
     for dark in [true, false] {
-        for (key, scene) in [
-            (None, "whats-new"),
-            (Some("open-lab"), "whats-new-yolo"),
-            (Some("open-sounds"), "whats-new-sounds"),
-        ] {
+        for scene in ["whats-new", "whats-new-newest", "whats-new-sounds"] {
             let mut rt = runtime("mac-settings", dark, PANE_SIZE);
+            let newest = newest_offered_lab(&rt.state);
             let before = serde_json::to_value(&rt.state.settings).unwrap();
             tap(&mut rt, "nav-whats-new");
             assert_eq!(rt.state.pane, Pane::WhatsNew);
-            if let Some(key) = key {
-                tap(&mut rt, key);
-                if key == "open-lab" {
-                    assert!(rt.state.labs_open && rt.find("lab-card-yolo-mode").is_some());
+            if scene != "whats-new" {
+                let key = if scene == "whats-new-newest" {
+                    format!("open-lab-{newest}")
+                } else {
+                    "open-sounds".to_owned()
+                };
+                // The feed is taller than the window; reach the oldest entry
+                // before pressing it.
+                scroll_into_view(&mut rt, &key, "whats-new-scroll");
+                tap(&mut rt, &key);
+                if scene == "whats-new-newest" {
+                    assert!(
+                        rt.state.labs_open && rt.find(&format!("lab-card-{newest}")).is_some(),
+                        "the newest lab's card opens"
+                    );
                 } else {
                     assert!(rt.find("sound-sets").is_some());
                 }
@@ -3734,6 +4566,44 @@ fn whats_new_opens_controls_without_changing_them() {
             check_render(scene, dark, render_runtime(rt, PANE_SIZE));
         }
     }
+}
+
+/// What's new lists the newest lab the registry offers, no more than eight
+/// labs, and each lab's button and row keys are its own.
+#[test]
+fn whats_new_lists_the_newest_offered_labs() {
+    let mut rt = runtime("mac-settings", true, (980.0, 2600.0));
+    let newest = newest_offered_lab(&rt.state);
+    tap(&mut rt, "nav-whats-new");
+    let buttons: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .filter_map(|key| key.strip_prefix("open-lab-").map(str::to_string))
+        .collect();
+    assert_eq!(buttons.first().map(String::as_str), Some(newest));
+    assert_eq!(
+        buttons.len(),
+        labs::offered_labs(&rt.state).len().min(8),
+        "every offered lab up to eight: {buttons:?}"
+    );
+    let mut unique = buttons.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        buttons.len(),
+        unique.len(),
+        "no two labs share a button: {buttons:?}"
+    );
+    assert!(rt.find("open-sounds").is_some(), "sounds stays");
+    for lab in unique {
+        assert!(
+            rt.find(&format!("highlight-{lab}")).is_some(),
+            "{lab}'s row has its own key"
+        );
+    }
+    tap(&mut rt, &format!("open-lab-{newest}"));
+    assert!(rt.state.labs_open && rt.find(&format!("lab-card-{newest}")).is_some());
 }
 
 /// Collects every golden mismatch in a test and fails once at the end, so
@@ -3766,19 +4636,23 @@ fn goldens() {
         check_golden("portal", dark, GOLDEN_SIZE);
         for scene in [
             "history",
+            "history-stats-strip",
             "captures",
             "mac-labs",
             "mac-labs-link",
             "mac-labs-yolo-mode",
+            // Labs › Cancel in any mode: Hold's cancel row (issue 3399).
+            "hold-cancel",
             "output",
             "modes",
             "modes-picker",
-            "modes-speech",
             "picker-downloading",
             // Labs › Transcribe dropped audio: the hint a file drag shows and
             // the toast of the file running with its progress.
             "drop-hover",
             "drop-running",
+            // General's Agent setup sheet, an agent in each state.
+            "mac-settings-agent-setup",
         ] {
             check_golden(scene, dark, PANE_SIZE);
         }
@@ -3787,6 +4661,8 @@ fn goldens() {
     check_golden("menus", false, GOLDEN_SIZE);
     // A list longer than the window fades at its scrolling edge (#840).
     check_golden("language-menu", false, GOLDEN_SIZE);
+    // Labs › Only my languages: General's Your languages row and its menu.
+    check_golden("auto-languages-menu", false, GOLDEN_SIZE);
     check_golden("modes-opencode-not-running", false, PANE_SIZE);
     check_golden("output-trust", false, PANE_SIZE);
     check_golden("picker-custom-models", false, PANE_SIZE);
@@ -3794,13 +4670,15 @@ fn goldens() {
     check_golden("vocabulary-budget", false, PANE_SIZE);
     check_golden("windows-labs", false, PANE_SIZE);
     check_golden("linux-labs", false, PANE_SIZE);
-    check_golden("history-menu", true, PANE_SIZE);
 }
 
 mod application_picker;
 mod drop_transcribe;
+mod meeting_again;
+mod my_languages;
 mod onboarding_check;
 mod panes;
+mod settings_window;
 
 /// Rune hands focus back to a menu's trigger when it closes. A key the
 /// window means for something else must not reach that trigger.
@@ -3848,6 +4726,98 @@ fn the_trust_prompt_lists_what_a_config_reaches_until_it_is_allowed() {
         Some("0".repeat(64).as_str())
     );
     assert!(rt.find("allow-transformations").is_none());
+}
+
+/// The agent card keeps its text clear of its buttons when a longer
+/// interface language makes the title and example wrap (#2711). 536 pt is
+/// the narrowest window the report shows, below the window's usual minimum.
+#[test]
+fn hungarian_output_keeps_the_agent_cards_text_clear_of_its_buttons() {
+    // The language is per test thread; put English back for whichever test
+    // this thread runs next, even if an assertion below fails.
+    struct RestoreEnglish;
+    impl Drop for RestoreEnglish {
+        fn drop(&mut self) {
+            crate::desktop::i18n::apply(Some("en"));
+        }
+    }
+    let _english = RestoreEnglish;
+    let case = |scene: &str, width: f32| {
+        let mut rt = runtime(scene, true, (width, 500.0));
+        crate::desktop::i18n::apply(Some("hu"));
+        rt.invalidate();
+        settle(&mut rt);
+        rt
+    };
+
+    let overlaps = |a: [f32; 4], b: [f32; 4]| {
+        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    };
+
+    // At the usual window width the actions share the text's row, so their
+    // left edge is the line the copy must not cross.
+    let wide = case("output", 980.0);
+    let title = element(&wide, "example-title").rect;
+    let request = element(&wide, "example-request").rect;
+    let open = element(&wide, "open-settings-file").rect;
+    let edit = element(&wide, "edit-with-agent").rect;
+    let card = element(&wide, "agent-card").rect;
+    assert!(
+        title[0] + title[2] <= open[0],
+        "the title runs under Open file: {title:?} vs {open:?}"
+    );
+    assert!(
+        request[0] + request[2] <= open[0],
+        "the example runs under Open file: {request:?} vs {open:?}"
+    );
+    assert!(
+        edit[0] + edit[2] <= card[0] + card[2],
+        "Copy agent prompt leaves the card: {edit:?} vs {card:?}"
+    );
+
+    let output = case("output", 536.0);
+    let title = element(&output, "example-title").rect;
+    let request = element(&output, "example-request").rect;
+    let open = element(&output, "open-settings-file").rect;
+    let edit = element(&output, "edit-with-agent").rect;
+    let card = element(&output, "agent-card").rect;
+    for (name, text) in [("title", title), ("example", request)] {
+        assert!(
+            !overlaps(text, open),
+            "the {name} runs under Open file: {text:?} vs {open:?}"
+        );
+        assert!(
+            !overlaps(text, edit),
+            "the {name} runs under Copy agent prompt: {text:?} vs {edit:?}"
+        );
+    }
+    assert!(
+        edit[0] + edit[2] <= card[0] + card[2],
+        "Copy agent prompt leaves the card: {edit:?} vs {card:?}"
+    );
+
+    // After Copy agent prompt, the same title is a plain line instead of the
+    // animated one, so it must wrap on its own.
+    let copied = case("output-open", 536.0);
+    let title = copied
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.contains("agent-card") && e.path.ends_with("/copy/title"))
+        .map(|e| e.rect)
+        .expect("the copied title");
+    let open = element(&copied, "open-settings-file").rect;
+    let edit = element(&copied, "edit-with-agent").rect;
+    let card = element(&copied, "agent-card").rect;
+    for (button, name) in [(open, "Open file"), (edit, "Copy agent prompt")] {
+        assert!(
+            !overlaps(title, button),
+            "the copied title runs under {name}: {title:?} vs {button:?}"
+        );
+    }
+    assert!(
+        edit[0] + edit[2] <= card[0] + card[2],
+        "Copy agent prompt leaves the card: {edit:?} vs {card:?}"
+    );
 }
 
 /// Labs › Transform typed text: Output's Typed text section and its
@@ -3900,7 +4870,7 @@ fn output_fixes_show_only_with_their_lab_and_fix_this_copies_for_the_sentence() 
         Some("Um, open code shipped the hex app today.")
     );
     tap(&mut on, "output-vocabulary");
-    assert!(on.state.vocabulary.open);
+    assert!(on.state.is_modal(Modal::Vocabulary));
 }
 
 #[test]

@@ -2,9 +2,10 @@
 //! beside the recording HUD with what the dictation has said so far, on
 //! every OS. It shows while a recording has text and hides when the
 //! recording ends ([`crate::dictation::live_text`]); `rune_hud` says where the HUD is,
-//! so the plate sits just past it, on the HUD's screen. Labs › Failure
-//! notices reuses the same plate for one line saying why a dictation failed,
-//! for a few seconds or until the next capture.
+//! so the plate sits just past it, on the HUD's screen. A failed dictation
+//! reuses the same plate for one line saying why, for a few seconds or until
+//! the next capture, and a long dictation's first cancel press for the line
+//! asking for a second press.
 //!
 //! The overlay is prewarmed: macOS keeps it drawn while hidden and refreshes
 //! it before a reveal, so it never reappears with the last dictation's
@@ -36,8 +37,8 @@ const FAILURE_VISIBLE: Duration = Duration::from_secs(6);
 pub(crate) struct Plate {
     stable: String,
     tentative: String,
-    /// Labs › Failure notices: why the last dictation failed, shown instead
-    /// of the live words while it lasts.
+    /// Why the last dictation failed, shown instead of the live words while
+    /// it lasts.
     failure: Option<String>,
     /// Whether live words are being published (a recording is showing text).
     live: bool,
@@ -86,11 +87,11 @@ struct FailureNotice {
 }
 
 impl FailureNotice {
-    /// Replaces any notice with `message` until [`FAILURE_VISIBLE`] from
-    /// `now`; returns the new deadline.
-    fn show(&mut self, message: String, now: Instant) -> Instant {
+    /// Replaces any notice with `message` until `visible` from `now`;
+    /// returns the new deadline.
+    fn show(&mut self, message: String, now: Instant, visible: Duration) -> Instant {
         self.message = Some(message);
-        let deadline = now + FAILURE_VISIBLE;
+        let deadline = now + visible;
         self.expires_at = Some(deadline);
         deadline
     }
@@ -198,34 +199,28 @@ pub(crate) fn refollow_pointer() {
 pub(crate) type Place = fn() -> Spot;
 
 /// Adds the plate to the app. It shows while a dictation publishes its text
-/// (Labs › Live text) or while a failure notice explains a failed dictation
-/// (Labs › Failure notices), applied at once. On macOS it's always prewarmed,
-/// since either lab may be turned on after launch and an unprewarmed plate
-/// reappears for a frame with the last dictation's words (#1075); elsewhere
-/// when either is on at launch.
+/// (Labs › Live text) or while a failure notice explains a failed dictation,
+/// applied at once. It's always prewarmed, since Labs › Live text may be
+/// turned on after launch and an unprewarmed plate reappears for a frame with
+/// the last dictation's words (#1075).
 pub(crate) fn install<S: 'static>(app: &mut rune::App<S>, place: Place) {
-    let spec = OverlaySpec {
-        name: "Hex live text",
-        size: SIZE,
+    let spec = OverlaySpec::new("Hex live text", SIZE, view)
         // Placed for real each time it appears.
-        edge: ScreenEdge::Top,
-        margin: 0.0,
-        align: rune::Align::Center,
-        inset: 0.0,
-        interactive: false,
-        view,
-    }
-    .options(OverlayOptions {
-        prewarm: cfg!(target_os = "macos")
-            || crate::labs::live_text()
-            || crate::labs::failure_notices(),
-        #[cfg(not(target_os = "macos"))]
-        display: crate::rune_hud::display(),
-        ..Default::default()
-    })
-    // Hidden, it holds no GPU surface (nor, on Windows, a window), so it
-    // never passes for a game to capture tools (#1308).
-    .release_gpu_when_hidden();
+        .edge(ScreenEdge::Top)
+        .margin(0.0)
+        .align(rune::Align::Center)
+        .inset(0.0)
+        .interactive(false)
+        .options(OverlayOptions {
+            prewarm: true,
+            #[cfg(not(target_os = "macos"))]
+            display: crate::rune_hud::display(),
+            ..Default::default()
+        })
+        // Hidden, it holds no GPU surface (nor, on Windows, a window), so it
+        // never passes for a game to capture tools (#1308).
+        .frame_latency(1)
+        .release_gpu_when_hidden();
     let overlay = app.overlay(spec, Plate::default());
     let _ = LIVE.set(overlay.clone());
     let _ = PLACE.set(place);
@@ -236,7 +231,7 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>, place: Place) {
             // this is a no-op, and skipping it keeps a dictation that never
             // showed text off the update queue.
             let words = WORDS.swap(false, Ordering::AcqRel);
-            let notice_up = crate::labs::failure_notices() && notice().message.is_some();
+            let notice_up = notice().message.is_some();
             if !words && !notice_up {
                 return;
             }
@@ -271,17 +266,25 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>, place: Place) {
 }
 
 /// Shows `message` as a one-line notice beside the HUD for
-/// [`FAILURE_VISIBLE`] (Labs › Failure notices), replacing any live words
-/// until it leaves or a new capture starts.
+/// [`FAILURE_VISIBLE`], replacing any live words until it leaves or a new
+/// capture starts.
 pub(crate) fn show_failure(message: &str) {
-    if !crate::labs::failure_notices() {
-        return;
-    }
+    let message = crate::desktop::activity::failure_explanation(message);
+    show_for(&message, FAILURE_VISIBLE);
+}
+
+/// Shows `message` on the same plate for `visible`, so a first cancel press
+/// says the next one discards the dictation.
+pub(crate) fn show_notice(message: String, visible: Duration) {
+    show_for(&message, visible);
+}
+
+fn show_for(message: &str, visible: Duration) {
     let (Some(overlay), Some(place)) = (LIVE.get(), PLACE.get().copied()) else {
         return;
     };
-    let message = crate::desktop::activity::failure_explanation(message);
-    let deadline = notice().show(message.clone(), Instant::now());
+    let message = message.to_owned();
+    let deadline = notice().show(message.clone(), Instant::now(), visible);
     schedule(deadline);
     let handle = overlay.clone();
     overlay.update(move |plate, tx| {
@@ -301,7 +304,7 @@ pub(crate) fn capture_started() {
     dismiss_notice();
 }
 
-/// Hides a failure notice when Labs › Failure notices is turned off.
+/// Hides a failure notice at once, as a confirmed cancel does.
 pub(crate) fn dismiss_failure() {
     dismiss_notice();
 }
@@ -504,6 +507,7 @@ mod tests {
         let deadline = notice.show(
             "No microphone is available. Connect a microphone.".into(),
             start,
+            FAILURE_VISIBLE,
         );
         assert_eq!(
             notice.message.as_deref(),
@@ -518,7 +522,7 @@ mod tests {
     fn a_new_capture_dismisses_a_failure_notice_at_once() {
         let start = Instant::now();
         let mut notice = FailureNotice::default();
-        let deadline = notice.show("Could not open microphone".into(), start);
+        let deadline = notice.show("Could not open microphone".into(), start, FAILURE_VISIBLE);
         assert!(notice.capture_started());
         assert_eq!(notice.message, None);
         assert!(!notice.capture_started());
@@ -532,8 +536,12 @@ mod tests {
     fn only_a_notices_own_deadline_dismisses_it() {
         let start = Instant::now();
         let mut notice = FailureNotice::default();
-        let older = notice.show("first".into(), start);
-        let newer = notice.show("second".into(), start + Duration::from_secs(1));
+        let older = notice.show("first".into(), start, FAILURE_VISIBLE);
+        let newer = notice.show(
+            "second".into(),
+            start + Duration::from_secs(1),
+            FAILURE_VISIBLE,
+        );
         assert!(!notice.expire(older, start + FAILURE_VISIBLE));
         assert_eq!(notice.message.as_deref(), Some("second"));
         assert!(notice.expire(newer, start + Duration::from_secs(1) + FAILURE_VISIBLE));

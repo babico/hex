@@ -1,7 +1,7 @@
 #!/bin/sh
-# Run in the Android project on the Studio. The debug APK is already installed.
+# Run in the Android project on the build host. The debug APK is already installed.
 set -eu
-: "${ANDROID_HOME:?}" "${JAVA_HOME:?}" "${T:?Studio phase scratch}" "${ANDROID_SERIAL:?}"
+: "${ANDROID_HOME:?}" "${JAVA_HOME:?}" "${T:?scratch directory}" "${ANDROID_SERIAL:?}"
 cd "$(dirname "$0")/../.."
 lib="$ANDROID_HOME/platforms/android-35/android.jar"
 bt="$ANDROID_HOME/build-tools/35.0.0"
@@ -13,9 +13,16 @@ mkdir -p "$work/classes"; adb shell mkdir -p "$dev"
 adb push "$work/replay-dex.jar" "$dev/replay.jar" >/dev/null
 adb shell chmod 444 "$dev/replay.jar"
 apk=$(adb shell pm path ly.anoma.hex | tr -d '\r' | sed 's/^package://')
-adb push app/src/main/assets/typing/en.valid "$dev/en.valid" >/dev/null
-for lang in en es; do
+adb push app/src/main/assets/typing/never-suggest.tsv "$dev/never-suggest.tsv" >/dev/null
+mkdir -p "$T/outputs"
+for lang in en es de nb fr it; do
+    [ -f "$T/bench/$lang.jsonl" ] || continue
     adb push "app/src/main/assets/typing/$lang.hextm" "$dev/$lang.hextm" >/dev/null
+    for side in capitals valid; do
+        adb shell rm -f "$dev/$lang.$side"
+        [ ! -f "app/src/main/assets/typing/$lang.$side" ] || adb push "app/src/main/assets/typing/$lang.$side" "$dev/$lang.$side" >/dev/null
+    done
     adb push "$T/bench/$lang.jsonl" "$dev/$lang.jsonl" >/dev/null
-    adb shell "CLASSPATH=$dev/replay.jar:$apk app_process /system/bin local.hex.bench.Replay $dev/$lang.hextm $dev/$lang.jsonl $lang"
+    adb shell "CLASSPATH=$dev/replay.jar:$apk app_process /system/bin local.hex.bench.Replay $dev/$lang.hextm $dev/$lang.jsonl $lang $dev/$lang.out"
+    adb pull "$dev/$lang.out" "$T/outputs/$lang.tsv" >/dev/null
 done

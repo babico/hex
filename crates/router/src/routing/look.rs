@@ -27,12 +27,16 @@ pub const SESSION_PAGES: usize = 2;
 const VIEWED_WITHIN_MS: u64 = 30 * 60_000;
 const GHOSTTY: &str = "com.mitchellh.ghostty";
 
+/// A browser tab's URL, given the browser in front or the captured app's process.
+pub type TabUrl = fn(Option<&str>, Option<&str>, Option<i32>) -> Option<String>;
+
 /// The outside steps of looking, swappable in tests.
 #[derive(Clone, Copy)]
 pub struct Senses {
     pub hooks: Hooks,
-    /// The URL of the browser tab in front or captured (AppleScript).
-    pub tab: fn(Option<&str>, Option<&str>) -> Option<String>,
+    /// The URL of the browser tab in front or captured, given the captured app's process
+    /// (macOS reads its Accessibility tree first; AppleScript is the fallback).
+    pub tab: TabUrl,
     /// The port on this Mac that serves `url`, when its host is this Mac.
     pub own_port: fn(&WebUrl) -> Option<u16>,
     /// A terminal app's focused pane, given the captured app's process when known.
@@ -79,10 +83,25 @@ pub struct Live {
     /// The captured terminal's project folder, what a `routing.terminals` rule keys on (never
     /// the home folder or `/`).
     pub terminal: Option<PathBuf>,
+    /// The git working tree the captured app's executable runs from, when it's an unbundled dev
+    /// build: an `Always…` rule saves it as a folder rule, and 2-pick learning counts it.
+    pub dev_build: Option<PathBuf>,
     pub clues: Vec<Clue>,
     pub candidates: Vec<Candidate>,
     /// Why the sessions couldn't be read, when they couldn't.
     pub error: Option<String>,
+}
+
+impl Live {
+    /// The folder a saved rule keys on: the terminal's project folder, else an unbundled dev
+    /// build's checkout (which `Always…` saves in `routing.terminals` and 2-pick learning
+    /// counts), never one when `bundle_id` names a real app or a general-purpose one.
+    pub fn rule_folder(&self, bundle_id: Option<&str>) -> Option<PathBuf> {
+        self.terminal.clone().or_else(|| {
+            let unbundled = bundle_id.map(str::trim).is_none_or(str::is_empty);
+            unbundled.then(|| self.dev_build.clone()).flatten()
+        })
+    }
 }
 
 /// How long a whole look ([`look_live`]) may take: the tab, the terminal, the sessions and the
@@ -130,21 +149,24 @@ pub fn look_live_observed(
     let mut clues = Vec::new();
     let mut pane = None;
     let mut terminal = None;
+    // The checkout an unbundled dev build runs from: a rule key and clue even with Jev off.
+    let dev_build = pid
+        .and_then(senses.executable)
+        .as_deref()
+        .and_then(super::policy::dev_build_root);
     let mut local = Duration::ZERO;
     let Read {
         mut candidates,
         error,
     } = read::while_looking(senses.hooks.api, left().min(super::LOOK_BUDGET), || {
-        url = (senses.tab)(front, target);
+        url = (senses.tab)(front, target, pid);
         observed(url.as_deref(), None);
         clues = url
             .as_deref()
             .filter(|_| !left().is_zero())
             .map(|url| url_clues(url, senses, true))
             .unwrap_or_default();
-        if super::jev::enabled()
-            && let Some(exe) = pid.and_then(senses.executable)
-        {
+        if let Some(exe) = pid.and_then(senses.executable) {
             clues.extend(dev_build_clue(target.or(front), &exe));
         }
         // Read beside the sessions, so its folder's and session's are read too.
@@ -182,6 +204,7 @@ pub fn look_live_observed(
     Live {
         url,
         terminal,
+        dev_build,
         clues,
         candidates,
         error,
@@ -481,8 +504,19 @@ pub fn url_clues(url: &str, senses: &Senses, own_host: bool) -> Vec<Clue> {
     } else {
         None
     };
+    // A loopback host's own URL says which `*.localhost` proxy route to unwrap; a tailnet
+    // name only gives the loopback port it proxies to.
+    let probe = parsed.is_loopback().then(|| parsed.clone()).or_else(|| {
+        port.map(|port| WebUrl {
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port,
+        })
+    });
     if let Some(port) = port
-        && let Some(dir) = (senses.hooks.listener_dir)(port)
+        && let Some(dir) = probe
+            .as_ref()
+            .and_then(|probe| (senses.hooks.listener_dir)(probe))
     {
         let via = if port == parsed.port || parsed.is_loopback() {
             format!("port {port}")
@@ -593,8 +627,10 @@ pub fn named_clue(
     ))
 }
 
-/// A named-address clue for a capture's speech, with Jev routing on.
-fn spoken_address(bundle: &ScrawlBundle, candidates: &[Candidate]) -> Option<Clue> {
+/// A named-address clue for a capture's speech, with Jev routing on. A saved rule doesn't settle
+/// a capture that opens by naming a session ("send this to Deadbolt"): `smart::decide` obeys
+/// [`Source::Named`] ahead of every rule.
+pub fn spoken_address(bundle: &ScrawlBundle, candidates: &[Candidate]) -> Option<Clue> {
     if !super::jev::enabled() {
         return None;
     }
@@ -609,6 +645,7 @@ fn spoken_address(bundle: &ScrawlBundle, candidates: &[Candidate]) -> Option<Clu
 /// OpenCode Desktop showed, the checkout the captured app is built from, and the destination the
 /// recording carries.
 pub fn evidence_for(bundle: &ScrawlBundle, dir: &Path, live: Live) -> Evidence {
+    let terminal = live.rule_folder(bundle.target.bundle_id.as_deref());
     let mut clues = live.clues;
     // The live look already gave the app's rule.
     for clue in bundle_clues(
@@ -627,9 +664,27 @@ pub fn evidence_for(bundle: &ScrawlBundle, dir: &Path, live: Live) -> Evidence {
         candidates: live.candidates,
         now_ms: bundle.created_at_ms,
         url: live.url,
-        terminal: live.terminal,
+        terminal,
         sessions_error: live.error,
     }
+}
+
+/// The evidence a page URL alone gives, with the sessions as they are now: what
+/// `hex annotate route --url` shows without a capture. Also says why sessions couldn't be read.
+pub fn evidence_for_url(url: &str, senses: &Senses) -> (Evidence, Option<String>) {
+    let mut clues = url_clues(url, senses, true);
+    let (mut candidates, error) = read_for(&clues, None, senses);
+    look_at_page(Some(url), &mut clues, &mut candidates, senses);
+    let evidence = Evidence {
+        address: None,
+        clues,
+        candidates,
+        now_ms: super::jev::now_ms(),
+        url: Some(url.to_owned()),
+        terminal: None,
+        sessions_error: error.clone(),
+    };
+    (evidence, error)
 }
 
 /// A saved `routing.json`'s evidence with the clues the bundle gives read again under today's
@@ -650,9 +705,12 @@ pub fn replay(saved: Evidence, bundle: &ScrawlBundle, apps: &[(String, PathBuf)]
             | Source::Terminal
             | Source::Document => true,
             Source::Title => clue.note.starts_with(TERMINAL_TITLE),
-            Source::Named | Source::AppRule | Source::Viewed | Source::App | Source::Speech => {
-                false
-            }
+            Source::Named
+            | Source::AppRule
+            | Source::Viewed
+            | Source::App
+            | Source::Speech
+            | Source::LastPick => false,
         })
         .collect();
     clues.extend(bundle_clues(bundle, &saved.candidates, apps));
@@ -761,17 +819,14 @@ pub fn bundle_clues(
 }
 
 fn is_opencode(bundle_id: &str) -> bool {
-    bundle_id
-        .to_ascii_lowercase()
-        .starts_with("ai.opencode.desktop")
+    super::policy::is_opencode_app(bundle_id)
 }
 
 /// Browsers, terminals, OpenCode and the system's own apps: their names say nothing about the
 /// project.
 fn is_tool(bundle_id: &str) -> bool {
-    const PREFIXES: [&str; 8] = [
+    const PREFIXES: [&str; 7] = [
         "com.apple.",
-        "ai.opencode.",
         "com.mitchellh.ghostty",
         "com.googlecode.iterm2",
         "dev.zed.",
@@ -780,7 +835,9 @@ fn is_tool(bundle_id: &str) -> bool {
         "com.tinyspeck.",
     ];
     let id = bundle_id.to_ascii_lowercase();
-    super::browser_kind(&id).is_some() || PREFIXES.iter().any(|p| id.starts_with(p))
+    super::browser_kind(&id).is_some()
+        || super::policy::is_opencode_app(&id)
+        || PREFIXES.iter().any(|p| id.starts_with(p))
 }
 
 /// The checkout the captured app is built from, and whether config named it: `apps`' entry for
@@ -792,14 +849,22 @@ fn app_checkout(
     candidates: &[Candidate],
     apps: &[(String, PathBuf)],
 ) -> Option<(Folder, bool)> {
-    let id = target.bundle_id.as_deref()?.to_ascii_lowercase();
-    let configured = apps
-        .iter()
-        .filter(|(key, _)| {
-            let key = key.to_ascii_lowercase();
-            id == key || id.starts_with(&format!("{key}."))
+    // An unbundled dev build has no bundle ID, but the app's name still names its checkout.
+    let id = target
+        .bundle_id
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let configured = (!id.is_empty())
+        .then(|| {
+            apps.iter()
+                .filter(|(key, _)| {
+                    let key = key.trim().to_ascii_lowercase();
+                    !key.is_empty() && (id == key || id.starts_with(&format!("{key}.")))
+                })
+                .max_by_key(|(key, _)| key.len())
         })
-        .max_by_key(|(key, _)| key.len());
+        .flatten();
     if let Some((_, path)) = configured {
         return Some((folder_of(path), true));
     }
@@ -1073,6 +1138,7 @@ pub fn evidence_for_bundle(
         clues,
         candidates,
         error: error.clone(),
+        ..Live::default()
     };
     (evidence_for(bundle, dir, live), error, false)
 }
@@ -1281,21 +1347,21 @@ mod tests {
         let status = serde_json::json!({
             "TCP": {"4948": {"HTTPS": true}},
             "Web": {
-                "studio.example.ts.net:4948": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:4948"}}},
-                "studio.example.ts.net:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}},
-                "studio.example.ts.net:9000": {"Handlers": {"/": {"Proxy": "https://example.com"}}}
+                "devbox.example.ts.net:4948": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:4948"}}},
+                "devbox.example.ts.net:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}},
+                "devbox.example.ts.net:9000": {"Handlers": {"/": {"Proxy": "https://example.com"}}}
             }
         });
         assert_eq!(
-            serve_target(&status, "studio.example.ts.net", 4948),
+            serve_target(&status, "devbox.example.ts.net", 4948),
             Some(4948)
         );
         assert_eq!(
-            serve_target(&status, "studio.example.ts.net", 8443),
+            serve_target(&status, "devbox.example.ts.net", 8443),
             Some(3000)
         );
-        assert_eq!(serve_target(&status, "studio.example.ts.net", 9000), None);
-        assert_eq!(serve_target(&status, "studio.example.ts.net", 1), None);
+        assert_eq!(serve_target(&status, "devbox.example.ts.net", 9000), None);
+        assert_eq!(serve_target(&status, "devbox.example.ts.net", 1), None);
         assert_eq!(serve_target(&serde_json::json!({}), "x", 1), None);
     }
 
@@ -1324,11 +1390,11 @@ mod tests {
     fn no_sdk(_: &str) -> Option<Registration> {
         None
     }
-    fn listener(port: u16) -> Option<PathBuf> {
-        (port == 4948).then(|| PathBuf::from("/p/board"))
+    fn listener(url: &WebUrl) -> Option<PathBuf> {
+        (url.port == 4948).then(|| PathBuf::from("/p/board"))
     }
     fn tailnet(url: &WebUrl) -> Option<u16> {
-        (url.host == "studio.example.ts.net").then_some(url.port)
+        (url.host == "devbox.example.ts.net").then_some(url.port)
     }
     fn no_terminal(_: &str, _: Option<i32>) -> Option<Pane> {
         None
@@ -1362,12 +1428,12 @@ mod tests {
             (parse_url(url)?.origin() == reg.origin).then_some(reg)
         })
     }
-    fn world_listener(port: u16) -> Option<PathBuf> {
+    fn world_listener(url: &WebUrl) -> Option<PathBuf> {
         WORLD.with(|w| {
             w.borrow()
                 .listeners
                 .iter()
-                .find(|(p, _)| *p == port)
+                .find(|(p, _)| *p == url.port)
                 .map(|(_, d)| d.clone())
         })
     }
@@ -1438,9 +1504,9 @@ mod tests {
                 },
             ),
             (
-                "https://studio.ts.net:5173/",
+                "https://devbox.ts.net:5173/",
                 World {
-                    reg: Some(reg("https://studio.ts.net:5173", None, Some("/p/app"))),
+                    reg: Some(reg("https://devbox.ts.net:5173", None, Some("/p/app"))),
                     ..World::default()
                 },
             ),
@@ -1495,7 +1561,7 @@ mod tests {
             ),
             ("http://localhost:9999/", World::default()),
             (
-                "https://studio.ts.net:4321/",
+                "https://devbox.ts.net:4321/",
                 World {
                     listeners: vec![(4321, "/p/app".into())],
                     ..World::default()
@@ -1687,6 +1753,81 @@ mod tests {
             found(&target, &apps),
             Some((PathBuf::from("/p/team-board"), true))
         );
+        // An unbundled dev build has no bundle ID, but its name still finds its checkout.
+        let mut unbundled = bundle.target.clone();
+        unbundled.bundle_id = None;
+        unbundled.app = Some("Rune UI".into());
+        let rune = crate::routing::smart::Candidate {
+            id: "ses_rune".into(),
+            title: "Rune UI".into(),
+            directory: Some(PathBuf::from("/Users/example/code/rune-ui")),
+            repo: None,
+            updated_ms: 0,
+            viewed_ms: None,
+        };
+        assert_eq!(
+            found(&unbundled, &[]),
+            None,
+            "the fixture's sessions don't have that checkout"
+        );
+        assert_eq!(
+            app_checkout(&unbundled, std::slice::from_ref(&rune), &[])
+                .map(|(folder, _)| folder.root),
+            Some(PathBuf::from("/Users/example/code/rune-ui"))
+        );
+    }
+
+    #[test]
+    fn an_opencode_rune_capture_is_about_the_session_not_the_apps_name() {
+        let (mut bundle, saved, _) = fixture(OPENCODE_INTERFACE);
+        bundle.target.app = Some("OpenCode Rune".into());
+        bundle.target.bundle_id = Some("anomaly.opencode-rune".into());
+        let clues = bundle_clues(&bundle, &saved.candidates, &[]);
+        // The app's name no longer leaks "opencode" or "rune" as project words.
+        assert!(
+            !clues
+                .iter()
+                .any(|c| c.source == Source::App && matches!(c.pointer, Pointer::Words { .. })),
+            "no app-name words: {clues:?}"
+        );
+        // It's about OpenCode's own interface or the session it shows, and its own checkout.
+        assert!(clues.iter().any(|c| c.source == Source::Viewed));
+        assert!(clues.iter().any(|c| {
+            c.source == Source::App
+                && matches!(&c.pointer, Pointer::Folder(folder) if folder.root.ends_with("opencode"))
+        }));
+    }
+
+    #[test]
+    fn opencode_rune_and_windows_opencode_are_tools_not_projects() {
+        for id in [
+            "anomaly.opencode-rune",
+            "anomaly.opencode-rune.beta",
+            "com.kitlangton.opencode-rune",
+            "com.kitlangton.opencode-rune-desktop",
+            "ai.opencode.desktop",
+            "opencode.exe",
+            "opencode-desktop.exe",
+            "rune-opencode.exe",
+        ] {
+            assert!(is_opencode(id), "{id}");
+            assert!(is_tool(id), "{id}");
+        }
+        // An explicit `routing.apps` entry for OpenCode is the user's rule, and matches.
+        for id in ["anomaly.opencode-rune", "rune-opencode.exe"] {
+            let apps = vec![(id.to_owned(), PathBuf::from("/code/rune"))];
+            assert_eq!(
+                super::super::policy::app_rule(id, &apps),
+                Some((id.to_owned(), PathBuf::from("/code/rune"))),
+                "{id}"
+            );
+            let clue = super::app_rule_clue(id, &apps).expect("the user's rule");
+            assert_eq!(clue.source, Source::AppRule, "{id}");
+        }
+        // Other apps and near-misses still name their projects.
+        assert!(!is_opencode("anomaly.hex"));
+        assert!(!is_opencode("com.kitlangton.opencode"));
+        assert!(!is_tool("com.example.rune"));
     }
 
     #[test]
@@ -1793,7 +1934,7 @@ mod tests {
         fn apps() -> Vec<(String, PathBuf)> {
             vec![("com.example.board".into(), PathBuf::from("/p/board"))]
         }
-        fn no_tab(_: Option<&str>, _: Option<&str>) -> Option<String> {
+        fn no_tab(_: Option<&str>, _: Option<&str>, _: Option<i32>) -> Option<String> {
             None
         }
         let senses = Senses {
@@ -1823,9 +1964,9 @@ mod tests {
 
     #[test]
     fn a_look_past_its_deadline_skips_what_it_hadnt_begun() {
-        fn slow_tab(_: Option<&str>, _: Option<&str>) -> Option<String> {
+        fn slow_tab(_: Option<&str>, _: Option<&str>, _: Option<i32>) -> Option<String> {
             std::thread::sleep(Duration::from_millis(60));
-            Some("https://studio.example.ts.net:4948/".into())
+            Some("https://devbox.example.ts.net:4948/".into())
         }
         fn terminal(_: &str, _: Option<i32>) -> Option<Pane> {
             panic!("the terminal is looked at after the deadline")
@@ -1845,7 +1986,7 @@ mod tests {
         let live = look_live_by(Some("com.brave.Browser"), None, None, deadline, &senses);
         assert_eq!(
             live.url.as_deref(),
-            Some("https://studio.example.ts.net:4948/")
+            Some("https://devbox.example.ts.net:4948/")
         );
         assert!(live.clues.is_empty(), "the tab came too late to look into");
         assert_eq!(
@@ -1868,7 +2009,7 @@ mod tests {
             terminal: no_terminal,
             ..Senses::default()
         };
-        let url = "https://studio.example.ts.net:4948/board";
+        let url = "https://devbox.example.ts.net:4948/board";
         assert!(url_clues(url, &senses, false).is_empty());
         let clues = url_clues(url, &senses, true);
         assert_eq!(clues.len(), 1);
@@ -1995,7 +2136,7 @@ mod tests {
                 listener_dir: listener,
                 api,
             },
-            tab: |_, _| None,
+            tab: |_, _, _| None,
             own_port: tailnet,
             terminal: pane_sense,
             terminals,
@@ -2139,7 +2280,7 @@ mod tests {
                 listener_dir: listener,
                 api: down,
             },
-            tab: |_, _| None,
+            tab: |_, _, _| None,
             own_port: tailnet,
             terminal: no_terminal,
             terminals: Vec::new,
@@ -2303,12 +2444,12 @@ mod tests {
     #[test]
     fn a_signed_page_beats_a_rule_for_its_whole_host() {
         use super::super::policy::explicit;
-        fn gallery(port: u16) -> Option<PathBuf> {
-            (port == 8444).then(|| GALLERY.with(|g| g.borrow().clone()))
+        fn gallery(url: &WebUrl) -> Option<PathBuf> {
+            (url.port == 8444).then(|| GALLERY.with(|g| g.borrow().clone()))
         }
         fn host_rule() -> Vec<(String, PathBuf)> {
             vec![(
-                "https://studio.example.ts.net:8444".into(),
+                "https://devbox.example.ts.net:8444".into(),
                 PathBuf::from("ses_ruled"),
             )]
         }
@@ -2337,7 +2478,7 @@ mod tests {
                 listener_dir: gallery,
                 api: down,
             },
-            tab: |_, _| None,
+            tab: |_, _, _| None,
             own_port: tailnet,
             terminal: no_terminal,
             servers: Vec::new,
@@ -2348,7 +2489,7 @@ mod tests {
             writes: |_, _, _| Vec::new(),
             executable: |_| None,
         };
-        let url = "https://studio.example.ts.net:8444/2026-01-02-demo/examples/queue/";
+        let url = "https://devbox.example.ts.net:8444/2026-01-02-demo/examples/queue/";
         let mut clues = url_clues(url, &senses, true);
         assert!(clues.iter().any(|c| c.source == Source::Rule));
         let mut candidates = Vec::new();
@@ -2436,7 +2577,7 @@ mod tests {
         });
         let mut evidence = replay(saved, &bundle, &[]);
         look_at_page(
-            Some("https://studio.example.ts.net:4660/"),
+            Some("https://devbox.example.ts.net:4660/"),
             &mut evidence.clues,
             &mut evidence.candidates,
             &page_senses(),
@@ -2447,7 +2588,7 @@ mod tests {
     }
 
     /// Nine captures of the onboarding story (`:4660`, a server running in
-    /// `~/code/home/artifacts/2026-10-20-onboarding/story`) went to HOME, the newest session in
+    /// `~/projects/workspace/artifacts/onboarding-demo/story`) went to HOME, the newest session in
     /// the repository around it. KNOBS wrote the story; HOME's subagent only added its assets.
     #[test]
     fn a_server_running_inside_artifacts_goes_to_whoever_wrote_it() {
