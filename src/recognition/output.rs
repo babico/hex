@@ -1,13 +1,13 @@
 //! Finishing a shortcut capture and submitting its clip to the dictation
 //! worker, including a recording the microphone cut short.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use color_eyre::Result;
 
 use crate::audio::CaptureInstant;
 use crate::desktop::events::{DictationPhase, EventLog, VoiceEvent, VoiceState, now_ms};
-use crate::dictation::audio::DictationAudio;
+use crate::dictation::audio::{DictationAudio, FinishTail};
 use crate::dictation::context::ContextSnapshot;
 use crate::dictation::indicator::DictationIndicatorEvent;
 use crate::dictation::{DictationClip, Finish};
@@ -92,7 +92,7 @@ pub(super) fn salvage_dictation(
 pub(super) fn finish_dictation(
     capture: &DictationAudio,
     ended_at: CaptureInstant,
-    tail: Duration,
+    tail: FinishTail,
     worker: &DictationWorker,
     target: TranscriptionTarget,
     context: &ContextSnapshot,
@@ -111,7 +111,13 @@ pub(super) fn finish_dictation(
                 TranscriptionTarget::RawPaste if salvaged => TranscriptionTarget::RawCopyOnlyPaste,
                 target => target,
             };
-            worker.transcribe(clip, target, context.clone(), stop_phrase)
+            worker.transcribe_released(
+                clip,
+                target,
+                context.clone(),
+                stop_phrase,
+                release_instant(ended_at),
+            )
         },
         device,
         events,
@@ -119,12 +125,21 @@ pub(super) fn finish_dictation(
     )
 }
 
+/// The wall-clock instant of a release recorded at `at` on the capture
+/// clock: the audio timeline and [`CaptureInstant::now`] share one clock, so
+/// how long ago the release was answers where it falls on [`Instant`]'s.
+fn release_instant(at: CaptureInstant) -> Instant {
+    Instant::now()
+        .checked_sub(CaptureInstant::now().duration_since(at))
+        .unwrap_or_else(Instant::now)
+}
+
 /// Finishes the capture and hands its clip to `submit`, which is told
 /// whether the microphone cut the capture short.
 pub(super) fn finish_dictation_with(
     capture: &DictationAudio,
     ended_at: CaptureInstant,
-    tail: Duration,
+    tail: FinishTail,
     submit: impl FnOnce(DictationClip, bool) -> Result<DictationJobId, &'static str>,
     device: &str,
     events: &mut EventLog,
@@ -159,8 +174,9 @@ pub(super) fn finish_dictation_with(
             });
         }
     };
-    // The audio owner already announced a release with a tail.
-    if tail.is_zero() {
+    // The audio owner already announced a release with a tail, or one that
+    // stopped immediately.
+    if tail == FinishTail::After(Duration::ZERO) {
         feedback::play(Tone::DictationStop);
     }
     submit_dictation(

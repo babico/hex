@@ -17,8 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hound::WavReader;
+use rodio::Player;
 use rodio::buffer::SamplesBuffer;
-use rodio::{DeviceSinkBuilder, Player};
 
 /// How often a playing clip checks whether it was replaced or stopped.
 const CHECK_INTERVAL: Duration = Duration::from_millis(16);
@@ -162,11 +162,18 @@ fn decode(file: File) -> Result<Clip, &'static str> {
 fn play(path: &Path, generation: u64) -> Result<(), &'static str> {
     let file = File::open(path).map_err(|_| "The recording is gone.")?;
     let clip = decode(file)?;
-    if GENERATION.load(Ordering::Acquire) != generation {
+    if GENERATION.load(Ordering::Acquire) != generation || crate::audio::audio_output_disabled() {
         return Ok(());
     }
-    let mut sink =
-        DeviceSinkBuilder::open_default_sink().map_err(|_| "No audio output is available.")?;
+    let mut sink = crate::audio::open_default_output_sink().map_err(|error| {
+        tracing::warn!(
+            %error,
+            source = ?std::error::Error::source(&error),
+            path = %path.display(),
+            "could not open the audio output for history playback"
+        );
+        "No audio output is available."
+    })?;
     sink.log_on_drop(false);
     if GENERATION.load(Ordering::Acquire) != generation {
         return Ok(());
@@ -260,5 +267,27 @@ mod tests {
             "only the entry that failed shows its reason"
         );
         assert_eq!(playback.error(7), None);
+    }
+
+    #[test]
+    fn start_validates_recording_and_finishes_silently_without_opening_output() {
+        let directory =
+            std::env::temp_dir().join(format!("hex-playback-silent-{}", crate::history::now_ms()));
+        recordings::write(
+            &directory,
+            11,
+            &Recording::from_samples(vec![0.1, -0.1, 0.2, -0.2]),
+        )
+        .unwrap();
+        let path = recordings::path(&directory, 11);
+        let (woke_tx, woke_rx) = channel();
+        let mut playback = Playback::start(11, &path, move || {
+            let _ = woke_tx.send(());
+        });
+        woke_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(playback.poll());
+        assert!(!playback.playing());
+        assert_eq!(playback.error(11), None);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

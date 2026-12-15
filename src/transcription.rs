@@ -1,14 +1,17 @@
 pub(crate) mod app_model_switching;
 pub(crate) mod artifacts;
+pub(crate) mod auto_languages;
 pub(crate) mod background_priority;
 #[cfg(target_os = "macos")]
 pub(crate) mod benchmark;
+pub(crate) mod cjk_spacing;
 #[cfg(all(
     target_arch = "x86_64",
     any(target_os = "linux", target_os = "windows")
 ))]
 pub(crate) mod cpu_floor;
 pub(crate) mod custom_models;
+pub(crate) mod definitions;
 pub(crate) mod engine;
 pub(crate) mod file_transcript;
 pub(crate) mod found_models;
@@ -17,6 +20,7 @@ pub(crate) mod gguf_header;
 pub(crate) mod gguf_session;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) mod gpu_health;
+pub(crate) mod hf_endpoint;
 pub(crate) mod keyboard_model_switching;
 pub(crate) mod languages;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -24,18 +28,24 @@ pub(crate) mod local_transcriber;
 pub(crate) mod model_benchmarks;
 pub(crate) mod model_details;
 pub(crate) mod models;
+pub(crate) mod other_model;
 pub(crate) mod pause_segmenter;
 pub(crate) mod pieces;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) mod preparation;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) mod prompt_echo;
+pub(crate) mod readiness;
 pub(crate) mod service;
 pub(crate) mod speech_detector;
 pub(crate) mod stream;
+pub(crate) mod stream_tuning;
 pub(crate) mod subtitle_credits;
 pub(crate) mod transcript;
 
 #[cfg(target_os = "macos")]
 use color_eyre::eyre::Result;
+use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "macos")]
 use crate::apple_speech::AppleSpeech;
@@ -47,6 +57,7 @@ use crate::transcription::models::TranscriptionModelId;
 use crate::transcription::models::{
     ModelRuntime, TranscriptionModelId, TranscriptionSelection, validate,
 };
+pub use crate::transcription::transcript::Heard;
 #[cfg(target_os = "macos")]
 pub use crate::transcription::transcript::{Transcript, TranscriptSegment};
 
@@ -54,6 +65,22 @@ pub use crate::transcription::transcript::{Transcript, TranscriptSegment};
 /// has the context to emit the final word and its closing punctuation
 /// (issue 657: sentences lost their full stop or question mark).
 pub(crate) const UNIFIED_ENGLISH_TRAILING_SILENCE_SAMPLES: usize = 6_400;
+
+/// Where a loaded speech model runs, for `hex status` and Settings.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SpeechBackend {
+    /// The backend that runs it: `cpu`, `vulkan`, `cuda`, `rocm`, `metal`, or
+    /// another backend's name.
+    pub kind: String,
+    /// The device as the backend describes it: "AMD Radeon RX 9060 XT" on a
+    /// GPU, or ggml's CPU description (usually the processor name) on the CPU.
+    #[serde(default)]
+    pub device: String,
+    /// This launch runs on the CPU because the GPU crashed twice starting
+    /// (Windows' `gpu-start.pending`, #662).
+    #[serde(default)]
+    pub crash_fallback: bool,
+}
 
 #[cfg(target_os = "macos")]
 pub enum Transcriber {
@@ -101,13 +128,20 @@ impl Transcriber {
 
     /// Transcribe normalized 16 kHz audio. Backend padding is applied once here,
     /// before GGUF chunking or any hex retranscription.
-    pub fn transcribe(&mut self, mut samples: Vec<f32>) -> Result<String> {
+    pub fn transcribe(&mut self, samples: Vec<f32>) -> Result<String> {
+        self.transcribe_with_language(samples)
+            .map(|heard| heard.text)
+    }
+
+    /// [`Self::transcribe`] with the language the model reported hearing;
+    /// Apple Speech reports none.
+    pub fn transcribe_with_language(&mut self, mut samples: Vec<f32>) -> Result<Heard> {
         match self {
             Self::Gguf(model) => {
                 pad_gguf_samples(&mut samples, model.model_id());
-                model.transcribe(&samples)
+                model.transcribe_with_language(&samples)
             }
-            Self::AppleSpeech(model) => model.transcribe(&samples).map(|result| result.text),
+            Self::AppleSpeech(model) => model.transcribe(&samples).map(|result| result.text.into()),
         }
     }
 
@@ -117,29 +151,23 @@ impl Transcriber {
         match self {
             Self::Gguf(model) => {
                 pad_gguf_samples(&mut samples, model.model_id());
-                model
-                    .transcribe_segments(&samples)
-                    .map(|result| Transcript {
-                        text: result.text,
-                        segments: result
-                            .segments
-                            .into_iter()
-                            .map(|segment| TranscriptSegment {
-                                start_ms: segment.t0_ms,
-                                end_ms: segment.t1_ms,
-                                text: segment.text,
-                            })
-                            .collect(),
-                        words: result
-                            .words
-                            .into_iter()
-                            .map(|word| TranscriptSegment {
-                                start_ms: word.t0_ms,
-                                end_ms: word.t1_ms,
-                                text: word.text,
-                            })
-                            .collect(),
-                    })
+                model.transcribe_segments(&samples)
+            }
+            Self::AppleSpeech(model) => model.transcribe(&samples),
+        }
+    }
+
+    /// [`Self::transcribe_segments`] in `language` for this run only. Apple
+    /// Speech keeps the locale it was loaded with.
+    pub fn transcribe_segments_in(
+        &mut self,
+        mut samples: Vec<f32>,
+        language: &str,
+    ) -> Result<Transcript> {
+        match self {
+            Self::Gguf(model) => {
+                pad_gguf_samples(&mut samples, model.model_id());
+                model.transcribe_segments_in(&samples, language)
             }
             Self::AppleSpeech(model) => model.transcribe(&samples),
         }
@@ -208,6 +236,14 @@ impl WarmTranscriber {
         })
     }
 
+    pub(crate) fn model_id(&self) -> Option<TranscriptionModelId> {
+        match &self.active {
+            Some(Transcriber::Gguf(model)) => model.model_id(),
+            Some(Transcriber::AppleSpeech(_)) => Some(TranscriptionModelId::AppleSpeech),
+            None => None,
+        }
+    }
+
     /// The selection of the warm model when it is a GGUF model.
     pub(crate) fn gguf_selection(&self) -> Option<&TranscriptionSelection> {
         match &self.active {
@@ -235,11 +271,36 @@ impl WarmTranscriber {
         }
     }
 
+    /// Whether the warm model streams with Parakeet's buffered chunk menus,
+    /// whose first-word timestamp lags its audio.
+    pub(crate) fn streams_buffered_parakeet(&mut self) -> bool {
+        match &mut self.active {
+            Some(Transcriber::Gguf(model)) => model.streams_buffered_parakeet(),
+            _ => false,
+        }
+    }
+
     /// Stream options of the warm model, when it can stream on its device.
     pub(crate) fn stream_options(&self) -> Option<&transcribe_cpp::StreamOptions> {
         match &self.active {
             Some(Transcriber::Gguf(model)) => model.stream_options(),
             _ => None,
+        }
+    }
+
+    /// Whether the warm model's family can stream on some device.
+    pub(crate) fn supports_streaming(&self) -> bool {
+        match &self.active {
+            Some(Transcriber::Gguf(model)) => model.supports_streaming(),
+            _ => false,
+        }
+    }
+
+    /// Re-probes the live stream when Labs › Faster live text or an env
+    /// override changed, so the next capture streams with it.
+    pub(crate) fn refresh_stream(&mut self) {
+        if let Some(Transcriber::Gguf(model)) = &mut self.active {
+            model.refresh_stream();
         }
     }
 
@@ -255,6 +316,12 @@ impl WarmTranscriber {
                 "the active transcriber cannot stream".into(),
             )),
         }
+    }
+
+    /// Brings the loaded model's weights back before a dictation's audio
+    /// arrives (see [`Transcriber::prewarm`]); nothing loaded, nothing to warm.
+    pub(crate) fn prewarm(&mut self) -> Result<()> {
+        self.active.as_mut().map_or(Ok(()), Transcriber::prewarm)
     }
 
     /// The loaded model, without switching or loading one.

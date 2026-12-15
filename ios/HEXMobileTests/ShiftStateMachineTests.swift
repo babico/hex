@@ -65,20 +65,43 @@ final class ShiftStateMachineTests: XCTestCase {
         var shift = ShiftStateMachine()
         shift.shiftDown(now: 0)
         shift.shiftUp()
-        shift.shiftDown(now: 0.31)
+        shift.shiftDown(now: 0.36)
         shift.shiftUp()
         XCTAssertEqual(shift.state, .off)
     }
 
-    func testDoubleTapFromAutoCapsLocks() {
+    func testDoubleTapFromAutoCapsLocksCapsLock() {
         var shift = ShiftStateMachine()
         shift.refreshAutoCapitalization(true)
         shift.shiftDown(now: 0)
         shift.shiftUp()
-        XCTAssertEqual(shift.state, .off, "one tap clears auto-caps")
-        shift.shiftDown(now: 0.15)
+        XCTAssertEqual(shift.state, .off, "first tap clears auto-caps")
+        shift.shiftDown(now: 0.2)
         shift.shiftUp()
-        XCTAssertEqual(shift.state, .locked)
+        XCTAssertEqual(shift.state, .locked, "quick second tap locks caps lock like iOS and Android")
+    }
+
+    func testSlowSecondTapAfterClearingAutoCapsTurnsOnOneShotShift() {
+        var shift = ShiftStateMachine()
+        shift.refreshAutoCapitalization(true)
+        shift.shiftDown(now: 0)
+        shift.shiftUp()
+        XCTAssertEqual(shift.state, .off)
+        shift.shiftDown(now: 0.5)
+        shift.shiftUp()
+        XCTAssertEqual(shift.state, .on, "slow second tap is one-shot user shift, not caps lock")
+        XCTAssertTrue(shift.isUserShift)
+    }
+
+    func testRefreshAutoCapitalizationFalsePreservesManualShift() {
+        var shift = ShiftStateMachine()
+        shift.shiftDown(now: 0)
+        shift.shiftUp()
+        XCTAssertEqual(shift.state, .on)
+        XCTAssertTrue(shift.isUserShift)
+        shift.refreshAutoCapitalization(false)
+        XCTAssertEqual(shift.state, .on, "host echo refresh must leave manual shift alone")
+        XCTAssertTrue(shift.isUserShift)
     }
 
     func testAutoCapsLeavesAHeldShiftAlone() {
@@ -86,6 +109,37 @@ final class ShiftStateMachineTests: XCTestCase {
         shift.shiftDown(now: 0)
         shift.refreshAutoCapitalization(false)
         XCTAssertTrue(shift.isUppercase)
+    }
+
+    /// Auto-capitalization's shift is not a shift you pressed: caps lock and your own press are
+    /// `isUserShift`, and only those type the Dvorak punctuation keys' symbols.
+    func testAutoCapsIsNotAUserShift() {
+        var shift = ShiftStateMachine()
+        shift.refreshAutoCapitalization(true)
+        XCTAssertTrue(shift.isUppercase)
+        XCTAssertFalse(shift.isUserShift)
+        shift.didType()
+        XCTAssertFalse(shift.isUserShift)
+
+        shift.shiftDown(now: 0)
+        XCTAssertTrue(shift.isUserShift, "a press")
+        shift.didType()
+        shift.shiftUp()
+        shift.shiftDown(now: 1)
+        shift.shiftUp()
+        XCTAssertEqual(shift.state, .on)
+        XCTAssertTrue(shift.isUserShift, "one-shot from a tap")
+        shift.didType()
+        XCTAssertFalse(shift.isUserShift)
+
+        shift.refreshAutoCapitalization(true)
+        XCTAssertFalse(shift.isUserShift, "auto-caps again")
+        shift.shiftDown(now: 5)
+        shift.shiftUp()
+        shift.shiftDown(now: 5.1)
+        shift.shiftUp()
+        XCTAssertEqual(shift.state, .locked)
+        XCTAssertTrue(shift.isUserShift, "caps lock")
     }
 
     // MARK: - Auto-capitalization
@@ -123,6 +177,10 @@ final class ShiftStateMachineTests: XCTestCase {
         XCTAssertTrue(AutoCapitalization.shouldCapitalize(mode: .allCharacters, before: "abc", hasText: true))
         XCTAssertTrue(AutoCapitalization.shouldCapitalize(mode: .words, before: "Jane ", hasText: true))
         XCTAssertFalse(AutoCapitalization.shouldCapitalize(mode: .words, before: "Ja", hasText: true))
+        // Greek's ; is its question mark: the system Greek keyboard capitalizes after "; ".
+        XCTAssertTrue(AutoCapitalization.shouldCapitalize(mode: .sentences, before: "Τι κάνεις; ", hasText: true, language: .greek))
+        XCTAssertTrue(AutoCapitalization.shouldCapitalize(mode: .sentences, before: "Τι κάνεις\u{037E} ", hasText: true, language: .greek))
+        XCTAssertFalse(AutoCapitalization.shouldCapitalize(mode: .sentences, before: "first; ", hasText: true))
         XCTAssertEqual(AutoCapitalization.Mode(UITextAutocapitalizationType.none), .none)
         XCTAssertEqual(AutoCapitalization.Mode(nil), .sentences)
     }
@@ -132,6 +190,18 @@ final class ShiftStateMachineTests: XCTestCase {
     func testDoubleSpaceAfterAWordTypesAPeriod() {
         XCTAssertTrue(DoubleSpacePeriod.shouldReplace(before: "late ", lastSpaceAt: 10, now: 10.2))
         XCTAssertTrue(DoubleSpacePeriod.shouldReplace(before: "at 7 ", lastSpaceAt: 10, now: 10.35))
+    }
+
+    /// A closing mark before the first space counts too: "(like this)␣␣" typed no period while
+    /// only a letter or digit did.
+    func testDoubleSpaceAfterAClosingMarkTypesAPeriod() {
+        XCTAssertTrue(DoubleSpacePeriod.shouldReplace(before: "(like this) ", lastSpaceAt: 10, now: 10.2))
+        XCTAssertTrue(DoubleSpacePeriod.shouldReplace(before: "[like this] ", lastSpaceAt: 10, now: 10.2))
+        XCTAssertTrue(DoubleSpacePeriod.shouldReplace(before: "\u{201C}like this\u{201D} ", lastSpaceAt: 10, now: 10.2))
+        XCTAssertTrue(DoubleSpacePeriod.shouldReplace(before: "don\u{2019}t ", lastSpaceAt: 10, now: 10.2))
+        XCTAssertTrue(DoubleSpacePeriod.shouldReplace(before: "\"like this\" ", lastSpaceAt: 10, now: 10.2))
+        XCTAssertTrue(DoubleSpacePeriod.shouldReplace(before: "'like this' ", lastSpaceAt: 10, now: 10.2))
+        XCTAssertFalse(DoubleSpacePeriod.shouldReplace(before: "(like this, ", lastSpaceAt: 10, now: 10.2), "after a comma")
     }
 
     func testDoubleSpaceEdgeCases() {
@@ -169,9 +239,14 @@ final class ShiftStateMachineTests: XCTestCase {
         XCTAssertEqual(KeyboardFieldRouting.route(for: nil), .keys(.text, initialLayer: .letters))
         XCTAssertEqual(KeyboardFieldRouting.route(for: .URL), .keys(.url, initialLayer: .letters))
         XCTAssertEqual(KeyboardFieldRouting.route(for: .emailAddress), .keys(.email, initialLayer: .letters))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .webSearch), .keys(.webSearch, initialLayer: .letters))
         XCTAssertEqual(KeyboardFieldRouting.route(for: .numbersAndPunctuation), .keys(.text, initialLayer: .numbers))
-        XCTAssertEqual(KeyboardFieldRouting.route(for: .numberPad), .handOff)
-        XCTAssertEqual(KeyboardFieldRouting.route(for: .decimalPad), .handOff)
-        XCTAssertEqual(KeyboardFieldRouting.route(for: .asciiCapableNumberPad), .handOff)
+        // Hex's own pads: nothing goes to the next keyboard any more, on any iPhone or posture.
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .numberPad), .keys(.numberPad, initialLayer: .numbers))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .asciiCapableNumberPad), .keys(.numberPad, initialLayer: .numbers))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .decimalPad), .keys(.decimalPad, initialLayer: .numbers))
+        // iOS keeps these for its own keyboards (iOS 26.5 and 27.2); Apple's shows letters for the second.
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .phonePad), .keys(.numberPad, initialLayer: .numbers))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .namePhonePad), .keys(.text, initialLayer: .letters))
     }
 }

@@ -44,6 +44,8 @@ final class TypingLogger {
         var showsGlobe: Bool
         var horizontalInset: CGFloat
         var placement: HexKeyPlacement
+        var language: KeyboardLanguage
+        var letters: KeyboardLetterLayout
 
         init(_ layout: KeyboardLayout) {
             width = layout.width
@@ -53,6 +55,8 @@ final class TypingLogger {
             showsGlobe = layout.showsGlobe
             horizontalInset = layout.horizontalInset
             placement = HexKeyPlacement.current
+            language = layout.language
+            letters = layout.letters
         }
     }
 
@@ -216,6 +220,7 @@ final class TypingLogger {
             TypingLogField("globe", .bool(layout.showsGlobe)),
             TypingLogField("hexPlacement", .string(HexKeyPlacement.current.rawValue)),
             TypingLogField("language", .string(layout.language.rawValue)),
+            TypingLogField("letters", .string(layout.letters.rawValue)),
         ]
         if current.shiftHeld {
             fields.insert(TypingLogField("shiftHeld", .bool(true)), at: 4)
@@ -226,18 +231,19 @@ final class TypingLogger {
     nonisolated private static func layoutDetail(_ layout: KeyboardLayout) -> [TypingLogField] {
         let m = layout.metrics
         let strip = layout.stripFrame
-        let slotWidth = strip.width / 3
-        let slots = (0..<3).map { index in
-            TypingLogValue.rect(CGRect(x: strip.minX + CGFloat(index) * slotWidth, y: strip.minY, width: slotWidth, height: strip.height))
-        }
+        let slots = layout.stripSlotFrames.map { TypingLogValue.rect($0) }
         let keys = layout.keys.map { key in
-            TypingLogValue.object([
+            var fields = [
                 TypingLogField("id", .string(keyID(key.kind))),
                 TypingLogField("label", .string(key.label)),
                 TypingLogField("row", .int(key.row)),
                 TypingLogField("frame", .rect(key.frame)),
                 TypingLogField("hitFrame", .rect(key.hitFrame)),
-            ])
+            ]
+            if let gap = key.gapHitFrame {
+                fields.append(TypingLogField("gapHitFrame", .rect(gap)))
+            }
+            return TypingLogValue.object(fields)
         }
         return [
             TypingLogField("letterWidth", .pt(layout.letterWidth)),
@@ -297,7 +303,7 @@ final class TypingLogger {
         }
         if let under, under.kind != key?.kind {
             fields.append(TypingLogField("under", .string(Self.keyID(under.kind))))
-        } else if under == nil, phase == .ended || phase == .cancelled, key != nil {
+        } else if under == nil, phase != .moved, key != nil {
             fields.append(TypingLogField("under", .null))
         }
         emit("touch", fields)
@@ -313,6 +319,23 @@ final class TypingLogger {
     /// A tap on the strip, the Hex key or its menu, an accent picker, or the trackpad.
     func ui(_ action: String, _ fields: [TypingLogField] = []) {
         emit("ui", [TypingLogField("action", .string(action))] + fields)
+    }
+
+    /// Subscribes `logger` to `typing_model` lifecycle events while recording, or clears the
+    /// observer when nil or skipped. Runs synchronously when already on the main thread so a
+    /// `memory_warning` event lands before an immediate `flush()`.
+    static func observeTypingModel(_ logger: TypingLogger?, on model: KeyboardNeuralLM) {
+        guard let logger, logger.isRecording else {
+            model.setLifecycleObserver(nil)
+            return
+        }
+        model.setLifecycleObserver { [weak logger] event in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { logger?.ui("typing_model", event.logFields) }
+            } else {
+                Task { @MainActor in logger?.ui("typing_model", event.logFields) }
+            }
+        }
     }
 
     /// The suggestions the strip shows. Written lazily: before the next touch goes down,
@@ -347,8 +370,14 @@ final class TypingLogger {
                 fields.append(TypingLogField("auto", .bool(auto)))
             case .secondary:
                 fields.append(TypingLogField("kind", .string("secondary")))
+            case .nextWord:
+                fields.append(TypingLogField("kind", .string("next_word")))
             case .emoji:
                 fields.append(TypingLogField("kind", .string("emoji")))
+            case .swiped:
+                fields.append(TypingLogField("kind", .string("swiped")))
+            case .revert:
+                fields.append(TypingLogField("kind", .string("revert")))
             }
             return .object(fields)
         })
@@ -463,6 +492,7 @@ final class TypingLogger {
         case .hex: "hex"
         case .globe: "globe"
         case .emoji: "emoji"
+        case .dismiss: "dismiss"
         }
     }
 
@@ -479,6 +509,9 @@ final class TypingLogger {
         case .text: "text"
         case .url: "url"
         case .email: "email"
+        case .webSearch: "webSearch"
+        case .numberPad: "numberPad"
+        case .decimalPad: "decimalPad"
         }
     }
 

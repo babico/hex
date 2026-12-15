@@ -22,8 +22,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::continuation::{Continuation, InputActivity};
 use crate::dictation::paste_target::is_shell_target;
-
-const CLIPBOARD_RESTORE_DELAY: Duration = Duration::from_millis(500);
+use crate::paste::clipboard_restore::{
+    CLIPBOARD_RESTORE_DELAY, ClipboardRestore as SharedClipboardRestore, RestoreDecision,
+};
 
 /// How long a paste waits for the window its capture started in to come back
 /// to the front, and how often it asks.
@@ -181,6 +182,18 @@ impl CaptureWindow {
             })
         }
     }
+
+    #[cfg(test)]
+    pub(crate) const fn for_test(window: isize, pid: u32) -> Self {
+        Self { window, pid }
+    }
+}
+
+/// Whether the window that got a paste is still the one in front, so a
+/// keystroke meant for it cannot reach another. Unknown on either side
+/// counts as moved.
+fn still_in_front(pasted_into: Option<CaptureWindow>, now: Option<CaptureWindow>) -> bool {
+    pasted_into.is_some() && pasted_into == now
 }
 
 /// The window's class name, empty when Windows has none to give.
@@ -217,37 +230,7 @@ pub struct WindowsPaster {
     continuation: Continuation,
 }
 
-#[derive(Default)]
-struct ClipboardRestore {
-    generation: u64,
-    original: Option<ClipboardSnapshot>,
-    last_sequence: Option<u32>,
-}
-
-impl ClipboardRestore {
-    fn register(
-        &mut self,
-        previous: Option<ClipboardSnapshot>,
-        previous_sequence: u32,
-        inserted_sequence: u32,
-    ) -> u64 {
-        self.generation = self.generation.wrapping_add(1);
-        if self.last_sequence != Some(previous_sequence) {
-            self.original = previous;
-        }
-        self.last_sequence = Some(inserted_sequence);
-        self.generation
-    }
-
-    /// Labs › Keep dictation on clipboard: the paste stays on the clipboard,
-    /// so no earlier snapshot may come back and any pending restore stands
-    /// down.
-    fn keep(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.original = None;
-        self.last_sequence = None;
-    }
-}
+type ClipboardRestore = SharedClipboardRestore<ClipboardSnapshot, u32>;
 
 impl WindowsPaster {
     pub fn new(paste_with_shift: Arc<AtomicBool>, activity: InputActivity) -> Result<Self> {
@@ -263,14 +246,18 @@ impl WindowsPaster {
 
     /// Pastes `text`, with Ctrl+Shift+V when `shift` asks for it or the
     /// saved Terminal paste setting is on. Java games still take Ctrl+V.
-    /// `return_to` is the window the capture started in: the desktop or a
-    /// taskbar takes no paste, so Hex returns there first and, when it can't,
-    /// leaves the transcript on the clipboard instead of sending it nowhere.
+    /// `return_to` is the window the capture started in: the desktop, a
+    /// taskbar, or the taskbar's overflow flyout takes no paste, so Hex
+    /// returns there first and, when it can't, leaves the transcript on the
+    /// clipboard instead of sending it nowhere.
+    /// `standalone` pastes the text without joining the previous dictation
+    /// and records no continuation for the next one (Labs › Signature).
     pub fn paste(
         &mut self,
         text: &str,
         shift: bool,
         return_to: Option<CaptureWindow>,
+        standalone: bool,
     ) -> Result<Paste> {
         if text.trim().is_empty() {
             return Err(eyre!("refusing to paste an empty transcript"));
@@ -322,7 +309,7 @@ impl WindowsPaster {
             ));
         }
         let copied = target.is_shell();
-        let text = if copied {
+        let text = if copied || standalone {
             plain.to_string()
         } else {
             text_to_paste(&self.continuation, revision, plain)
@@ -351,7 +338,8 @@ impl WindowsPaster {
         if copied {
             // Nothing in front takes a paste: the words stay on the
             // clipboard for Paste Last or a manual Ctrl+V instead of being
-            // sent to the desktop or taskbar and lost.
+            // sent to the desktop, a taskbar, or the taskbar's overflow
+            // flyout and lost.
             restore.keep();
             drop(restore);
             tracing::warn!(
@@ -379,13 +367,18 @@ impl WindowsPaster {
             shift_paste(shift, self.paste_with_shift.load(Ordering::Relaxed)),
         );
         if let Err(error) = send_paste_shortcut(shift) {
-            if let Some(generation) = generation {
-                restore_clipboard_generation(&self.clipboard_restore, generation);
-            }
+            // Windows refused the chord, so nothing was pasted: the
+            // transcript stays on the clipboard for a manual Ctrl+V or Paste
+            // Last instead of the old clipboard coming back over it (#2975).
+            self.clipboard_restore
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .keep();
             return Err(error);
         }
-        // Only a paste that reached the app is continued by the next one.
-        self.continuation.record(revision, true, text);
+        // Only a paste that reached the app is continued by the next one, and
+        // a standalone paste ends the continuation instead.
+        self.continuation.record(revision, !standalone, text);
         let Some(generation) = generation else {
             return Ok(Paste::Sent);
         };
@@ -404,12 +397,22 @@ impl WindowsPaster {
 
     /// Labs › YOLO mode: one press of Return after a paste, once
     /// the paste has had [`crate::dictation::yolo_mode::SETTLE`] to land.
-    pub fn press_return(&mut self) -> Result<()> {
+    /// Returns whether Return went: when another window came to the front
+    /// during the wait, the text stays unsent rather than Return reaching
+    /// that window.
+    pub fn press_return(&mut self) -> Result<bool> {
+        let pasted_into = CaptureWindow::read();
         // Return sends the message, so the next dictation starts a new one,
         // as macOS's Send mode ends its continuation.
         self.continuation.clear();
         thread::sleep(crate::dictation::yolo_mode::SETTLE);
         wait_for_conflicting_modifiers();
+        if !still_in_front(pasted_into, CaptureWindow::read()) {
+            tracing::info!(
+                "YOLO mode skipped Return: the window that got the paste left the front"
+            );
+            return Ok(false);
+        }
         let scan = foreground_scan_code(VK_RETURN);
         let inputs = [
             keyboard_input(VK_RETURN, scan, 0),
@@ -418,11 +421,14 @@ impl WindowsPaster {
         let sent = send_inputs(&inputs);
         if sent != inputs.len() as u32 {
             send_inputs(&inputs[1..]);
-            return Err(eyre!(
-                "Windows accepted only {sent} of 2 synthetic Return events; an elevated target window may reject input"
-            ));
+            tracing::warn!(
+                sent,
+                total = inputs.len(),
+                "Windows rejected synthetic Return input; an elevated window or security software may block it"
+            );
+            return Err(eyre!("Windows blocked Hex's Return key"));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Labs › Copy dictation only: leaves `text` on the clipboard for the
@@ -464,19 +470,11 @@ fn restore_clipboard_generation(clipboard_restore: &Arc<Mutex<ClipboardRestore>>
     let mut restore = clipboard_restore
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if restore.generation != generation {
-        return;
-    }
-    if restore.last_sequence != Some(clipboard_sequence()) {
-        restore.original = None;
-        restore.last_sequence = None;
-        return;
-    }
-    let Some(snapshot) = restore.original.take() else {
-        restore.last_sequence = None;
+    let RestoreDecision::Restore(snapshot) =
+        restore.decide_restore(generation, |&seq| clipboard_sequence() == seq)
+    else {
         return;
     };
-    restore.last_sequence = None;
     let result = arboard::Clipboard::new()
         .wrap_err("could not reopen the Windows clipboard")
         .and_then(|mut clipboard| snapshot.restore(&mut clipboard));
@@ -490,12 +488,45 @@ fn restore_clipboard_generation(clipboard_restore: &Arc<Mutex<ClipboardRestore>>
 /// presses and releases itself) into a different shortcut. A held Ctrl
 /// is harmless, so the user may keep it down after finishing with a chord.
 fn wait_for_conflicting_modifiers() {
-    while [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
-        .into_iter()
-        .any(key_down)
-    {
-        thread::sleep(Duration::from_millis(10));
+    wait_for_modifiers(
+        MODIFIER_WAIT_LIMIT,
+        || {
+            [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+                .into_iter()
+                .any(key_down)
+        },
+        crate::windows::input::dictation_held,
+        Duration::from_millis(10),
+    );
+}
+
+/// How long a paste waits for Shift, Alt, or Windows to come up when no
+/// dictation shortcut holds them, as on Linux.
+const MODIFIER_WAIT_LIMIT: Duration = Duration::from_secs(2);
+
+/// Waits while `held` reads a modifier down. A held dictation shortcut
+/// belongs to a newer capture, so the paste waits as long as it is down;
+/// otherwise it goes ahead after `limit`, rather than holding the paste
+/// worker and the clipboard lock for a modifier that never reads as up
+/// (#3253).
+fn wait_for_modifiers(
+    limit: Duration,
+    held: impl Fn() -> bool,
+    shortcut_held: impl Fn() -> bool,
+    poll: Duration,
+) -> bool {
+    let began = Instant::now();
+    while held() {
+        if began.elapsed() >= limit && !shortcut_held() {
+            tracing::warn!(
+                waited_ms = began.elapsed().as_millis() as u64,
+                "modifiers still read as held with no Hex shortcut down; pasting anyway"
+            );
+            return false;
+        }
+        thread::sleep(poll);
     }
+    true
 }
 
 /// Ctrl plus `key` (Ctrl+Shift plus `key` with `shift`), leaving a Ctrl the
@@ -544,9 +575,10 @@ fn key_down(key: u16) -> bool {
     unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
 }
 
-/// Whether `window` is the desktop or a taskbar rather than a window a paste
-/// can land in. The window is not in front, so the foreground thread's focus
-/// says nothing about it: its class and process alone decide.
+/// Whether `window` is the desktop, a taskbar, or the taskbar's overflow
+/// flyout rather than a window a paste can land in. The window is not in
+/// front, so the foreground thread's focus says nothing about it: its class
+/// and process alone decide.
 pub(crate) fn is_shell_window(window: HWND) -> bool {
     if window.is_null() {
         return true;
@@ -610,10 +642,12 @@ fn send_paste_shortcut(shift: bool) -> Result<()> {
             .copied()
             .collect::<Vec<_>>();
         send_inputs(&cleanup);
-        return Err(eyre!(
-            "Windows accepted only {sent} of {} synthetic paste events; an elevated target window may reject input",
-            inputs.len()
-        ));
+        tracing::warn!(
+            sent,
+            total = inputs.len(),
+            "Windows rejected synthetic paste input; an elevated window or security software may block it"
+        );
+        return Err(eyre!(crate::paste::WINDOWS_PASTE_BLOCKED));
     }
     Ok(())
 }
@@ -648,6 +682,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn return_goes_only_to_the_window_that_got_the_paste() {
+        let a = Some(CaptureWindow::for_test(1, 10));
+        assert!(still_in_front(a, a));
+        // Another window, even in the same process.
+        assert!(!still_in_front(a, Some(CaptureWindow::for_test(2, 10))));
+        // A reused handle now owned by another process.
+        assert!(!still_in_front(a, Some(CaptureWindow::for_test(1, 11))));
+        // Nothing in front, before or after.
+        assert!(!still_in_front(a, None));
+        assert!(!still_in_front(None, None));
+    }
+
+    #[test]
+    fn a_modifier_that_never_reads_up_stops_holding_the_paste() {
+        let limit = Duration::from_millis(30);
+        let poll = Duration::from_millis(1);
+        // No dictation shortcut down: the paste goes ahead after the limit.
+        assert!(!wait_for_modifiers(limit, || true, || false, poll));
+        // A newer capture's shortcut holds it until the modifiers come up.
+        let reads = std::cell::Cell::new(0);
+        let held = || {
+            reads.set(reads.get() + 1);
+            reads.get() < 60
+        };
+        assert!(wait_for_modifiers(limit, held, || true, poll));
+        // Modifiers already up never wait.
+        assert!(wait_for_modifiers(limit, || false, || false, poll));
+    }
+
+    #[test]
     fn back_to_back_dictations_join_until_input_breaks_the_session() {
         let activity = InputActivity::default();
         let mut continuation = Continuation::default();
@@ -674,10 +738,13 @@ mod tests {
         let second = restore.register(Some(ClipboardSnapshot::Text("first paste".into())), 11, 12);
 
         assert_ne!(first, second);
-        assert_eq!(restore.last_sequence, Some(12));
         assert!(matches!(
-            restore.original.as_ref(),
-            Some(ClipboardSnapshot::Text(text)) if text == "original"
+            restore.decide_restore(first, |_| true),
+            RestoreDecision::Superseded
+        ));
+        assert!(matches!(
+            restore.decide_restore(second, |&seq| seq == 12),
+            RestoreDecision::Restore(ClipboardSnapshot::Text(text)) if text == "original"
         ));
     }
 
@@ -688,9 +755,10 @@ mod tests {
 
         restore.keep();
 
-        assert_ne!(restore.generation, generation);
-        assert!(restore.original.is_none());
-        assert_eq!(restore.last_sequence, None);
+        assert!(matches!(
+            restore.decide_restore(generation, |_| true),
+            RestoreDecision::Superseded
+        ));
     }
 
     #[test]
@@ -698,10 +766,12 @@ mod tests {
         let mut restore = ClipboardRestore::default();
         restore.register(Some(ClipboardSnapshot::Text("old".into())), 1, 2);
 
-        restore.register(None, 10, 11);
+        let generation = restore.register(None, 10, 11);
 
-        assert_eq!(restore.last_sequence, Some(11));
-        assert!(restore.original.is_none());
+        assert!(matches!(
+            restore.decide_restore(generation, |&seq| seq == 11),
+            RestoreDecision::NothingToRestore
+        ));
     }
 
     #[test]

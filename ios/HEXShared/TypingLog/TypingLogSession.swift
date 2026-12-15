@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import UIKit
 
@@ -11,13 +12,25 @@ nonisolated struct TypingLogSettings {
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = KeyboardBridge.sharedDefaults) {
         self.defaults = defaults
     }
 
     var isEnabled: Bool {
         get { defaults?.bool(forKey: Self.enabledKey) ?? false }
         nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
+    }
+
+    /// Set once `turnOffOnce()` has run; a later version turns it off again under a new key.
+    static let turnedOffKey = "migrations.typingLogsOff.v1"
+
+    /// Once per App Group (Nov 2026): Record typing logs goes off for everyone who had it on.
+    /// The logs already recorded stay, and so does the switch in Settings › Privacy › Advanced,
+    /// which turns it back on for good.
+    func turnOffOnce() {
+        guard let defaults, !defaults.bool(forKey: Self.turnedOffKey) else { return }
+        if isEnabled { isEnabled = false }
+        defaults.set(true, forKey: Self.turnedOffKey)
     }
 
     static let launchArgument = "--experiment-typing-logs"
@@ -98,6 +111,28 @@ extension TypingLogTraits {
         isSecure = traits.isSecureTextEntry ?? false
         enablesReturnKeyAutomatically = traits.enablesReturnKeyAutomatically ?? false
         self.document = document?.uuidString
+    }
+
+    /// `UITextDocumentProxy.documentIdentifier`, or nil while UIKit has none. UIKit declares it
+    /// non-optional, but the keyboard's proxy returns nil early on (in `viewDidLoad`, and at
+    /// times later), and reading that nil as Swift's `UUID` traps (Debug keyboard crashes in
+    /// `viewDidLoad` and on a field change). Read through key-value coding instead.
+    static func documentIdentifier(of proxy: AnyObject) -> UUID? {
+        guard let object = proxy as? NSObject,
+              object.responds(to: NSSelectorFromString("documentIdentifier")) else { return nil }
+        return object.value(forKey: "documentIdentifier") as? UUID
+    }
+
+    /// Whether `next` is another field, or this field with other traits. A document UIKit
+    /// couldn't name yet (nil) matches any, so a field isn't split in two when it's named.
+    func isOtherField(than next: TypingLogTraits) -> Bool {
+        var current = self
+        var next = next
+        if current.document == nil || next.document == nil {
+            current.document = nil
+            next.document = nil
+        }
+        return current.signature != next.signature
     }
 
     static func name(_ type: UIKeyboardType) -> String {
@@ -274,6 +309,33 @@ nonisolated struct TypingLogSessionInfo: Sendable {
             TypingLogField("inputMode", .text(inputMode)),
             TypingLogField("fullAccess", .bool(fullAccess)),
             TypingLogField("settings", .object(settings)),
+        ]
+    }
+
+    /// Instant process memory headroom in whole megabytes (`0` when unlimited, e.g. simulator).
+    static var availableMemoryMB: Int {
+        Int(os_proc_available_memory()) / TypingLMBudget.megabyte
+    }
+
+    /// Adaptive touch and Smart context autocorrect fields appended to `session_start.settings`.
+    static func adaptiveAndSmartContextSettings(
+        adaptiveTouch: Bool,
+        adaptiveTouchActive: Bool,
+        adaptiveTouchHitTest: Bool,
+        smartContextAutocorrect: Bool,
+        smartContextModelInstalled: Bool,
+        smartContextEligible: Bool,
+        smartContextStatus: KeyboardNeuralLM.Status,
+        keyboardAvailMB: Int = availableMemoryMB
+    ) -> [TypingLogField] {
+        [
+            TypingLogField("adaptiveTouch", .bool(adaptiveTouch)),
+            TypingLogField("adaptiveTouchActive", .bool(adaptiveTouchActive)),
+            TypingLogField("adaptiveTouchHitTest", .bool(adaptiveTouchHitTest)),
+            TypingLogField("smartContextAutocorrect", .bool(smartContextAutocorrect)),
+            TypingLogField("smartContextModelInstalled", .bool(smartContextModelInstalled)),
+            TypingLogField("smartContextState", .string(smartContextEligible ? smartContextStatus.logName : "ineligible")),
+            TypingLogField("keyboardAvailMB", .int(keyboardAvailMB)),
         ]
     }
 

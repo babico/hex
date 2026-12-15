@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,11 +18,11 @@ pub const LASER_MS: u64 = 420;
 /// Keyframes any capture may fill from ordinary events.
 pub const BASE_KEYFRAMES: usize = 6;
 
-/// Maximum keyframes selected for a contact sheet.
+/// Ordinary keyframe budget ceiling. Distinct marked screens may overflow it so ink is never lost.
 pub const MAX_KEYFRAMES: usize = 12;
 
 /// Keyframes a capture of this length may use: `BASE_KEYFRAMES` up to 40 s, then one more per
-/// 20 s, up to `MAX_KEYFRAMES` at 2:20. Each image costs a reading model ~1–1.5k tokens.
+/// 20 s, up to `MAX_KEYFRAMES` at 2:20. This is a soft limit for distinct marked screens.
 pub fn keyframe_budget(duration_ms: u64) -> usize {
     (BASE_KEYFRAMES + duration_ms.saturating_sub(20_000) as usize / 20_000).min(MAX_KEYFRAMES)
 }
@@ -51,21 +52,25 @@ pub fn format_length(ms: u64) -> String {
 pub fn parse_clock_ms(input: &str) -> Option<u64> {
     let trimmed = input.trim();
     if let Some((mins, secs)) = trimmed.split_once(':') {
-        let m: u64 = mins.parse().ok()?;
-        let s: f64 = secs.parse().ok()?;
-        if !s.is_finite() || s < 0.0 {
-            return None;
-        }
-        Some(m * 60_000 + (s * 1_000.0).round() as u64)
+        let minutes: u64 = mins.parse().ok()?;
+        let seconds: f64 = secs.parse().ok()?;
+        // Minutes are only bounded by the input, so absurd ones read as no
+        // time instead of overflowing the millisecond clock.
+        minutes
+            .checked_mul(60_000)?
+            .checked_add(seconds_ms(seconds)?)
     } else if let Some(ms_str) = trimmed.strip_suffix("ms") {
         ms_str.trim().parse().ok()
     } else {
-        let s: f64 = trimmed.strip_suffix('s').unwrap_or(trimmed).parse().ok()?;
-        if !s.is_finite() || s < 0.0 {
-            return None;
-        }
-        Some((s * 1_000.0).round() as u64)
+        seconds_ms(trimmed.strip_suffix('s').unwrap_or(trimmed).parse().ok()?)
     }
+}
+
+/// A seconds value as milliseconds, refusing what the clock can't hold: NaN,
+/// infinities, negatives, and anything at or past `u64`'s own range.
+fn seconds_ms(seconds: f64) -> Option<u64> {
+    let ms = (seconds * 1_000.0).round();
+    (ms.is_finite() && ms >= 0.0 && ms < u64::MAX as f64).then_some(ms as u64)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -121,6 +126,10 @@ pub struct ScrawlBundle {
     /// the full frames are kept beside them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autocrop: Option<AutocropInfo>,
+    /// Optional directory of un-inked keyframe plates (`frames-clean/`) for non-destructive ink
+    /// editing after the source movie has been pruned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_frames: Option<String>,
     /// The OpenCode session a Mac capture of a dev site was sent to (`routing`), so `scrawl send`
     /// recovers to the same place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +138,10 @@ pub struct ScrawlBundle {
     /// it recorded no frame: it carries its voice and marks alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_screen: Option<String>,
+    /// Additive v1.x fields written by newer builds (such as non-destructive `inkEdits` layers),
+    /// preserved across destination updates and re-transcription without a v2 format break.
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +171,9 @@ pub struct AutocropInfo {
     /// What the keyframes were cropped to, for the summary (app names, never window titles).
     pub label: String,
     /// The uncropped keyframes, with the same file names as `frames/`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub full_frames: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub full_contact_sheet: String,
     /// One per keyframe, in keyframe order.
     pub crops: Vec<KeyframeCrop>,
@@ -197,6 +212,15 @@ impl KeyframeCrop {
 }
 
 impl ScrawlBundle {
+    /// Formats emitted by the annotation writer, including legacy bundles.
+    pub fn contact_sheet_mime(&self) -> Option<&'static str> {
+        match self.contact_sheet.as_str() {
+            "contact-sheet.webp" => Some("image/webp"),
+            "contact-sheet.png" => Some("image/png"),
+            _ => None,
+        }
+    }
+
     /// The screen the app was on at `t_ms`, if it said.
     pub fn screen_at(&self, t_ms: u64) -> Option<&str> {
         self.screens
@@ -321,6 +345,29 @@ pub struct TargetFrame {
     pub width: f64,
     pub height: f64,
     pub scale: f64,
+}
+
+impl TargetFrame {
+    /// Logical size in points (`width` and `height` on macOS/Linux; `width / scale` and
+    /// `height / scale` on Windows, where frames are stored in physical pixels).
+    pub fn logical_size(self) -> (f64, f64) {
+        #[cfg(target_os = "windows")]
+        {
+            let scale = if self.scale.is_finite() && self.scale > 0.0 {
+                self.scale
+            } else {
+                1.0
+            };
+            (
+                (self.width / scale).max(1.0),
+                (self.height / scale).max(1.0),
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            (self.width.max(1.0), self.height.max(1.0))
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -586,6 +633,7 @@ pub enum KeyframeReason {
     Laser,
     SceneChange,
     Speech,
+    #[serde(alias = "start")]
     Initial,
 }
 
@@ -606,13 +654,18 @@ pub struct Keyframe {
 }
 
 /// Raw RGBA8 frame buffer in memory used for candidate selection and compositing.
+///
+/// Pixel storage is reference-counted so cloning a frame is zero-copy until a caller mutates
+/// pixels through [`Self::rgba_mut`].
 #[derive(Clone, Debug)]
 pub struct RgbaFrame {
     pub t_ms: u64,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<Vec<u8>>,
     pub badge_top_right: bool,
+    /// Normalized mark corners anchoring circled numbers, in summary order.
+    pub mark_badges: Vec<[f32; 2]>,
 }
 
 impl RgbaFrame {
@@ -622,9 +675,15 @@ impl RgbaFrame {
             t_ms,
             width,
             height,
-            rgba,
+            rgba: Arc::new(rgba),
             badge_top_right: false,
+            mark_badges: Vec::new(),
         }
+    }
+
+    /// Returns mutable access to the pixel buffer, copying on write if shared.
+    pub fn rgba_mut(&mut self) -> &mut Vec<u8> {
+        Arc::make_mut(&mut self.rgba)
     }
 }
 
@@ -638,6 +697,47 @@ mod tests {
             t1,
             name: name.into(),
         }
+    }
+
+    #[test]
+    fn rgba_frame_clone_shares_storage_and_copies_on_write() {
+        let original = RgbaFrame::new(100, 2, 2, vec![10; 16]);
+        let mut cloned = original.clone();
+        assert!(Arc::ptr_eq(&original.rgba, &cloned.rgba));
+        assert_eq!(Arc::strong_count(&original.rgba), 2);
+
+        cloned.rgba_mut()[0] = 99;
+        assert!(!Arc::ptr_eq(&original.rgba, &cloned.rgba));
+        assert_eq!(Arc::strong_count(&original.rgba), 1);
+        assert_eq!(Arc::strong_count(&cloned.rgba), 1);
+        assert_eq!(original.rgba[0], 10);
+        assert_eq!(cloned.rgba[0], 99);
+    }
+
+    #[test]
+    fn clock_times_parse_and_absurd_minutes_do_not_overflow() {
+        assert_eq!(parse_clock_ms("0:12"), Some(12_000));
+        assert_eq!(parse_clock_ms("1:05"), Some(65_000));
+        assert_eq!(parse_clock_ms("12.5"), Some(12_500));
+        assert_eq!(parse_clock_ms("90s"), Some(90_000));
+        assert_eq!(parse_clock_ms("250ms"), Some(250));
+        assert_eq!(parse_clock_ms("-1"), None);
+        assert_eq!(parse_clock_ms("soon"), None);
+        // NaN, infinities, negatives, and values past the clock's range read
+        // as no time in both branches.
+        assert_eq!(parse_clock_ms("0:1e300"), None);
+        assert_eq!(parse_clock_ms("1e300"), None);
+        assert_eq!(parse_clock_ms("0:NaN"), None);
+        assert_eq!(parse_clock_ms("inf"), None);
+        assert_eq!(parse_clock_ms("0:-1"), None);
+        // Minutes that would overflow the millisecond clock read as no time.
+        assert_eq!(parse_clock_ms(&format!("{}:00", u64::MAX)), None);
+        assert_eq!(parse_clock_ms("184467440737095516:00"), None);
+        assert_eq!(
+            parse_clock_ms("307445734561825:00"),
+            Some(18_446_744_073_709_500_000),
+            "a large time that still fits parses"
+        );
     }
 
     #[test]

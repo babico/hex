@@ -1,27 +1,30 @@
-//! Labs › Screenshots: talking over a shot. A dictation that starts while a
-//! shot's editor is open talks over that shot: its words show under the shot
-//! and go with it to a session instead of being pasted. The corner card that
-//! shows a fresh shot never takes words: a dictation while it shows pastes as
-//! usual, so the shortcut behaves the way it did before the Lab.
-//!
-//! The dictation itself is the shortcut's own, on the loaded model and
-//! through the same processing; only where its text lands changes.
+//! Labs › Screenshots: talking over a shot. A dictation the editor armed
+//! routes its words onto the shot; normal dictation shortcuts always paste
+//! where the person is typing, even while a shot's editor is open.
 //!
 //! The listener calls [`started`], [`claim`], and [`ended`] from its own
 //! thread at the dictation's start, finish, and discard or cancel.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::control::{CaptureAction, PrintReply, PrintedTranscript};
 use crate::rune_ui::screenshot_thumbnail::editor;
-use editor::{Listen, Talk};
+use editor::Listen;
 
 /// Whether the dictation now recording talks over the open shot.
 static OVER: Mutex<Option<Arc<editor::Narration>>> = Mutex::new(None);
+/// Set only when the user explicitly presses the editor's microphone button,
+/// so global dictation hotkeys (e.g. Option) are never hijacked.
+static ARMED: AtomicBool = AtomicBool::new(false);
 
-/// A dictation started: with the Lab on and a shot's editor open, it talks
-/// over that shot.
+/// A dictation started: only claim it for the screenshot editor when the user
+/// explicitly armed it from the editor's microphone button.
 pub(crate) fn started() {
+    if !ARMED.swap(false, Ordering::AcqRel) {
+        *OVER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    }
     let request = crate::labs::screenshots().then(editor::narration).flatten();
     *OVER.lock().unwrap_or_else(|e| e.into_inner()) = request.clone();
     if let Some(request) = request {
@@ -31,6 +34,7 @@ pub(crate) fn started() {
 
 /// The dictation was discarded or cancelled: nothing lands.
 pub(crate) fn ended() {
+    ARMED.store(false, Ordering::Release);
     if let Some(request) = OVER.lock().unwrap_or_else(|e| e.into_inner()).take() {
         editor::listen(request, Listen::Idle);
     }
@@ -70,24 +74,36 @@ pub(crate) fn claim() -> Option<PrintReply> {
     }
 }
 
-/// The editor's microphone and Escape, through the listener as `hex
-/// dictation` goes, so the shortcut and the chip finish each other's.
-pub(crate) fn talk(talk: Talk) {
+/// Escape while a dictation talks over the shot: cancel it through the
+/// listener as `hex dictation` goes, so nothing is transcribed or sent.
+pub(crate) fn cancel() {
+    ARMED.store(false, Ordering::Release);
     let Some(runtime) = crate::macos_rune::runtime() else {
         return;
-    };
-    let action = match talk {
-        Talk::Toggle => CaptureAction::Toggle,
-        Talk::Cancel => CaptureAction::Cancel,
     };
     // The listener answers a reply nobody waits for.
     let (reply, _) = std::sync::mpsc::sync_channel(1);
     if let Err(error) = runtime.recognition(crate::recognition::RecognitionControl::Capture {
-        action,
+        action: CaptureAction::Cancel,
         print: None,
         raw: false,
+        microphone: None,
         reply,
     }) {
         tracing::warn!(%error, "could not reach the listener for the screenshot");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unarmed_global_dictation_never_hijacks_into_screenshot_editor() {
+        ARMED.store(false, Ordering::Release);
+        *OVER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        started();
+        assert!(OVER.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(claim().is_none());
     }
 }

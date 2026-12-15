@@ -25,11 +25,41 @@ static COMMITTED_REVISION: AtomicU64 = AtomicU64::new(0);
 
 /// Load provenance travels with a snapshot, but isn't a preference and never
 /// participates in settings equality or serialization.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(windows)]
+    created: u64,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
+    Some(FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(windows)]
+        created: metadata.creation_time(),
+        #[cfg(unix)]
+        dev_ino: (metadata.dev(), metadata.ino()),
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Source {
     pub(crate) revision: u64,
     path: Option<PathBuf>,
     writable: bool,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    file_stamp: Option<FileStamp>,
 }
 
 impl PartialEq for Source {
@@ -44,6 +74,8 @@ fn stamp(settings: &mut AppSettings, path: &Path, writable: bool, revision: &mut
         revision: *revision,
         path: Some(path.into()),
         writable,
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        file_stamp: file_stamp(path),
     };
 }
 
@@ -69,6 +101,24 @@ impl LaunchNote {
 }
 
 impl AppSettings {
+    /// The saved Speech engine (`transcription_device`), read without
+    /// loading, normalizing, or writing anything else, for a command that
+    /// never loads settings (`hex model import`). Auto when unreadable.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn saved_transcription_device() -> super::TranscriptionDevice {
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(default)]
+            transcription_device: super::TranscriptionDevice,
+        }
+        path()
+            .ok()
+            .and_then(|path| fs::read(path).ok())
+            .and_then(|data| serde_json::from_slice::<File>(&data).ok())
+            .map(|file| file.transcription_device)
+            .unwrap_or_default()
+    }
+
     /// Launch stays available even when the data folder itself cannot be
     /// resolved. Invalid settings are recovered by `load_from` in place.
     pub(crate) fn load_for_launch() -> LaunchLoad {
@@ -167,6 +217,8 @@ impl AppSettings {
             }
         };
         crate::labs::apply(&settings.labs);
+        super::chinese::apply_chinese_output(settings.chinese_script, settings.cjk_spacing);
+        super::dictation_defaults::apply_dictation_defaults(&settings);
         crate::dictation::vocabulary::apply(&settings.vocabulary, settings.vocabulary_boost);
         #[cfg(not(target_os = "macos"))]
         crate::transcription::local_transcriber::set_device(settings.transcription_device);
@@ -216,7 +268,7 @@ impl AppSettings {
         settings.repair_bare_primary_clicks();
         #[cfg(target_os = "macos")]
         settings.repair_mouse_shortcuts();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         settings.repair_special_keys();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         settings.repair_section_key();
@@ -236,14 +288,6 @@ impl AppSettings {
         }
         settings.apply_one_time_migrations();
         settings.normalize_transcription_recents();
-        // Labs › Browser access to the local API: an entry that isn't an
-        // absolute HTTP(S) origin is ignored, never widened into a match.
-        let origins =
-            crate::app_settings::normalize_browser_origins(&settings.labs.api_browser_origins);
-        if origins != settings.labs.api_browser_origins {
-            warn("labs.api_browser_origins", "not an http(s) origin");
-            settings.labs.api_browser_origins = origins;
-        }
         settings
             .keyboard_model_switching
             .mappings
@@ -329,6 +373,13 @@ impl AppSettings {
         let Some(path) = self.source.path.as_deref() else {
             return Ok(None);
         };
+        if self.source.writable
+            && self.source.revision >= COMMITTED_REVISION.load(Ordering::Acquire)
+            && self.source.file_stamp.is_some()
+            && file_stamp(path) == self.source.file_stamp
+        {
+            return Ok(None);
+        }
         let (settings, issue) = Self::load_checked_from(path)?;
         if issue.is_none()
             && (!self.source.writable
@@ -406,6 +457,7 @@ impl AppSettings {
                         "meeting_notes_file",
                         "expire_meeting_audio",
                         "yearly_stats",
+                        "cohere_spellings",
                     ][..],
                 ),
             ] {
@@ -613,7 +665,26 @@ fn decode(data: &[u8]) -> (AppSettings, bool) {
     decode_value(&mut value)
 }
 
+/// Old key names a field still reads through `#[serde(alias)]`, as
+/// (object, old key, current key). serde rejects an object holding both as a
+/// duplicate field, so the old key is dropped when the current one is there.
+const SHADOWED_ALIASES: [(&str, &str, &str); 2] = [
+    ("/labs", "cohere_spellings", "vocabulary_spellings"),
+    ("/meetings", "never_offer", "providers"),
+];
+
+fn drop_shadowed_aliases(value: &mut Value) {
+    for (parent, old, current) in SHADOWED_ALIASES {
+        if let Some(Value::Object(object)) = value.pointer_mut(parent)
+            && object.contains_key(current)
+        {
+            object.remove(old);
+        }
+    }
+}
+
 fn decode_value(value: &mut Value) -> (AppSettings, bool) {
+    drop_shadowed_aliases(value);
     let mut repaired = false;
     loop {
         match serde_path_to_error::deserialize::<_, AppSettings>(&*value) {
@@ -662,7 +733,11 @@ fn needs_backup(data: &[u8]) -> bool {
     if settings_object(data).is_err() {
         return true;
     }
-    let Ok(settings) = serde_json::from_slice::<AppSettings>(data) else {
+    let Ok(mut value) = serde_json::from_slice::<Value>(data) else {
+        return true;
+    };
+    drop_shadowed_aliases(&mut value);
+    let Ok(settings) = serde_json::from_value::<AppSettings>(value) else {
         return true;
     };
     settings.validate_recording_duck_volume().is_err()

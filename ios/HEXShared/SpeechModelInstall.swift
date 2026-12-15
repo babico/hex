@@ -2,7 +2,7 @@ import Foundation
 import Network
 
 /// A language Hex can't get Apple's speech model for on this iPhone. Its message is written
-/// for people, in English, so it names languages in English.
+/// for people, in Hex's interface language, so it names languages in that language.
 nonisolated struct SpeechModelUnavailable: HexDescribedError, Equatable {
     enum Reason: Equatable, Sendable {
         /// Neither Apple Speech module installs it here, though the iPhone is online.
@@ -33,26 +33,80 @@ nonisolated struct SpeechModelUnavailable: HexDescribedError, Equatable {
 
     /// Short enough for the full keyboard's strip (about 60 characters).
     var errorDescription: String? {
-        let name = Self.englishName(language)
+        let name = Self.interfaceName(language)
         switch reason {
         case .downloadFailed:
-            return "\(name) speech didn't download. Check your connection."
+            return String(localized: "\(name) speech didn't download. Check your connection.")
         case .notOnThisIPhone:
             guard let fallback else {
-                return "\(name) isn't available for dictation on this iPhone yet."
+                return String(localized: "\(name) isn't available for dictation on this iPhone yet.")
             }
-            let other = Self.englishName(fallback)
+            let other = Self.interfaceName(fallback)
             return automatic
-                ? "\(name) isn't available on this iPhone yet. Using \(other)."
-                : "\(name) isn't available on this iPhone yet. Try \(other)."
+                ? String(localized: "\(name) isn't available on this iPhone yet. Using \(other).")
+                : String(localized: "\(name) isn't available on this iPhone yet. Try \(other).")
         }
     }
 
-    /// "Russian", "Norwegian Bokmål": the language alone, in English.
-    static func englishName(_ identifier: String) -> String {
+    /// Beside Home's Use <language> button, which says the rest: without "Try English."
+    var lineBesideOffer: String {
+        String(localized: "\(Self.interfaceName(language)) isn't available on this iPhone yet.")
+    }
+
+    /// "Russian", "Norwegian Bokmål": the language alone, in Hex's interface language.
+    static func interfaceName(_ identifier: String) -> String {
         let code = Locale(identifier: identifier).language.languageCode?.identifier ?? identifier
-        let name = Locale(identifier: "en").localizedString(forLanguageCode: code) ?? identifier
+        let name = Locale.hexInterface.localizedString(forLanguageCode: code) ?? identifier
         return name.prefix(1).uppercased() + name.dropFirst()
+    }
+}
+
+/// In-keyboard dictation couldn't get its language's speech model ready itself: an asset
+/// released or removed since Hex downloaded it (each process holds its own reservation, and an
+/// unreserved one reads as not installed), a download the keyboard couldn't finish, or Speech
+/// listing nothing in the keyboard. Hex downloads it in the foreground, so until a model
+/// installs (`LanguageSettings.keyboardNeedsHex`) a dictation tap says so with Open Hex
+/// (`KeyboardDictationBlock.speechModel`). Never "Apple doesn't have your language": Speech
+/// listed the language, or listed nothing at all.
+nonisolated struct SpeechModelNeedsHex: HexDescribedError, Equatable {
+    /// BCP 47, such as `en-US`.
+    let language: String
+    /// False for a first failure: the keyboard keeps dictating itself and asks for another try.
+    var handedOff = true
+
+    /// Short enough for the full keyboard's strip (about 60 characters).
+    var errorDescription: String? {
+        guard handedOff else { return UserFacingError.Context.transcription.fallback }
+        return KeyboardDictationBlock.speechModel(language: language).line
+    }
+
+    /// Hands the keyboard's dictation to Hex for `language` and says so, the second time in a
+    /// row the keyboard couldn't get its model (`LanguageSettings.noteKeyboardModelFailure`).
+    /// One failure is no evidence: the keyboard tries again itself next time.
+    static func handOff(_ language: String, settings: LanguageSettings) -> SpeechModelNeedsHex {
+        guard settings.noteKeyboardModelFailure() else {
+            return SpeechModelNeedsHex(language: language, handedOff: false)
+        }
+        settings.markKeyboardNeedsHex()
+        return SpeechModelNeedsHex(language: language)
+    }
+
+    /// What the keyboard says when installing `language`'s model failed there. A daemon that
+    /// never answered says so and counts no strike, like a cancelled try. A language Hex
+    /// itself set aside (its own installs failed, `LanguageSettings.isUnavailable`) keeps
+    /// `SpeechModelUnavailable`'s sentence, which names one to try instead. Anything else is
+    /// Hex's to download (`handOff`): the keyboard sets nothing aside, and its own failures
+    /// (its reservation, a download it couldn't finish) say nothing about Apple's languages.
+    /// Taking them as Apple's, a language picked by hand on an English iPhone (Hebrew,
+    /// Norwegian, German) said "isn't available on this iPhone yet. Try English." at every
+    /// dictation and never went to Hex, which could download it.
+    static func keyboardError(for error: Error, language: String, settings: LanguageSettings) -> Error {
+        if error is CancellationError || error is SpeechModelUnresponsive { return error }
+        if let unavailable = error as? SpeechModelUnavailable, unavailable.fallback != nil,
+           settings.isUnavailable(language) {
+            return unavailable
+        }
+        return handOff(language, settings: settings)
     }
 }
 
@@ -60,9 +114,11 @@ nonisolated struct SpeechModelUnavailable: HexDescribedError, Equatable {
 /// dictation: the module the picker chose, then the same language on `DictationTranscriber`
 /// when `SpeechTranscriber`'s won't install (Apple lists some languages whose
 /// `SpeechTranscriber` asset never arrives: "transcription.ar asset not found after attempted
-/// download"). A download whose progress stops moving is given up on rather than awaited.
+/// download"). A download whose progress stops moving is given up on rather than awaited, and
+/// Apple's status and language lookups are watched the same way, so a speech daemon that stops
+/// answering fails instead of holding the screen.
 /// When nothing installs while the iPhone is online, the language is set aside for Automatic
-/// (`LanguageSettings.markUnavailable`) and the error says so plainly.
+/// (`LanguageSettings.noteUnavailable`) and the error says so plainly.
 nonisolated enum SpeechModelInstall {
     enum Availability: Equatable, Sendable {
         case installed
@@ -85,25 +141,47 @@ nonisolated enum SpeechModelInstall {
 
     /// Installs `language`'s model, or the same language's on `DictationTranscriber`, and
     /// returns the language it installed. Throws `SpeechModelUnavailable` when neither does.
+    /// A failure sets a module or language aside only the second time in a row
+    /// (`LanguageSettings.noteSpeechModuleFailure`, `noteUnavailable`), and only where
+    /// `setsAside`: in-keyboard dictation passes false, as its failures are often the
+    /// keyboard's own (its reservation released or over Apple's limit, "Too many asset
+    /// locales allocated") and must not take a language away from Hex too.
     static func run(
         _ language: SpeechLanguage,
         steps: Steps,
         settings: LanguageSettings,
+        setsAside: Bool = true,
         stallLimit: Duration = Self.stallLimit,
         log: @Sendable (String) -> Void = { _ in },
         progress: @escaping @Sendable (Double) -> Void = { _ in }
     ) async throws -> SpeechLanguage {
         var attempts = [language]
-        if language.module == .speech, let equivalent = await steps.dictationEquivalent(language.locale) {
-            attempts.append(SpeechLanguage(locale: equivalent, module: .dictation))
+        if language.module == .speech {
+            // Apple's modules answer from the speech daemon, which can stop answering: no step
+            // may hold the preparation forever.
+            let equivalent = try await SpeechModelDeadline.run(stallLimit) {
+                await steps.dictationEquivalent(language.locale)
+            }
+            if let equivalent {
+                attempts.append(SpeechLanguage(locale: equivalent, module: .dictation))
+            }
         }
         var downloadable = false
         var stalled = false
+        // A model in place ends the keyboard's handoff to Hex, whichever process installed it.
+        func installed(_ attempt: SpeechLanguage) -> SpeechLanguage {
+            settings.clearKeyboardNeedsHex()
+            settings.clearFailureStrikes(attempt.identifier, speechModule: attempt.module == .speech)
+            return attempt
+        }
         for attempt in attempts {
             try Task.checkCancellation()
-            switch await steps.status(attempt) {
+            let status = try await SpeechModelDeadline.run(stallLimit) {
+                await steps.status(attempt)
+            }
+            switch status {
             case .installed:
-                return attempt
+                return installed(attempt)
             case .unsupported:
                 log("speech \(attempt.identifier) \(attempt.module.rawValue): unsupported")
                 continue
@@ -118,28 +196,43 @@ nonisolated enum SpeechModelInstall {
                         progress(value)
                     }
                 }
-                if await steps.status(attempt) == .installed {
-                    return attempt
+                // The check after a download is Apple's too, and just as silent.
+                let afterDownload = try await SpeechModelDeadline.run(stallLimit) {
+                    await steps.status(attempt)
+                }
+                if afterDownload == .installed {
+                    return installed(attempt)
                 }
                 log("speech \(attempt.identifier) \(attempt.module.rawValue): not installed after download")
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let error as SpeechModelUnresponsive {
+                // A daemon that stopped answering won't answer the next module either.
+                throw error
             } catch {
                 if error is StallWatch.Stalled { stalled = true }
                 log("speech \(attempt.identifier) \(attempt.module.rawValue): \(Self.describe(error))")
             }
-            if attempt.module == .speech, attempts.count > 1 {
-                // Try DictationTranscriber next, and go straight to it for a while.
-                settings.markSpeechModuleFailed(attempt.identifier)
+            if attempt.module == .speech, attempts.count > 1, setsAside {
+                // Try DictationTranscriber next, and go straight to it for a while once this
+                // has failed twice in a row.
+                settings.noteSpeechModuleFailure(attempt.identifier)
             }
         }
         if downloadable {
-            let online = await steps.isOnline()
+            // A path monitor that never answers is a daemon problem, not an offline iPhone: it
+            // is rethrown as `SpeechModelUnresponsive`, so the keyboard counts no strike for
+            // it. The one monitor wait it leaves behind is bounded to one per timeout.
+            let online = try await SpeechModelDeadline.run(stallLimit) {
+                await steps.isOnline()
+            }
             if stalled || !online {
                 throw SpeechModelUnavailable(language: language.identifier, reason: .downloadFailed)
             }
         }
-        settings.markUnavailable(language.identifier)
+        if setsAside {
+            settings.noteUnavailable(language.identifier)
+        }
         throw SpeechModelUnavailable(language: language.identifier, reason: .notOnThisIPhone)
     }
 
@@ -148,7 +241,7 @@ nonisolated enum SpeechModelInstall {
         let monitor = NWPathMonitor()
         defer { monitor.cancel() }
         let status = await withCheckedContinuation { (continuation: CheckedContinuation<NWPath.Status, Never>) in
-            let once = OnceFlag()
+            let once = OnceGate()
             monitor.pathUpdateHandler = { path in
                 if once.claim() { continuation.resume(returning: path.status) }
             }
@@ -166,11 +259,15 @@ nonisolated enum SpeechModelInstall {
 /// Ends an operation whose progress stopped moving instead of waiting on it forever: after
 /// `limit` at the same value it cancels the operation and throws `Stalled` without waiting
 /// for it to notice. A nil reading pauses the watch (a step that reports nothing, such as
-/// compiling a model, which can't be cancelled anyway).
+/// compiling a model, which can't be cancelled anyway). Time while iOS had the app suspended
+/// doesn't count: a poll that comes back far later than asked restarts the wait.
 nonisolated enum StallWatch {
     struct Stalled: HexDescribedError {
-        var errorDescription: String? { "The download stopped. Check your connection and try again." }
+        var errorDescription: String? { String(localized: "The download stopped. Check your connection and try again.") }
     }
+
+    /// How much later than asked a poll may come back before the wait counts as suspended.
+    static let suspensionGap: Duration = .seconds(5)
 
     static func run<T: Sendable>(
         limit: Duration,
@@ -194,13 +291,17 @@ nonisolated enum StallWatch {
                     let clock = ContinuousClock()
                     var last = progress()
                     var since = clock.now
+                    var polled = since
                     while !outcome.isFinished {
                         try? await Task.sleep(for: poll)
+                        let tick = clock.now
+                        let resumed = tick - polled > poll + suspensionGap
+                        polled = tick
                         let now = progress()
-                        if now == nil || now != last {
+                        if now == nil || now != last || resumed {
                             last = now
-                            since = clock.now
-                        } else if clock.now - since >= limit {
+                            since = tick
+                        } else if tick - since >= limit {
                             work.cancel()
                             outcome.finish(.failure(Stalled()))
                             return
@@ -276,15 +377,4 @@ nonisolated final class ProgressReading: @unchecked Sendable {
     }
 }
 
-private nonisolated final class OnceFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var claimed = false
 
-    func claim() -> Bool {
-        lock.withLock {
-            guard !claimed else { return false }
-            claimed = true
-            return true
-        }
-    }
-}

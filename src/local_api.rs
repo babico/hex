@@ -13,18 +13,22 @@ use serde::Serialize;
 
 use crate::app_settings::AppSettings;
 use crate::desktop::events::{EventLog, VoiceEvent, now_ms};
-use cors::{Cors, CorsOrigin};
 
-mod cors;
+mod developer;
 mod dictation;
 mod discovery;
 mod http;
 mod meeting_events;
+mod meeting_levels;
+mod model_prepare;
 pub(crate) mod processing;
 mod streams;
+mod text_processing;
 pub(crate) mod timestamps;
 mod transcriptions;
 
+#[cfg(target_os = "macos")]
+pub use developer::accessibility_probe;
 #[cfg(debug_assertions)]
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub use discovery::call_developer;
@@ -34,14 +38,17 @@ pub(crate) use discovery::{Discovered, Endpoint, discover, error_code};
 pub use discovery::{ExitWatch, watch_running};
 pub use discovery::{call_control, running_pid};
 use http::*;
+use model_prepare::*;
 pub use processing::Processing;
 pub use timestamps::Timestamps;
 use transcriptions::transcribe_audio;
 const API_VERSION: &str = "2";
 const LIVE_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
-/// The longest the accept loop sleeps without a connection. Shutdown wakes
-/// it at once ([`wake_acceptor`]); this only bounds a shutdown whose wake
-/// could not connect.
+/// The longest the accept loop sleeps without a connection on Unix. Shutdown
+/// wakes it at once ([`wake_acceptor`]); this only bounds a shutdown whose
+/// wake could not connect. Windows waits on a socket event and a dedicated
+/// shutdown event with no polling timeout.
+#[cfg(any(unix, test))]
 const ACCEPT_WAIT: Duration = Duration::from_secs(1);
 /// The pause after an accept error before the next try.
 const ACCEPT_RETRY: Duration = Duration::from_millis(10);
@@ -68,6 +75,8 @@ type ModelPreparer =
 
 pub struct LocalApi {
     shutdown: Arc<AtomicBool>,
+    #[cfg(windows)]
+    shutdown_event: Option<Arc<WindowsShutdownEvent>>,
     worker: Option<JoinHandle<()>>,
     discovery: Option<DiscoveryLease>,
     document: DiscoveryDocument,
@@ -106,10 +115,56 @@ struct HttpContext {
     dictations: dictation::Dictations,
     streams: Arc<crate::transcription::stream::Streams>,
     stream_engine: crate::transcription::stream::EngineSource,
+    /// Whether this process can run `/streams`: only the running app holds a
+    /// dictation engine to stream on.
+    serves_streams: bool,
     meeting_events: meeting_events::Source,
     processing: processing::Processing,
     timestamps: timestamps::Timestamps,
-    cors: Cors,
+    /// Admitted long-lived responses, each on its own thread; `serve` joins
+    /// them at shutdown.
+    stream_threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// What an admitted long-lived response (server-sent events, audio, model
+/// preparation) does with its connection.
+type Streaming = Box<dyn FnOnce(&mut TcpStream, &HttpContext) + Send>;
+
+/// Runs an admitted long-lived response on its own thread, so open streams
+/// never hold the [`HTTP_WORKERS`] that answer short requests such as
+/// `/health`, `/heartbeat` and `/finish`. Whether the thread started; when
+/// it did not, the connection closes unanswered.
+fn spawn_streaming(
+    context: &Arc<HttpContext>,
+    mut stream: TcpStream,
+    streaming: Streaming,
+) -> bool {
+    let mut threads = context
+        .stream_threads
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (finished, running): (Vec<_>, Vec<_>) =
+        threads.drain(..).partition(JoinHandle::is_finished);
+    *threads = running;
+    for thread in finished {
+        if thread.join().is_err() {
+            tracing::error!("local API stream panicked");
+        }
+    }
+    let thread_context = context.clone();
+    match thread::Builder::new()
+        .name("local-api-stream".into())
+        .spawn(move || streaming(&mut stream, &thread_context))
+    {
+        Ok(thread) => {
+            threads.push(thread);
+            true
+        }
+        Err(error) => {
+            tracing::error!(%error, "could not start a local API stream");
+            false
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -156,9 +211,9 @@ pub struct LocalApiOptions {
     /// Where `/streams` finds its engine; the running app's shared engine
     /// when unset.
     pub(crate) stream_engine: Option<crate::transcription::stream::EngineSource>,
-    /// The origins whose browser pages may call this API (Labs › Browser
-    /// access to the local API). Tests install their own gate here.
-    pub(crate) cors: Cors,
+    /// A `hex service` process, which has no dictation engine: `/streams`
+    /// answers `503 engine-unavailable` and capabilities say so.
+    pub(crate) without_streams: bool,
 }
 
 impl LocalApi {
@@ -209,7 +264,10 @@ impl LocalApi {
             None,
             Arc::new(current_health),
             events,
-            LocalApiOptions::default(),
+            LocalApiOptions {
+                without_streams: true,
+                ..Default::default()
+            },
             None,
         )
     }
@@ -241,7 +299,7 @@ impl LocalApi {
         meeting_events: meeting_events::Source,
     ) -> Result<Self> {
         if let Some(path) = &discovery_path {
-            prepare_discovery_path(path)?;
+            prepare_discovery_path(path, instance.is_some())?;
         }
         let (transcription_service, transcription) =
             crate::transcription::service::TranscriptionService::start()?;
@@ -273,6 +331,13 @@ impl LocalApi {
         let stop_observed = Arc::new(AtomicBool::new(false));
         let worker_stop_observed = stop_observed.clone();
         let unexpected_shutdown = worker_shutdown.clone();
+        // A `hex service` has no dictation engine to stream on.
+        let stream_engine: crate::transcription::stream::EngineSource = match options.stream_engine
+        {
+            _ if options.without_streams => Arc::new(|| Err("engine-unavailable")),
+            Some(source) => source,
+            None => Arc::new(crate::transcription::stream::shared_engine),
+        };
         let http_context = HttpContext {
             token: token.into(),
             health,
@@ -285,19 +350,28 @@ impl LocalApi {
             control: options.control,
             dictations: dictation::Dictations::new(options.dictation_control),
             streams: Arc::default(),
-            stream_engine: options
-                .stream_engine
-                .unwrap_or_else(|| Arc::new(crate::transcription::stream::shared_engine)),
+            stream_engine,
+            serves_streams: !options.without_streams,
             meeting_events,
             processing: options.processing,
             timestamps: options.timestamps,
-            cors: options.cors,
+            stream_threads: Mutex::default(),
         };
+        #[cfg(windows)]
+        let shutdown_event = WindowsShutdownEvent::new().map(Arc::new);
+        #[cfg(windows)]
+        let worker_shutdown_event = shutdown_event.clone();
         let (ready, readiness) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("local-api".into())
             .spawn(move || {
-                serve(listener, http_context, ready);
+                serve(
+                    listener,
+                    http_context,
+                    ready,
+                    #[cfg(windows)]
+                    worker_shutdown_event,
+                );
                 if !unexpected_shutdown.load(Ordering::Acquire) {
                     if let Some((path, document)) = worker_discovery {
                         remove_discovery_if_owned(&path, &document);
@@ -311,6 +385,10 @@ impl LocalApi {
             Ok(true) => {}
             Ok(false) | Err(_) => {
                 shutdown.store(true, Ordering::Release);
+                #[cfg(windows)]
+                if let Some(event) = &shutdown_event {
+                    event.signal();
+                }
                 wake_acceptor(document.port);
                 let _ = worker.join();
                 bail!("local API HTTP workers could not start");
@@ -325,6 +403,8 @@ impl LocalApi {
         tracing::info!(port = document.port, "local API started");
         Ok(Self {
             shutdown,
+            #[cfg(windows)]
+            shutdown_event,
             worker: Some(worker),
             discovery,
             document,
@@ -355,6 +435,10 @@ impl LocalApi {
             discovery.remove_if_owned();
         }
         self.shutdown.store(true, Ordering::Release);
+        #[cfg(windows)]
+        if let Some(event) = &self.shutdown_event {
+            event.signal();
+        }
         wake_acceptor(self.document.port);
         if worker.join().is_err() {
             tracing::error!("local API thread panicked during shutdown");
@@ -421,7 +505,13 @@ pub fn run_service(
         drop(stdout);
         api
     } else {
-        LocalApi::start(events, LocalApiOptions::default())?
+        LocalApi::start(
+            events,
+            LocalApiOptions {
+                without_streams: true,
+                ..Default::default()
+            },
+        )?
     };
     while !shutdown.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(100));
@@ -456,7 +546,12 @@ fn observe_stopped(events: &EventLog, observed: &AtomicBool) {
     }
 }
 
-fn serve(listener: TcpListener, context: HttpContext, ready: mpsc::SyncSender<bool>) {
+fn serve(
+    listener: TcpListener,
+    context: HttpContext,
+    ready: mpsc::SyncSender<bool>,
+    #[cfg(windows)] shutdown_event: Option<Arc<WindowsShutdownEvent>>,
+) {
     let (connections, pending) = mpsc::sync_channel(CONNECTION_QUEUE_CAPACITY);
     let pending = Arc::new(Mutex::new(pending));
     let shutdown = context.shutdown.clone();
@@ -479,6 +574,9 @@ fn serve(listener: TcpListener, context: HttpContext, ready: mpsc::SyncSender<bo
         tracing::error!("local API has no HTTP workers");
         return;
     }
+    #[cfg(windows)]
+    let accept_waiter = WindowsAcceptWaiter::new(&listener, shutdown_event.as_deref());
+
     if ready.send(true).is_err() {
         return;
     }
@@ -490,15 +588,18 @@ fn serve(listener: TcpListener, context: HttpContext, ready: mpsc::SyncSender<bo
             Ok((stream, _)) => match connections.try_send(stream) {
                 Ok(()) => {}
                 Err(TrySendError::Full(mut stream)) => {
-                    let _ = write_response(&mut stream, HttpResponse::empty(503), None);
+                    let _ = write_response(&mut stream, HttpResponse::empty(503));
                 }
                 Err(TrySendError::Disconnected(_)) => break,
             },
             // Waking on the next connection (or shutdown's wake) instead of
             // polling took a loopback request from 12.5 ms to 0.12 ms, and
-            // an idle Hex from 100 wakeups a second to one.
+            // on Windows an event-driven accept wait drops idle wakeups to 0/s.
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                #[cfg(unix)]
                 wait_for_connection(&listener, ACCEPT_WAIT);
+                #[cfg(windows)]
+                wait_for_connection(&listener, accept_waiter.as_ref());
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => {
@@ -513,37 +614,159 @@ fn serve(listener: TcpListener, context: HttpContext, ready: mpsc::SyncSender<bo
             tracing::error!("local API HTTP worker panicked during shutdown");
         }
     }
-}
-
-/// Sleeps until `listener` has a connection to accept, or `limit` passes.
-fn wait_for_connection(listener: &TcpListener, limit: Duration) {
-    let timeout = limit.as_millis() as i32;
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        let mut pfd = libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` is one valid pollfd for the listener's fd.
-        unsafe {
-            libc::poll(&raw mut pfd, 1, timeout);
+    // The workers are gone, so no stream starts after this take.
+    let streams = std::mem::take(
+        &mut *context
+            .stream_threads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+    );
+    for stream in streams {
+        if stream.join().is_err() {
+            tracing::error!("local API stream panicked during shutdown");
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawSocket;
-        use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
-        let mut pfd = WSAPOLLFD {
-            fd: listener.as_raw_socket() as usize,
-            events: POLLRDNORM,
-            revents: 0,
-        };
-        // SAFETY: `pfd` is one valid entry for the listener's socket.
+}
+
+#[cfg(unix)]
+/// Sleeps until `listener` has a connection to accept, or `limit` passes.
+fn wait_for_connection(listener: &TcpListener, limit: Duration) {
+    use std::os::fd::AsRawFd;
+    let timeout = limit.as_millis() as i32;
+    let mut pfd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is one valid pollfd for the listener's fd.
+    unsafe {
+        libc::poll(&raw mut pfd, 1, timeout);
+    }
+}
+
+#[cfg(windows)]
+struct WindowsShutdownEvent(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+// SAFETY: Win32 event handles can be signaled and waited on across threads.
+unsafe impl Send for WindowsShutdownEvent {}
+#[cfg(windows)]
+// SAFETY: Win32 event handles can be signaled and waited on across threads.
+unsafe impl Sync for WindowsShutdownEvent {}
+
+#[cfg(windows)]
+impl WindowsShutdownEvent {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        // SAFETY: anonymous manual-reset unsignaled event.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        (!handle.is_null()).then_some(Self(handle))
+    }
+
+    fn signal(&self) {
+        use windows_sys::Win32::System::Threading::SetEvent;
+        // SAFETY: `self.0` is a valid event handle owned by this wrapper.
         unsafe {
-            WSAPoll(&raw mut pfd, 1, timeout);
+            SetEvent(self.0);
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsShutdownEvent {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        // SAFETY: `self.0` is owned by this wrapper and closed once.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WindowsAcceptWaiter {
+    accept_event: windows_sys::Win32::Networking::WinSock::WSAEVENT,
+    shutdown_event: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl WindowsAcceptWaiter {
+    fn new(listener: &TcpListener, shutdown: Option<&WindowsShutdownEvent>) -> Option<Self> {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            FD_ACCEPT, WSA_INVALID_EVENT, WSACloseEvent, WSACreateEvent, WSAEventSelect,
+        };
+        let shutdown_event = shutdown?.0;
+        // SAFETY: creates a manual-reset Winsock event object.
+        let accept_event = unsafe { WSACreateEvent() };
+        if accept_event == WSA_INVALID_EVENT || accept_event == 0 {
+            return None;
+        }
+        // SAFETY: binds `FD_ACCEPT` notifications on the nonblocking listener socket.
+        let rc = unsafe {
+            WSAEventSelect(
+                listener.as_raw_socket() as usize,
+                accept_event,
+                FD_ACCEPT as i32,
+            )
+        };
+        if rc != 0 {
+            // SAFETY: closes the unused event handle on registration failure.
+            unsafe {
+                WSACloseEvent(accept_event);
+            }
+            return None;
+        }
+        Some(Self {
+            accept_event,
+            shutdown_event,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsAcceptWaiter {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Networking::WinSock::WSACloseEvent;
+        // SAFETY: `accept_event` was created by `WSACreateEvent` and owned here.
+        unsafe {
+            WSACloseEvent(self.accept_event);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_connection(listener: &TcpListener, waiter: Option<&WindowsAcceptWaiter>) {
+    use std::os::windows::io::AsRawSocket;
+    if let Some(waiter) = waiter {
+        use windows_sys::Win32::Networking::WinSock::{
+            WSA_INFINITE, WSAEnumNetworkEvents, WSANETWORKEVENTS, WSAWaitForMultipleEvents,
+        };
+        let events = [
+            waiter.accept_event as windows_sys::Win32::Foundation::HANDLE,
+            waiter.shutdown_event,
+        ];
+        // SAFETY: both handles remain valid for the duration of the wait.
+        unsafe {
+            WSAWaitForMultipleEvents(events.len() as u32, events.as_ptr(), 0, WSA_INFINITE, 0);
+            let mut network_events: WSANETWORKEVENTS = std::mem::zeroed();
+            WSAEnumNetworkEvents(
+                listener.as_raw_socket() as usize,
+                waiter.accept_event,
+                &raw mut network_events,
+            );
+        }
+        return;
+    }
+    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
+    let mut pfd = WSAPOLLFD {
+        fd: listener.as_raw_socket() as usize,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is one valid entry for the listener's socket.
+    unsafe {
+        WSAPoll(&raw mut pfd, 1, 1000);
     }
 }
 
@@ -555,6 +778,28 @@ fn wake_acceptor(port: u16) {
     let _ = TcpStream::connect_timeout(&address, WAKE_TIMEOUT);
 }
 
+/// Makes an accepted connection block for up to [`CONNECTION_TIMEOUT`].
+/// Windows (and BSD-derived systems) can hand `accept` results the
+/// listener's non-blocking mode, under which every read returns `WouldBlock`
+/// at once and the request loops spin instead of waiting.
+fn prepare_connection(stream: &TcpStream) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::WSAEventSelect;
+        // Accepted sockets inherit the listener's `WSAEventSelect` association,
+        // which rejects `ioctlsocket(FIONBIO, 0)` with `WSAEINVAL` until cleared.
+        // SAFETY: clearing the event association on a valid accepted socket.
+        unsafe {
+            WSAEventSelect(stream.as_raw_socket() as usize, 0, 0);
+        }
+    }
+    stream.set_nonblocking(false)?;
+    let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(CONNECTION_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECTION_TIMEOUT))
+}
+
 fn http_worker(pending: Arc<Mutex<Receiver<TcpStream>>>, context: Arc<HttpContext>) {
     loop {
         let stream = pending
@@ -564,49 +809,45 @@ fn http_worker(pending: Arc<Mutex<Receiver<TcpStream>>>, context: Arc<HttpContex
         let Ok(mut stream) = stream else {
             return;
         };
-        let _ = stream.set_nodelay(true);
-        if let Err(error) = stream.set_read_timeout(Some(CONNECTION_TIMEOUT)) {
-            tracing::debug!(%error, "could not set local API read timeout");
+        if let Err(error) = prepare_connection(&stream) {
+            tracing::debug!(%error, "could not prepare local API connection");
             continue;
         }
-        if let Err(error) = stream.set_write_timeout(Some(CONNECTION_TIMEOUT)) {
-            tracing::debug!(%error, "could not set local API write timeout");
-            continue;
-        }
-        let (action, cors) = match read_request(&mut stream, &context.shutdown) {
+        let action = match read_request(&mut stream, &context.shutdown) {
             Ok(request) => handle_request(request, &context),
-            Err(RequestReadError::TooLarge) => {
-                (RequestAction::Respond(HttpResponse::empty(431)), None)
-            }
-            Err(RequestReadError::Invalid) => {
-                (RequestAction::Respond(HttpResponse::empty(400)), None)
-            }
-            Err(RequestReadError::Deadline) => {
-                (RequestAction::Respond(HttpResponse::empty(408)), None)
-            }
+            Err(RequestReadError::TooLarge) => RequestAction::Respond(HttpResponse::empty(431)),
+            Err(RequestReadError::Invalid) => RequestAction::Respond(HttpResponse::empty(400)),
+            Err(RequestReadError::Deadline) => RequestAction::Respond(HttpResponse::empty(408)),
             Err(RequestReadError::Shutdown) => return,
             Err(RequestReadError::Io(error)) => {
                 tracing::debug!(%error, "local API client disconnected while sending a request");
                 continue;
             }
         };
-        let cors = cors.as_ref();
         match action {
             RequestAction::Respond(response) => {
-                if let Err(error) = write_response(&mut stream, response, cors) {
+                if let Err(error) = write_response(&mut stream, response) {
                     tracing::debug!(%error, "local API client disconnected");
                 }
             }
             RequestAction::Prepare { model, selection } => {
-                stream_model_prepare(
-                    &mut stream,
-                    model,
-                    selection,
-                    context.model_preparing.clone(),
-                    &context.shutdown,
-                    context.transcription.clone(),
-                    cors,
+                let started = spawn_streaming(
+                    &context,
+                    stream,
+                    Box::new(move |stream: &mut TcpStream, context: &HttpContext| {
+                        stream_model_prepare(
+                            stream,
+                            model,
+                            selection,
+                            context.model_preparing.clone(),
+                            &context.shutdown,
+                            context.transcription.clone(),
+                        );
+                    }),
                 );
+                if !started {
+                    context.model_preparing.store(false, Ordering::Release);
+                }
             }
             RequestAction::Transcribe {
                 selection,
@@ -629,24 +870,22 @@ fn http_worker(pending: Arc<Mutex<Receiver<TcpStream>>>, context: Arc<HttpContex
                     &context,
                 );
                 if let Some(response) = response
-                    && let Err(error) = write_response(&mut stream, response, cors)
+                    && let Err(error) = write_response(&mut stream, response)
                 {
                     tracing::debug!(%error, "transcription client disconnected");
                 }
             }
-            RequestAction::DeveloperControl {
-                content_length,
-                body_prefix,
-            } => {
-                let response = developer_control(
-                    &mut stream,
-                    content_length,
-                    body_prefix,
-                    context.developer_control.as_ref(),
-                    &context.shutdown,
-                );
-                if let Err(error) = write_response(&mut stream, response, cors) {
+            RequestAction::Developer(action) => {
+                let response = developer::handle(&mut stream, action, &context);
+                if let Err(error) = write_response(&mut stream, response) {
                     tracing::debug!(%error, "developer control client disconnected");
+                }
+            }
+            RequestAction::ProcessText(admitted) => {
+                if let Some(response) = text_processing::respond(&mut stream, admitted, &context)
+                    && let Err(error) = write_response(&mut stream, response)
+                {
+                    tracing::debug!(%error, "processing client disconnected");
                 }
             }
             RequestAction::Control {
@@ -660,7 +899,7 @@ fn http_worker(pending: Arc<Mutex<Receiver<TcpStream>>>, context: Arc<HttpContex
                     context.control.as_ref(),
                     &context.shutdown,
                 );
-                if let Err(error) = write_response(&mut stream, response, cors) {
+                if let Err(error) = write_response(&mut stream, response) {
                     tracing::debug!(%error, "control client disconnected");
                 }
             }
@@ -669,7 +908,7 @@ fn http_worker(pending: Arc<Mutex<Receiver<TcpStream>>>, context: Arc<HttpContex
                 body_prefix,
             } => {
                 let response = dictation::start(&mut stream, content_length, body_prefix, &context);
-                if let Err(error) = write_response(&mut stream, response, cors) {
+                if let Err(error) = write_response(&mut stream, response) {
                     tracing::debug!(%error, "dictation client disconnected");
                 }
             }
@@ -678,38 +917,84 @@ fn http_worker(pending: Arc<Mutex<Receiver<TcpStream>>>, context: Arc<HttpContex
                 owner_token,
                 action,
             } => {
-                dictation::handle(&mut stream, id, owner_token, action, &context, cors);
+                if let Some(streaming) =
+                    dictation::handle(&mut stream, id, owner_token, action, &context)
+                {
+                    spawn_streaming(&context, stream, streaming);
+                }
             }
-            RequestAction::Stream(action) => streams::handle(&mut stream, action, &context, cors),
+            RequestAction::Stream(action) => {
+                if let Some(streaming) = streams::handle(&mut stream, action, &context) {
+                    spawn_streaming(&context, stream, streaming);
+                }
+            }
             RequestAction::MeetingEvents(subscription) => {
-                meeting_events::stream(&mut stream, subscription, &context, cors);
+                spawn_streaming(
+                    &context,
+                    stream,
+                    Box::new(move |stream: &mut TcpStream, context: &HttpContext| {
+                        meeting_events::stream(stream, subscription, context);
+                    }),
+                );
             }
         }
     }
 }
 
-/// Routes one request, and answers a CORS preflight for an allowed browser
-/// origin before authentication: a browser's preflight carries no
-/// credentials, so it cannot hold the bearer token.
-fn handle_request(
-    request: HttpRequest,
-    context: &HttpContext,
-) -> (RequestAction, Option<CorsOrigin>) {
-    let cors = context.cors.allowed(&request);
-    if request.method == "OPTIONS"
-        && let Some(cors) = cors.clone()
-    {
-        return (
-            RequestAction::Respond(HttpResponse::preflight(cors.private_network)),
-            Some(cors),
-        );
-    }
-    (route(request, context), cors)
+/// A `Host` this machine's loopback API answers to: `127.0.0.1`, `localhost`, or `[::1]`,
+/// with any port.
+fn loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    let valid_port = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    let name = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((name, "")) => name,
+            Some((name, after)) => match after.strip_prefix(':') {
+                Some(port) if valid_port(port) => name,
+                _ => return false,
+            },
+            None => return false,
+        },
+        None => match host.rsplit_once(':') {
+            Some((name, port)) if valid_port(port) => name,
+            Some(_) => return false,
+            None => host,
+        },
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
 }
 
-fn route(request: HttpRequest, context: &HttpContext) -> RequestAction {
+/// Compares two bearers without returning early on the first different byte.
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+fn handle_request(request: HttpRequest, context: &HttpContext) -> RequestAction {
     let path = request.path.split('?').next().unwrap_or("/");
-    if request.authorization.as_deref() != Some(&format!("Bearer {}", context.token)) {
+    // A browser's DNS-rebinding host (`evil.example` resolving to 127.0.0.1) is refused
+    // before the bearer is even read.
+    if request
+        .host
+        .as_deref()
+        .is_some_and(|host| !loopback_host(host))
+    {
+        return RequestAction::Respond(HttpResponse::code(403, "invalid-host"));
+    }
+    let bearer = format!("Bearer {}", context.token);
+    if request
+        .authorization
+        .as_deref()
+        .is_none_or(|authorization| !constant_time_eq(authorization, &bearer))
+    {
         context
             .auth_limiter
             .observe(&context.events, &request.method, path);
@@ -723,8 +1008,11 @@ fn route(request: HttpRequest, context: &HttpContext) -> RequestAction {
             &context.timestamps,
         );
     }
-    if request.method == "POST" && path == "/dev/control" {
-        return developer_control_action(request, context.developer_control.is_some());
+    if request.method == "POST" && path == text_processing::PATH {
+        return text_processing::action(request, &context.processing);
+    }
+    if request.method == "POST" && developer::routes(path) {
+        return developer::action(request, context);
     }
     if request.method == "POST" && path == "/control" {
         return json_post_action(
@@ -741,6 +1029,9 @@ fn route(request: HttpRequest, context: &HttpContext) -> RequestAction {
     }
     if path == meeting_events::PATH {
         return meeting_events::action(&request, context);
+    }
+    if path == meeting_levels::PATH {
+        return meeting_levels::action(&request);
     }
     if request.method == "POST" && path == "/streams" {
         return streams::create_action(request);
@@ -784,7 +1075,7 @@ fn route(request: HttpRequest, context: &HttpContext) -> RequestAction {
                 partial_transcripts: false,
                 service_capture: context.dictations.available(),
                 dictation_partials: context.dictations.partials_available(),
-                streams: true,
+                streams: context.serves_streams,
                 output_processing: context.processing.available(),
                 developer_control: context.developer_control.is_some(),
                 control: context.control.is_some(),
@@ -796,7 +1087,6 @@ fn route(request: HttpRequest, context: &HttpContext) -> RequestAction {
                 reason: reason(200),
                 content_type: Some("application/json"),
                 body: snapshot.to_json().into_bytes(),
-                headers: Vec::new(),
             },
             None => HttpResponse::code(503, "vitals-unavailable"),
         },
@@ -815,7 +1105,7 @@ fn route(request: HttpRequest, context: &HttpContext) -> RequestAction {
             if !model.available() {
                 return RequestAction::Respond(HttpResponse::code(404, "unknown-model"));
             }
-            let Ok(selection) = installation_selection(model, &request.path) else {
+            let Ok(selection) = installation_selection(&model, &request.path) else {
                 return RequestAction::Respond(HttpResponse::code(400, "unsupported-model"));
             };
             if context
@@ -868,15 +1158,7 @@ fn transcription_action(
         }
     };
     let model = crate::transcription::models::definition(selection.model);
-    let prepared = match model.runtime {
-        crate::transcription::models::ModelRuntime::Gguf(_) => {
-            crate::transcription::models::is_verified(model)
-        }
-        crate::transcription::models::ModelRuntime::AppleSpeech => {
-            crate::transcription::models::is_installed(model, &selection.language)
-        }
-    };
-    if !prepared {
+    if !crate::transcription::readiness::is_ready(&model, &selection.language) {
         return RequestAction::Respond(HttpResponse::code(409, "model-not-ready"));
     }
     let Some(admission) = transcription.admit_audio() else {
@@ -890,20 +1172,6 @@ fn transcription_action(
         processing: guard,
         timestamps: requested,
     }
-}
-
-fn developer_control_action(request: HttpRequest, available: bool) -> RequestAction {
-    json_post_action(
-        request,
-        available,
-        "developer-control-unavailable",
-        MAX_DEVELOPER_CONTROL_BYTES,
-        "developer-control-too-large",
-        |content_length, body_prefix| RequestAction::DeveloperControl {
-            content_length,
-            body_prefix,
-        },
-    )
 }
 
 fn dictation_start_action(request: HttpRequest, available: bool) -> RequestAction {
@@ -948,48 +1216,6 @@ fn dictation_path(path: &str) -> Option<(u64, &str)> {
     let id = parts.next()?.parse().ok()?;
     let action = parts.next()?;
     (parts.next().is_none()).then_some((id, action))
-}
-
-fn developer_control(
-    stream: &mut TcpStream,
-    content_length: usize,
-    mut body: Vec<u8>,
-    controls: Option<&SyncSender<crate::control::developer_control::DeveloperCall>>,
-    shutdown: &AtomicBool,
-) -> HttpResponse {
-    if let Err(error) = read_body_bounded(
-        stream,
-        content_length,
-        &mut body,
-        shutdown,
-        MAX_DEVELOPER_CONTROL_BYTES,
-        DEVELOPER_CONTROL_TIMEOUT,
-    ) {
-        return body_read_response(error);
-    }
-    let Ok(command) = serde_json::from_slice(&body) else {
-        return HttpResponse::code(400, "invalid-developer-command");
-    };
-    let Some(controls) = controls else {
-        return HttpResponse::code(404, "developer-control-unavailable");
-    };
-    let (reply, response) = mpsc::sync_channel(1);
-    match controls.try_send(crate::control::developer_control::DeveloperCall { command, reply }) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_)) => {
-            return HttpResponse::code(503, "developer-control-busy");
-        }
-        Err(TrySendError::Disconnected(_)) => {
-            return HttpResponse::code(503, "developer-control-unavailable");
-        }
-    }
-    match response.recv_timeout(DEVELOPER_CONTROL_TIMEOUT) {
-        Ok(reply) => HttpResponse::json(200, &reply),
-        Err(RecvTimeoutError::Timeout) => HttpResponse::code(504, "developer-ui-timeout"),
-        Err(RecvTimeoutError::Disconnected) => {
-            HttpResponse::code(503, "developer-control-unavailable")
-        }
-    }
 }
 
 /// Hands one `hex` control request to the app and waits for its reply.
@@ -1100,250 +1326,25 @@ fn selection_query(path: &str) -> std::result::Result<SelectionQuery, &'static s
     Ok(selection)
 }
 
+/// Whether the client's socket failed. Peeks without blocking, so a quiet
+/// keep-alive client never holds a poll for the read timeout.
 fn client_aborted(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
     let mut byte = [0_u8; 1];
-    match stream.peek(&mut byte) {
+    let aborted = match stream.peek(&mut byte) {
         // A read-side EOF can be a valid HTTP client half-close; only a socket
         // error proves the client cannot receive the response.
         Ok(_) => false,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ) =>
-        {
-            false
-        }
-        Err(_) => true,
-    }
-}
-
-fn model_prepare_path(path: &str) -> Option<&str> {
-    let id = path.strip_prefix("/models/")?.strip_suffix("/prepare")?;
-    (!id.is_empty() && !id.contains('/')).then_some(id)
-}
-
-fn model_infos(path: &str) -> std::result::Result<Vec<ModelInfo>, &'static str> {
-    let language = selection_query(path)?.into_language();
-    if !crate::transcription::models::is_known_language(&language) {
-        return Err("unsupported-language");
-    }
-    Ok(crate::transcription::models::all_models()
-        .into_iter()
-        .filter(|model| model.available())
-        .map(|model| {
-            let managed = matches!(
-                model.runtime,
-                crate::transcription::models::ModelRuntime::AppleSpeech
-            );
-            let installed = crate::transcription::models::is_installed(model, &language);
-            ModelInfo {
-                id: model.id.as_str(),
-                name: model.name,
-                installed,
-                verified: managed && installed || crate::transcription::models::is_verified(model),
-                managed,
-                download_bytes: model.download_bytes(),
-                languages: model.presentation_languages(),
-                supports_language_detection: model.supports_language_detection,
-                source: crate::control::model_source(model, &language),
-            }
-        })
-        .collect())
-}
-
-fn installation_selection(
-    model: &crate::transcription::models::ModelDefinition,
-    path: &str,
-) -> std::result::Result<crate::transcription::models::TranscriptionSelection, &'static str> {
-    let query = selection_query(path)?;
-    validate_selection(model.id, query.into_language())
-}
-
-fn stream_model_prepare(
-    stream: &mut TcpStream,
-    model: &'static crate::transcription::models::ModelDefinition,
-    selection: crate::transcription::models::TranscriptionSelection,
-    preparing: Arc<AtomicBool>,
-    shutdown: &AtomicBool,
-    transcription: crate::transcription::service::TranscriptionServiceHandle,
-    cors: Option<&CorsOrigin>,
-) {
-    let preparer: ModelPreparer = Box::new(move |canceled, downloaded, stage| {
-        if matches!(
-            model.runtime,
-            crate::transcription::models::ModelRuntime::Gguf(_)
-        ) {
-            crate::transcription::models::download_with_stage_progress(
-                model,
-                &canceled,
-                &downloaded,
-                &stage,
-            )?;
-        }
-        if canceled.load(Ordering::Acquire) {
-            bail!("model preparation canceled");
-        }
-        crate::transcription::models::ModelPreparationStage::Loading.store(&stage);
-        transcription
-            .prepare(selection, canceled)
-            .map_err(|error| eyre!("model preparation failed: {error:?}"))
-    });
-    stream_model_prepare_with(stream, model, preparing, shutdown, preparer, cors);
-}
-
-fn stream_model_prepare_with(
-    stream: &mut TcpStream,
-    model: &'static crate::transcription::models::ModelDefinition,
-    preparing: Arc<AtomicBool>,
-    shutdown: &AtomicBool,
-    preparer: ModelPreparer,
-    cors: Option<&CorsOrigin>,
-) {
-    if let Err(error) = write_sse_headers(stream, cors) {
-        preparing.store(false, Ordering::Release);
-        tracing::debug!(%error, "model preparation client disconnected before streaming");
-        return;
-    }
-    let canceled = Arc::new(AtomicBool::new(false));
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let initial_stage = if matches!(
-        model.runtime,
-        crate::transcription::models::ModelRuntime::AppleSpeech
-    ) {
-        crate::transcription::models::ModelPreparationStage::Loading as u8
-    } else {
-        crate::transcription::models::ModelPreparationStage::Downloading as u8
+        Err(error) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::Interrupted
+        ),
     };
-    let stage = Arc::new(AtomicU8::new(initial_stage));
-    let (result_sender, result_receiver) = mpsc::sync_channel(1);
-    let guard = PrepareGuard(preparing);
-    let worker = thread::spawn({
-        let canceled = canceled.clone();
-        let downloaded = downloaded.clone();
-        let stage = stage.clone();
-        move || {
-            let _guard = guard;
-            let result = preparer(canceled, downloaded, stage);
-            let _ = result_sender.send(result);
-        }
-    });
-
-    let mut last_stage = None;
-    let mut last_downloaded = u64::MAX;
-    let mut last_heartbeat = Instant::now();
-    let total_bytes = model.download_bytes().unwrap_or(0);
-    let mut connected = true;
-    let mut finished = None;
-    let result = loop {
-        if shutdown.load(Ordering::Acquire) {
-            canceled.store(true, Ordering::Release);
-            connected = false;
-            break None;
-        }
-        let current_stage = crate::transcription::models::ModelPreparationStage::load(&stage);
-        let current_downloaded = downloaded.load(Ordering::Relaxed);
-        let progress = match current_stage {
-            crate::transcription::models::ModelPreparationStage::Downloading
-                if last_stage != Some(current_stage) || last_downloaded != current_downloaded =>
-            {
-                Some(serde_json::json!({
-                    "type": "downloading",
-                    "downloadedBytes": current_downloaded,
-                    "totalBytes": total_bytes,
-                }))
-            }
-            crate::transcription::models::ModelPreparationStage::Verifying
-                if last_stage != Some(current_stage) =>
-            {
-                Some(serde_json::json!({ "type": "verifying" }))
-            }
-            crate::transcription::models::ModelPreparationStage::Loading
-                if last_stage != Some(current_stage) =>
-            {
-                Some(serde_json::json!({ "type": "loading" }))
-            }
-            _ => None,
-        };
-        if let Some(progress) = progress
-            && let Err(error) = write_sse(stream, &progress)
-        {
-            tracing::debug!(%error, "model preparation client disconnected");
-            canceled.store(true, Ordering::Release);
-            connected = false;
-            break None;
-        }
-        last_stage = Some(current_stage);
-        last_downloaded = current_downloaded;
-        // The last stage has been reported, so a finished result ends here.
-        if let Some(result) = finished.take() {
-            break Some(result);
-        }
-        if last_heartbeat.elapsed() >= Duration::from_secs(5) {
-            if stream.write_all(b": keep-alive\n\n").is_err() || stream.flush().is_err() {
-                canceled.store(true, Ordering::Release);
-                connected = false;
-                break None;
-            }
-            last_heartbeat = Instant::now();
-        }
-        match result_receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok(result) => finished = Some(result),
-            Err(RecvTimeoutError::Disconnected) => {
-                finished = Some(Err(eyre!("model preparer stopped unexpectedly")));
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-    };
-    if worker.join().is_err() {
-        tracing::error!(model = model.id.as_str(), "model preparer panicked");
-        if connected {
-            let _ = write_sse(
-                stream,
-                &model_prepare_error("internal", "Model preparation stopped unexpectedly."),
-            );
-        }
-        return;
-    }
-    let Some(result) = result else {
-        return;
-    };
-    match result {
-        Ok(()) => {
-            let _ = write_sse(stream, &serde_json::json!({ "type": "ok" }));
-        }
-        Err(error) if canceled.load(Ordering::Acquire) => {
-            tracing::debug!(%error, model = model.id.as_str(), "model preparation canceled");
-            let _ = write_sse(
-                stream,
-                &model_prepare_error("cancelled", "Model preparation was cancelled."),
-            );
-        }
-        Err(error) => {
-            let failed_stage = crate::transcription::models::ModelPreparationStage::load(&stage);
-            let code = match failed_stage {
-                crate::transcription::models::ModelPreparationStage::Downloading => {
-                    "download-failed"
-                }
-                crate::transcription::models::ModelPreparationStage::Verifying => {
-                    "verification-failed"
-                }
-                crate::transcription::models::ModelPreparationStage::Loading => "load-failed",
-            };
-            tracing::error!(%error, model = model.id.as_str(), code, "model preparation failed");
-            let _ = write_sse(
-                stream,
-                &model_prepare_error(code, "The model could not be prepared."),
-            );
-        }
-    }
-}
-
-fn model_prepare_error(code: &str, message: &str) -> serde_json::Value {
-    serde_json::json!({
-        "type": "error",
-        "error": { "code": code, "message": message },
-    })
+    stream.set_nonblocking(false).is_err() || aborted
 }
 
 impl AuthObservationLimiter {
@@ -1368,7 +1369,7 @@ impl AuthObservationLimiter {
 enum RequestAction {
     Respond(HttpResponse),
     Prepare {
-        model: &'static crate::transcription::models::ModelDefinition,
+        model: crate::transcription::models::ModelRef,
         selection: crate::transcription::models::TranscriptionSelection,
     },
     Transcribe {
@@ -1381,10 +1382,9 @@ enum RequestAction {
         /// `timestamps=segment|word` was asked for, and the lab allows it.
         timestamps: crate::transcription::transcript::TimestampLevel,
     },
-    DeveloperControl {
-        content_length: usize,
-        body_prefix: Vec<u8>,
-    },
+    /// `POST /processing`: a text for Global mode's output processing.
+    ProcessText(text_processing::Admitted),
+    Developer(developer::Action),
     Control {
         content_length: usize,
         body_prefix: Vec<u8>,
@@ -1423,8 +1423,8 @@ impl Drop for PrepareGuard {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ModelInfo {
-    id: &'static str,
-    name: &'static str,
+    id: String,
+    name: std::borrow::Cow<'static, str>,
     installed: bool,
     verified: bool,
     managed: bool,
@@ -1456,152 +1456,26 @@ mod tests {
     const TEST_WAIT: Duration = Duration::from_secs(5);
 
     #[test]
-    fn browser_access_is_off_unless_the_lab_lists_the_origin() {
-        // Off: the preflight is unauthenticated like every other request,
-        // and nothing about CORS is added.
-        let api = start_cors(Vec::new);
-        let refused = preflight(api.document.port, "https://app.example", true);
-        assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
-        assert!(!refused.to_ascii_lowercase().contains("access-control"));
-        assert!(!refused.contains("Vary"));
+    fn accepted_connections_wait_for_the_read_timeout_instead_of_spinning() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        // What Windows hands back from a non-blocking listener.
+        stream.set_nonblocking(true).unwrap();
 
-        // On: an origin the lab doesn't list is refused the same way, so a
-        // page can't read even a 401 from another site.
-        let api = start_cors(app_origin);
-        let other = preflight(api.document.port, "https://other.example", false);
-        assert!(other.starts_with("HTTP/1.1 401"), "{other}");
-        assert!(!other.to_ascii_lowercase().contains("access-control"));
-        assert!(!other.contains("Vary"));
+        prepare_connection(&stream).unwrap();
+        let started = Instant::now();
+        let error = stream.read(&mut [0_u8; 1]).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+        assert!(started.elapsed() >= CONNECTION_TIMEOUT / 2);
 
-        // A missing Origin is an ordinary request too.
-        let missing = raw_request(
-            api.document.port,
-            "OPTIONS /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-        );
-        assert!(missing.starts_with("HTTP/1.1 401"), "{missing}");
-        assert!(!missing.contains("Vary"));
-    }
-
-    #[test]
-    fn an_allowed_origin_gets_its_preflight_without_a_token() {
-        let api = start_cors(app_origin);
-        let answered = preflight(api.document.port, "https://app.example", true);
-        assert!(answered.starts_with("HTTP/1.1 204"), "{answered}");
-        for header in [
-            "Access-Control-Allow-Origin: https://app.example\r\n",
-            "Access-Control-Allow-Methods: GET, POST\r\n",
-            "Access-Control-Allow-Headers: Authorization, Content-Type, X-Hex-Dictation-Token, X-Hex-Stream-Token\r\n",
-            "Access-Control-Max-Age: 600\r\n",
-            "Access-Control-Allow-Private-Network: true\r\n",
-            "Vary: Origin\r\n",
-        ] {
-            assert!(
-                answered.contains(header),
-                "{header:?} missing from {answered}"
-            );
-        }
-        assert!(!answered.contains("Access-Control-Allow-Credentials"));
-        assert!(!answered.contains("*"));
-
-        // The private-network permission is given only when it was asked for.
-        let plain = preflight(api.document.port, "https://app.example", false);
-        assert!(plain.starts_with("HTTP/1.1 204"), "{plain}");
-        assert!(!plain.contains("Access-Control-Allow-Private-Network"));
-    }
-
-    #[test]
-    fn a_duplicate_origin_header_never_earns_cors_but_still_routes() {
-        // Before this lab, Origin was ignored: a request with two of them is
-        // handled exactly as it was, with no CORS permission either way.
-        for origins in [Vec::new as fn() -> Vec<String>, app_origin] {
-            let api = start_cors(origins);
-            let port = api.document.port;
-            let duplicate = |method: &str, path: &str, token: Option<&str>| {
-                let authorization = token
-                    .map(|token| format!("Authorization: Bearer {token}\r\n"))
-                    .unwrap_or_default();
-                raw_request(
-                    port,
-                    &format!(
-                        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{authorization}Origin: https://app.example\r\nOrigin: https://app.example\r\nConnection: close\r\n\r\n"
-                    ),
-                )
-            };
-
-            let preflight = duplicate("OPTIONS", "/health", None);
-            assert!(preflight.starts_with("HTTP/1.1 401"), "{preflight}");
-            assert!(!preflight.to_ascii_lowercase().contains("access-control"));
-            assert!(!preflight.contains("Vary"));
-
-            let health = duplicate("GET", "/health", Some(&api.document.token));
-            assert!(health.starts_with("HTTP/1.1 200"), "{health}");
-            assert!(!health.to_ascii_lowercase().contains("access-control"));
-            assert!(!health.contains("Vary"));
-        }
-    }
-
-    #[test]
-    fn authenticated_responses_carry_only_the_allowed_origin() {
-        let api = start_cors(app_origin);
-        let token = api.document.token.clone();
-        let port = api.document.port;
-        let get = |path: &str, token: Option<&str>| {
-            let authorization = token
-                .map(|token| format!("Authorization: Bearer {token}\r\n"))
-                .unwrap_or_default();
-            raw_request(
-                port,
-                &format!(
-                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{authorization}Origin: https://app.example\r\nConnection: close\r\n\r\n"
-                ),
-            )
-        };
-
-        let health = get("/health", Some(&token));
-        assert!(health.starts_with("HTTP/1.1 200"), "{health}");
-        assert!(health.contains("Access-Control-Allow-Origin: https://app.example\r\n"));
-        assert!(health.contains("Vary: Origin\r\n"));
-        assert!(!health.contains("Access-Control-Allow-Credentials"));
-
-        // The token is still required, and its 401 is readable so a page can
-        // show what went wrong.
-        let unauthorized = get("/health", None);
-        assert!(unauthorized.starts_with("HTTP/1.1 401"), "{unauthorized}");
-        assert!(unauthorized.contains("Access-Control-Allow-Origin: https://app.example\r\n"));
-
-        // A 404 too.
-        let missing = get("/nope", Some(&token));
-        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
-        assert!(missing.contains("Access-Control-Allow-Origin: https://app.example\r\n"));
-    }
-
-    #[test]
-    fn a_streams_events_response_carries_the_allowed_origin() {
-        let api = start_cors(app_origin);
-        let token = api.document.token.clone();
-        let port = api.document.port;
-        let body = r#"{"sampleFormat":"f32le","sampleRate":16000}"#;
-        let created = raw_request(
-            port,
-            &format!(
-                "POST /streams HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            ),
-        );
-        assert!(created.starts_with("HTTP/1.1 201"), "{created}");
-        let created: serde_json::Value = serde_json::from_str(response_body(&created)).unwrap();
-        let id = created["id"].as_u64().unwrap();
-        let owner = created["ownerToken"].as_str().unwrap();
-        let headers = raw_request_headers(
-            port,
-            &format!(
-                "GET /streams/{id}/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nX-Hex-Stream-Token: {owner}\r\nOrigin: https://app.example\r\nConnection: close\r\n\r\n"
-            ),
-        );
-        assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
-        assert!(headers.contains("Content-Type: text/event-stream\r\n"));
-        assert!(headers.contains("Access-Control-Allow-Origin: https://app.example\r\n"));
-        assert!(headers.contains("Vary: Origin\r\n"));
+        let started = Instant::now();
+        assert!(!client_aborted(&stream));
+        assert!(started.elapsed() < CONNECTION_TIMEOUT / 2);
+        drop(client);
     }
 
     #[test]
@@ -1624,6 +1498,27 @@ mod tests {
             "OPTIONS /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
         );
         assert!(preflight.starts_with("HTTP/1.1 401"));
+        // A browser's DNS-rebinding host is refused even with the real token.
+        let rebound = raw_request(
+            document.port,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                document.token
+            ),
+        );
+        assert!(rebound.starts_with("HTTP/1.1 403"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(response_body(&rebound)).unwrap()["code"],
+            "invalid-host"
+        );
+        let by_name = raw_request(
+            document.port,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                document.port, document.token
+            ),
+        );
+        assert!(by_name.starts_with("HTTP/1.1 200"));
 
         let first = request(document.port, Some(&document.token), "/health");
         assert!(first.starts_with("HTTP/1.1 200"));
@@ -1755,7 +1650,7 @@ mod tests {
 
     #[test]
     fn control_requests_are_authenticated_versioned_and_typed() {
-        use crate::control::{ControlCommand, ControlReply, ControlResponse};
+        use crate::control::{CONTROL_VERSION, ControlCommand, ControlReply, ControlResponse};
 
         let directory = temp_directory();
         let events = EventLog::create(&directory.join("events.ndjson")).unwrap();
@@ -1786,7 +1681,9 @@ mod tests {
             post_to(
                 port,
                 &client_token,
-                r#"{"version":4,"command":"meeting-record","title":"Standup"}"#,
+                &format!(
+                    r#"{{"version":{CONTROL_VERSION},"command":"meeting-record","title":"Standup"}}"#
+                ),
             )
         });
         let call = controls.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -1808,9 +1705,15 @@ mod tests {
             ControlReply::done("Started recording")
         );
 
-        let unauthorized = post("hex_wrong", r#"{"version":4,"command":"status"}"#);
+        let unauthorized = post(
+            "hex_wrong",
+            &format!(r#"{{"version":{CONTROL_VERSION},"command":"status"}}"#),
+        );
         assert!(unauthorized.starts_with("HTTP/1.1 401"));
-        let unknown = post(&token, r#"{"version":4,"command":"explode"}"#);
+        let unknown = post(
+            &token,
+            &format!(r#"{{"version":{CONTROL_VERSION},"command":"explode"}}"#),
+        );
         assert!(unknown.starts_with("HTTP/1.1 400"));
         // Another protocol version is answered without reaching the app.
         for body in [
@@ -2069,7 +1972,9 @@ mod tests {
         let apple = crate::transcription::models::definition(
             crate::transcription::models::TranscriptionModelId::AppleSpeech,
         );
-        assert!(installation_selection(apple, "/models/apple_speech/prepare?language=de").is_err());
+        assert!(
+            installation_selection(&apple, "/models/apple_speech/prepare?language=de").is_err()
+        );
     }
 
     #[test]
@@ -2265,13 +2170,12 @@ mod tests {
             HttpRequest {
                 method: "POST".into(),
                 path: "/transcriptions?model=parakeet_v2".into(),
+                host: None,
                 authorization: None,
                 dictation_token: None,
                 stream_token: None,
                 content_type: Some("audio/webm".into()),
                 content_length: Some(10),
-                origin: None,
-                private_network: false,
                 body_prefix: Vec::new(),
             },
             &transcription,
@@ -2287,13 +2191,12 @@ mod tests {
             HttpRequest {
                 method: "POST".into(),
                 path: "/transcriptions?model=parakeet_v2".into(),
+                host: None,
                 authorization: None,
                 dictation_token: None,
                 stream_token: None,
                 content_type: Some("audio/wav".into()),
                 content_length: Some(MAX_AUDIO_BYTES + 1),
-                origin: None,
-                private_network: false,
                 body_prefix: Vec::new(),
             },
             &transcription,
@@ -2327,22 +2230,22 @@ mod tests {
             dictations: dictation::Dictations::new(None),
             streams: Arc::default(),
             stream_engine: Arc::new(crate::transcription::stream::shared_engine),
+            serves_streams: true,
             meeting_events: meeting_events::Source::default(),
             processing: Processing::default(),
             timestamps: Timestamps::default(),
-            cors: Cors::default(),
+            stream_threads: Mutex::default(),
         };
-        let (action, _cors) = handle_request(
+        let action = handle_request(
             HttpRequest {
                 method: "POST".into(),
                 path: "/models/parakeet_v2/prepare".into(),
+                host: None,
                 authorization: Some("Bearer test-token".into()),
                 dictation_token: None,
                 stream_token: None,
                 content_type: None,
                 content_length: None,
-                origin: None,
-                private_network: false,
                 body_prefix: Vec::new(),
             },
             &context,
@@ -2395,7 +2298,6 @@ mod tests {
             preparing.clone(),
             &AtomicBool::new(false),
             preparer,
-            None,
         );
         drop(stream);
         let response = client.join().unwrap();
@@ -2434,7 +2336,6 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
             &AtomicBool::new(false),
             preparer,
-            None,
         );
         drop(stream);
         let response = client.join().unwrap();
@@ -2474,6 +2375,187 @@ mod tests {
         assert_ne!(first, second);
     }
 
+    #[test]
+    fn open_streams_never_hold_the_workers_that_answer_short_requests() {
+        static HUB: crate::meeting::finished_events::Hub =
+            crate::meeting::finished_events::Hub::new();
+        let directory = temp_directory();
+        let events = EventLog::create(&directory.join("events.ndjson")).unwrap();
+        let (sender, controls) = mpsc::sync_channel(8);
+        let mut api = LocalApi::start_with_meeting_events(
+            None,
+            Arc::new(test_health),
+            events,
+            LocalApiOptions {
+                dictation_control: Some(sender),
+                ..Default::default()
+            },
+            None,
+            meeting_events::Source::on(&HUB, || false),
+        )
+        .unwrap();
+        let port = api.document.port;
+        let token = api.document.token.clone();
+        let (attached, audio_attached) = mpsc::channel();
+        // A capture loop that holds each dictation's levels and audio open
+        // until its finish.
+        let controller = thread::spawn(move || {
+            type Held = (
+                u64,
+                mpsc::SyncSender<crate::dictation::service::DictationLevel>,
+                Option<mpsc::SyncSender<crate::dictation::service::DictationAudioChunk>>,
+            );
+            let mut held: Vec<Held> = Vec::new();
+            let mut next_id = 1_u64;
+            let mut finished = 0;
+            while finished < 2 {
+                match next_dictation_control(&controls) {
+                    DictationControl::Start { levels, reply, .. } => {
+                        reply
+                            .send(Ok(crate::dictation::service::ProgrammaticDictationStart {
+                                id: next_id,
+                                sample_rate: 16_000,
+                            }))
+                            .unwrap();
+                        levels
+                            .send(crate::dictation::service::DictationLevel {
+                                rms_db: -20.0,
+                                peak_db: -6.0,
+                            })
+                            .unwrap();
+                        held.push((next_id, levels, None));
+                        next_id += 1;
+                    }
+                    DictationControl::AttachAudio {
+                        id, audio, reply, ..
+                    } => {
+                        reply.send(Ok(())).unwrap();
+                        let dictation = held
+                            .iter_mut()
+                            .find(|(held_id, _, _)| *held_id == id)
+                            .unwrap();
+                        dictation.2 = Some(audio);
+                        attached.send(id).unwrap();
+                    }
+                    DictationControl::Heartbeat { reply, .. } => reply.send(Ok(())).unwrap(),
+                    DictationControl::Finish { id, reply, .. } => {
+                        held.retain(|(held_id, _, _)| *held_id != id);
+                        reply
+                            .send(Ok(crate::dictation::service::ProgrammaticDictationResult {
+                                transcript: format!("dictation {id}"),
+                                duration_ms: 10,
+                            }))
+                            .unwrap();
+                        finished += 1;
+                    }
+                    DictationControl::Cancel { .. } => panic!("unexpected cancel"),
+                }
+            }
+        });
+
+        let body = r#"{"source":"streams"}"#;
+        let start = || {
+            let response = raw_request(
+                port,
+                &format!(
+                    "POST /dictations HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert!(response.starts_with("HTTP/1.1 201"), "{response}");
+            let started =
+                serde_json::from_str::<serde_json::Value>(response_body(&response)).unwrap();
+            (
+                started["id"].as_u64().unwrap(),
+                started["ownerToken"].as_str().unwrap().to_owned(),
+            )
+        };
+        let dictations = [start(), start()];
+
+        // Five long-lived responses, more than there are HTTP workers.
+        let mut subscriber = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        subscriber.set_read_timeout(Some(TEST_WAIT)).unwrap();
+        subscriber
+            .write_all(
+                format!(
+                    "GET {} HTTP/1.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n",
+                    meeting_events::PATH
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut headers = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !headers.ends_with(b"\r\n\r\n") {
+            assert_eq!(subscriber.read(&mut byte).unwrap(), 1);
+            headers.push(byte[0]);
+        }
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+
+        let (subscribed, levels_subscribed) = mpsc::channel();
+        let mut streams = Vec::new();
+        for (id, owner_token) in &dictations {
+            let (level_token, level_owner, subscribed) =
+                (token.clone(), owner_token.clone(), subscribed.clone());
+            let id = *id;
+            streams.push(thread::spawn(move || {
+                raw_request_signalling(
+                    port,
+                    &format!(
+                        "GET /dictations/{id}/levels HTTP/1.1\r\nAuthorization: Bearer {level_token}\r\nX-Hex-Dictation-Token: {level_owner}\r\nConnection: close\r\n\r\n"
+                    ),
+                    b"rmsDb",
+                    subscribed,
+                )
+            }));
+            let (audio_token, audio_owner) = (token.clone(), owner_token.clone());
+            streams.push(thread::spawn(move || {
+                request_bytes(
+                    port,
+                    &audio_token,
+                    &audio_owner,
+                    &format!("/dictations/{id}/audio"),
+                )
+            }));
+        }
+        for _ in &dictations {
+            levels_subscribed.recv_timeout(TEST_WAIT).unwrap();
+            audio_attached.recv_timeout(TEST_WAIT).unwrap();
+        }
+
+        let started = Instant::now();
+        let health = request(port, Some(&token), "/health");
+        assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+        let (first_id, first_owner) = &dictations[0];
+        let heartbeat = request_with_dictation_token(
+            port,
+            &token,
+            first_owner,
+            "POST",
+            &format!("/dictations/{first_id}/heartbeat"),
+        );
+        assert!(heartbeat.starts_with("HTTP/1.1 204"), "{heartbeat}");
+        for (id, owner_token) in &dictations {
+            let finish = request_with_dictation_token(
+                port,
+                &token,
+                owner_token,
+                "POST",
+                &format!("/dictations/{id}/finish"),
+            );
+            assert!(finish.starts_with("HTTP/1.1 200"), "{finish}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        for stream in streams {
+            assert!(stream.join().unwrap().starts_with(b"HTTP/1.1 200"));
+        }
+        drop(subscriber);
+        controller.join().unwrap();
+        api.shutdown();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     fn start_published(discovery_path: PathBuf, events: EventLog) -> Result<LocalApi> {
         LocalApi::start_bound(
             Some(discovery_path),
@@ -2486,59 +2568,6 @@ mod tests {
 
     fn start_unpublished(events: EventLog, options: LocalApiOptions) -> Result<LocalApi> {
         LocalApi::start_bound(None, Arc::new(test_health), events, options, None)
-    }
-
-    /// A local API whose browser-access gate is `origins`, without touching
-    /// the process's Labs switches.
-    fn start_cors(origins: fn() -> Vec<String>) -> LocalApi {
-        let directory = temp_directory();
-        let events = EventLog::create(&directory.join("events.ndjson")).unwrap();
-        start_unpublished(
-            events,
-            LocalApiOptions {
-                cors: Cors::gated(origins),
-                stream_engine: Some(crate::transcription::stream::tests::fake_source()),
-                ..LocalApiOptions::default()
-            },
-        )
-        .unwrap()
-    }
-
-    fn app_origin() -> Vec<String> {
-        vec!["https://app.example".to_owned()]
-    }
-
-    /// The browser's preflight: no token, and the request headers it would
-    /// send.
-    fn preflight(port: u16, origin: &str, private_network: bool) -> String {
-        let private_network = if private_network {
-            "Access-Control-Request-Private-Network: true\r\n"
-        } else {
-            ""
-        };
-        raw_request(
-            port,
-            &format!(
-                "OPTIONS /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: GET\r\n{private_network}Connection: close\r\n\r\n"
-            ),
-        )
-    }
-
-    /// Reads only a response's headers, for a stream that never ends.
-    fn raw_request_headers(port: u16, request: &str) -> String {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        stream.write_all(request.as_bytes()).unwrap();
-        let mut seen = Vec::new();
-        let mut buffer = [0_u8; 1024];
-        while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
-            let read = stream.read(&mut buffer).unwrap();
-            assert!(read > 0, "the response closed before its headers");
-            seen.extend_from_slice(&buffer[..read]);
-        }
-        String::from_utf8(seen).unwrap()
     }
 
     fn test_health() -> HealthResponse {

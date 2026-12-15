@@ -310,7 +310,7 @@ fn onboarding_walkthrough() {
     let installed = |ui: &Ui| {
         let selection = &ui.settings.transcription;
         crate::transcription::models::is_installed(
-            crate::transcription::models::definition(selection.model),
+            &crate::transcription::models::definition(selection.model),
             &selection.language,
         )
     };
@@ -344,7 +344,7 @@ fn onboarding_walkthrough() {
     let definition = crate::transcription::models::definition(model);
     let downloaded = std::sync::atomic::AtomicU64::new(0);
     let path = crate::transcription::models::download_with_progress(
-        definition,
+        &definition,
         &std::sync::atomic::AtomicBool::new(false),
         &downloaded,
     )
@@ -357,7 +357,7 @@ fn onboarding_walkthrough() {
     rt.state.settings.transcription = TranscriptionSelection { model, language };
     assert!(installed(&rt.state), "{} is installed", definition.name);
     assert!(
-        crate::transcription::models::is_verified(definition),
+        crate::transcription::models::is_verified(&definition),
         "{} is verified against its pin",
         definition.name
     );
@@ -540,4 +540,46 @@ fn the_login_ask_speaks_each_platforms_wording() {
             "{caps:?}: {on:?}"
         );
     }
+
+    let mac_approve = texts(&runtime_for(
+        ready_with_login(
+            platform::Capabilities::MACOS,
+            LoginItemStatus::RequiresApproval,
+            false,
+        ),
+        true,
+        PANE_SIZE,
+    ));
+    assert!(
+        mac_approve.contains(&"Allow in Login Items".to_owned()),
+        "{mac_approve:?}"
+    );
+    assert!(
+        mac_approve.contains(&"macOS wants your OK first. It's very protective.".to_owned()),
+        "{mac_approve:?}"
+    );
+
+    let win_approve = texts(&runtime_for(
+        ready_with_login(
+            platform::Capabilities::WINDOWS,
+            LoginItemStatus::RequiresApproval,
+            false,
+        ),
+        true,
+        PANE_SIZE,
+    ));
+    assert!(
+        win_approve.contains(&"Open settings".to_owned()),
+        "{win_approve:?}"
+    );
+    assert!(
+        win_approve.contains(&"Windows wants your OK in Startup Apps first.".to_owned()),
+        "{win_approve:?}"
+    );
+    assert!(
+        !win_approve
+            .iter()
+            .any(|text| text.contains("macOS") || text.contains("Login Items")),
+        "{win_approve:?}"
+    );
 }

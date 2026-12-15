@@ -511,7 +511,7 @@ fn meeting_json_contract_snapshot() {
     let library =
         Library::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meetings"));
     let meeting = library.meeting("1790000500000-1002").unwrap();
-    let json = meeting_json(&meeting, OffsetRange::default(), NOW).unwrap();
+    let json = meeting_json(&meeting, OffsetRange::default(), NOW, false).unwrap();
     let expected: serde_json::Value =
         serde_json::from_str(include_str!("../../tests/fixtures/meeting-cli.json")).unwrap();
     assert_eq!(json, expected);
@@ -520,7 +520,7 @@ fn meeting_json_contract_snapshot() {
         skipped: vec![],
     };
     assert_eq!(
-        meeting_list_json(&scan, 20, NOW),
+        meeting_list_json(&scan, 20, NOW, false),
         serde_json::json!({
             "version": 1, "meetings": [expected["meeting"]], "skipped": [], "truncated": false,
         })
@@ -533,7 +533,7 @@ fn meeting_show_ranges_filter_json_entries_and_markdown() {
         Library::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meetings"));
     let meeting = library.meeting("1790000500000-1002").unwrap();
     let range = OffsetRange::parse(Some("0:06"), Some("14")).unwrap();
-    let json = meeting_json(&meeting, range, NOW).unwrap();
+    let json = meeting_json(&meeting, range, NOW, false).unwrap();
     assert_eq!(json["version"], 1);
     assert_eq!(
         json["range"],
@@ -550,6 +550,7 @@ fn meeting_show_ranges_filter_json_entries_and_markdown() {
         &meeting,
         OffsetRange::parse(Some("1:00"), None).unwrap(),
         NOW,
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -558,7 +559,7 @@ fn meeting_show_ranges_filter_json_entries_and_markdown() {
     );
     assert_eq!(open["entries"].as_array().unwrap().len(), 1);
     let late = OffsetRange::parse(Some("1:05"), None).unwrap();
-    assert!(meeting_json(&meeting, late, NOW).is_err());
+    assert!(meeting_json(&meeting, late, NOW, false).is_err());
     assert!(library.markdown(&meeting.id, late, NOW).is_err());
 
     let markdown = library.markdown(&meeting.id, range, NOW).unwrap();
@@ -614,7 +615,7 @@ fn meeting_chapters_list_and_select_a_chapter_in_json_and_markdown() {
         {"number": 3, "title": "Chat app name", "summary": "Picking a name for the chat app.",
          "start_ms": 390000, "end_ms": 540000},
     ]);
-    let listed = meeting_chapters_json(&meeting, NOW);
+    let listed = meeting_chapters_json(&meeting, NOW, false);
     assert_eq!(listed["version"], 1);
     assert_eq!(listed["chapters"], chapters);
     assert_eq!(listed["refined"], true);
@@ -624,12 +625,12 @@ fn meeting_chapters_list_and_select_a_chapter_in_json_and_markdown() {
         "Team sync: Image storage, Motion lint, Chat app name"
     );
 
-    let shown = meeting_json(&meeting, OffsetRange::default(), NOW).unwrap();
+    let shown = meeting_json(&meeting, OffsetRange::default(), NOW, false).unwrap();
     assert_eq!(shown["chapters"], chapters);
     assert_eq!(shown["entries"].as_array().unwrap().len(), 8);
     assert!(shown.get("chapter").is_none());
 
-    let second = meeting_chapter_json(&meeting, 2, NOW).unwrap();
+    let second = meeting_chapter_json(&meeting, 2, NOW, false).unwrap();
     assert_eq!(second["chapter"], chapters[1]);
     assert_eq!(second["chapters"], chapters);
     let starts = second["entries"]
@@ -641,7 +642,7 @@ fn meeting_chapters_list_and_select_a_chapter_in_json_and_markdown() {
     assert_eq!(starts, [181000, 240000, 300000]);
     for missing in [0, 4] {
         assert_eq!(
-            meeting_chapter_json(&meeting, missing, NOW)
+            meeting_chapter_json(&meeting, missing, NOW, false)
                 .unwrap_err()
                 .to_string(),
             format!(
@@ -685,17 +686,17 @@ fn meeting_chapters_list_and_select_a_chapter_in_json_and_markdown() {
     // Meetings without chapters: an empty list, and no field on `show`.
     let plain = Library::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meetings"));
     let roadmap = plain.meeting("1790000500000-1002").unwrap();
-    let listed = meeting_chapters_json(&roadmap, NOW);
+    let listed = meeting_chapters_json(&roadmap, NOW, false);
     assert_eq!(listed["chapters"], serde_json::json!([]));
     assert_eq!(listed["refined"], false);
     assert!(
-        meeting_json(&roadmap, OffsetRange::default(), NOW)
+        meeting_json(&roadmap, OffsetRange::default(), NOW, false)
             .unwrap()
             .get("chapters")
             .is_none()
     );
     assert_eq!(
-        meeting_chapter_json(&roadmap, 1, NOW)
+        meeting_chapter_json(&roadmap, 1, NOW, false)
             .unwrap_err()
             .to_string(),
         "Meeting 1790000500000-1002 has no chapters."
@@ -712,37 +713,74 @@ fn meeting_chapters_list_and_select_a_chapter_in_json_and_markdown() {
 fn subtitles_render_speaker_turns_as_srt_and_vtt_cues() {
     use crate::meeting::{MeetingSource, TranscriptEntry};
     let entries = [
-        TranscriptEntry {
-            source: MeetingSource::Microphone,
-            start_ms: 5_500,
-            end_ms: 8_000,
-            text: "Hello <there> & welcome.".into(),
-        },
-        TranscriptEntry {
-            source: MeetingSource::System,
-            start_ms: 3_725_042,
-            end_ms: 3_725_000,
-            text: "First line\n\n  \nsecond --> line".into(),
-        },
-        TranscriptEntry {
-            source: MeetingSource::System,
-            start_ms: 3_800_000,
-            end_ms: 3_801_000,
-            text: " \n ".into(),
-        },
+        TranscriptEntry::new(
+            MeetingSource::Microphone,
+            5_500,
+            8_000,
+            "Hello <there> & welcome.",
+        ),
+        TranscriptEntry::new(
+            MeetingSource::System,
+            3_725_042,
+            3_725_000,
+            "First line\n\n  \nsecond --> line",
+        ),
+        TranscriptEntry::new(MeetingSource::System, 3_800_000, 3_801_000, " \n "),
     ];
     assert_eq!(
-        render_subtitles(&entries, SubtitleFormat::Srt),
+        render_subtitles(&entries, Labels::default(), SubtitleFormat::Srt),
         "1\n00:00:05,500 --> 00:00:08,000\nYou: Hello <there> & welcome.\n\n\
          2\n01:02:05,042 --> 01:02:05,042\nThem: First line\nsecond -> line\n\n"
     );
     assert_eq!(
-        render_subtitles(&entries, SubtitleFormat::Vtt),
+        render_subtitles(&entries, Labels::default(), SubtitleFormat::Vtt),
         "WEBVTT\n\n\
          00:00:05.500 --> 00:00:08.000\n<v You>Hello &lt;there&gt; &amp; welcome.\n\n\
          01:02:05.042 --> 01:02:05.042\n<v Them>First line\nsecond -&gt; line\n\n"
     );
-    assert_eq!(subtitle_time(360_000_000, ','), "100:00:00,000");
+    assert_eq!(subtitles::subtitle_time(360_000_000, ','), "100:00:00,000");
+}
+
+/// A meeting whose manifest names a speaker: JSON gains the table and the
+/// line's id, and subtitles carry the name. Unnamed meetings are covered by
+/// `meeting_json_contract_snapshot`, whose fixture has neither field.
+#[test]
+fn a_named_speaker_shows_in_meeting_json_and_subtitles() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meetings");
+    let id = "1790000500000-1002";
+    let root = std::env::temp_dir().join(format!("hex-cli-speakers-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    copy_dir_all(&fixtures.join(id), &root.join(id));
+    let path = root.join(id).join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let speakers = serde_json::json!([{"id": "s1", "name": "Priya & Co", "from": "call_app"}]);
+    manifest["speakers"] = speakers.clone();
+    fs::write(&path, manifest.to_string()).unwrap();
+    fs::write(
+        root.join(id).join("transcript.ndjson"),
+        concat!(
+            r#"{"source":"system","start_ms":0,"end_ms":5000,"text":"Let's review.","speaker":"s1"}"#,
+            "\n",
+            r#"{"source":"microphone","start_ms":5500,"end_ms":12000,"text":"Profiling first."}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let meeting = Library::new(&root).meeting(id).unwrap();
+    let json = meeting_json(&meeting, OffsetRange::default(), NOW, false).unwrap();
+    assert_eq!(json["version"], 1);
+    assert_eq!(json["meeting"]["speakers"], speakers);
+    assert_eq!(json["entries"][0]["speaker"], "s1");
+    assert!(json["entries"][1].get("speaker").is_none(), "{json}");
+
+    let labels = Labels::by_track(&meeting.manifest.speakers);
+    let cues = |format| render_subtitles(meeting.entries.iter(), labels, format);
+    assert!(cues(SubtitleFormat::Srt).contains("\nPriya & Co: Let's review.\n"));
+    assert!(cues(SubtitleFormat::Srt).contains("\nYou: Profiling first.\n"));
+    assert!(cues(SubtitleFormat::Vtt).contains("\n<v Priya &amp; Co>Let's review.\n"));
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -751,7 +789,11 @@ fn subtitles_follow_the_range_and_need_the_labs_toggle() {
         Library::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meetings"));
     let meeting = library.meeting("1790000500000-1002").unwrap();
     let range = OffsetRange::parse(Some("0:06"), Some("14")).unwrap();
-    let srt = render_subtitles(meeting.entries_in(range, NOW).unwrap(), SubtitleFormat::Srt);
+    let srt = render_subtitles(
+        meeting.entries_in(range, NOW).unwrap(),
+        Labels::default(),
+        SubtitleFormat::Srt,
+    );
     assert!(srt.starts_with("1\n00:00:05,500 --> "), "{srt}");
     assert!(srt.contains("\n2\n00:00:13,000 --> "), "{srt}");
     assert!(srt.contains("You: Performance profiling"), "{srt}");
@@ -791,6 +833,14 @@ fn parses_release_commands_and_rejects_invalid_limits_and_times() {
         vec!["hex", "meetings", "list", "--json"],
         vec!["hex", "meetings", "show", "latest", "--md"],
         vec!["hex", "meetings", "search", "problems"],
+        vec![
+            "hex",
+            "meetings",
+            "search",
+            "--meeting",
+            "latest",
+            "problems",
+        ],
         vec!["hex", "meetings", "chapters", "latest", "--json"],
         vec![
             "hex",
@@ -845,4 +895,110 @@ fn parses_release_commands_and_rejects_invalid_limits_and_times() {
         crate::meeting::query::parse_time("2026-10-20T12:00:00.123456Z", NOW, false).unwrap(),
         second + 123
     );
+}
+
+#[test]
+fn meetings_search_with_meeting_flag_scopes_to_that_meeting() {
+    let meetings_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meetings");
+    let root = temp();
+    let dest = root.join("meetings");
+    copy_dir_all(&meetings_dir, &dest);
+
+    let mut all = Vec::new();
+    meetings_to(
+        &root,
+        &MeetingsCommand::Search {
+            query: "cron".into(),
+            meeting: None,
+            since: None,
+            until: None,
+            limit: 10,
+            tag: None,
+            json: false,
+        },
+        NOW,
+        false,
+        &mut all,
+    )
+    .unwrap();
+    let all = String::from_utf8(all).unwrap();
+    assert!(all.contains("1790000000000-1001"), "{all}");
+    assert!(all.contains("1790001000000-1003"), "{all}");
+
+    let mut scoped = Vec::new();
+    meetings_to(
+        &root,
+        &MeetingsCommand::Search {
+            query: "cron".into(),
+            meeting: Some("1790000000000-1001".into()),
+            since: None,
+            until: None,
+            limit: 10,
+            tag: None,
+            json: false,
+        },
+        NOW,
+        false,
+        &mut scoped,
+    )
+    .unwrap();
+    let scoped = String::from_utf8(scoped).unwrap();
+    assert!(scoped.contains("1790000000000-1001"), "{scoped}");
+    assert!(!scoped.contains("1790001000000-1003"), "{scoped}");
+
+    // Unknown meeting id fails clearly instead of searching everything.
+    let mut missing = Vec::new();
+    assert!(
+        meetings_to(
+            &root,
+            &MeetingsCommand::Search {
+                query: "cron".into(),
+                meeting: Some("does-not-exist".into()),
+                since: None,
+                until: None,
+                limit: 10,
+                tag: None,
+                json: false,
+            },
+            NOW,
+            false,
+            &mut missing,
+        )
+        .is_err()
+    );
+
+    // `latest` resolves like `meetings show latest`.
+    let mut latest = Vec::new();
+    meetings_to(
+        &root,
+        &MeetingsCommand::Search {
+            query: "cron".into(),
+            meeting: Some("latest".into()),
+            since: None,
+            until: None,
+            limit: 10,
+            tag: None,
+            json: false,
+        },
+        NOW,
+        false,
+        &mut latest,
+    )
+    .unwrap();
+    let latest = String::from_utf8(latest).unwrap();
+    assert!(!latest.contains("1790000000000-1001"), "{latest}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_all(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }

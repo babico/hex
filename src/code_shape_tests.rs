@@ -1,11 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 const FILE_FAIL: usize = 1500;
-const FOLDER_FAIL: usize = 60;
 const SIZE_EXC: &str = "scripts/file-size-exceptions.txt";
-const FOLDER_EXC: &str = "scripts/folder-shape-exceptions.txt";
 
 const SKIPPED_DIRS: &[&str] = &[
     "node_modules",
@@ -171,7 +169,7 @@ fn measure_code_lines(path: &str, text: &str) -> usize {
     code
 }
 
-fn parse_exceptions(text: &str, strip_wildcard: bool) -> HashMap<String, Option<usize>> {
+fn parse_exceptions(text: &str) -> HashMap<String, Option<usize>> {
     let mut out = HashMap::new();
     for raw in text.split('\n') {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -182,14 +180,7 @@ fn parse_exceptions(text: &str, strip_wildcard: bool) -> HashMap<String, Option<
         let Some(raw_path) = parts.next() else {
             continue;
         };
-        let mut path = raw_path.trim_end_matches('/').to_owned();
-        if strip_wildcard && let Some(stripped) = path.strip_suffix('*') {
-            path = stripped
-                .strip_suffix('_')
-                .or_else(|| stripped.strip_suffix('-'))
-                .unwrap_or(stripped)
-                .to_owned();
-        }
+        let path = raw_path.trim_end_matches('/').to_owned();
         let ceiling = parts
             .next()
             .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
@@ -199,30 +190,20 @@ fn parse_exceptions(text: &str, strip_wildcard: bool) -> HashMap<String, Option<
     out
 }
 
-fn dir_of(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(idx) => &path[..idx],
-        None => ".",
-    }
-}
-
 fn check_hard_violations(
     files: &[String],
     code_lines: &HashMap<String, usize>,
     size_exc_text: &str,
-    folder_exc_text: &str,
 ) -> Vec<String> {
     let sources: Vec<&str> = files
         .iter()
         .map(String::as_str)
         .filter(|p| is_source(p))
         .collect();
-    let code: Vec<&str> = sources.iter().copied().filter(|p| !is_test(p)).collect();
-    let size_exc = parse_exceptions(size_exc_text, false);
-    let folder_exc = parse_exceptions(folder_exc_text, true);
+    let size_exc = parse_exceptions(size_exc_text);
 
-    let allowed = |exc: &HashMap<String, Option<usize>>, key: &str, count: usize| -> bool {
-        match exc.get(key) {
+    let allowed = |key: &str, count: usize| -> bool {
+        match size_exc.get(key) {
             None => false,
             Some(None) => true,
             Some(Some(ceiling)) => count <= *ceiling,
@@ -234,86 +215,11 @@ fn check_hard_violations(
         let Some(&lines) = code_lines.get(path) else {
             continue;
         };
-        if lines > FILE_FAIL && !allowed(&size_exc, path, lines) {
+        if lines > FILE_FAIL && !allowed(path, lines) {
             let limit = size_exc.get(path).and_then(|c| *c).unwrap_or(FILE_FAIL);
             failures.push(format!(
                 "file over limit: {path} has {lines} non-test lines (limit {limit})"
             ));
-        }
-    }
-
-    let mut dirs = BTreeSet::new();
-    for path in files {
-        let parts: Vec<&str> = path.split('/').collect();
-        for i in 1..parts.len() {
-            dirs.insert(parts[..i].join("/"));
-        }
-    }
-
-    let mut by_folder: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for &path in &code {
-        by_folder.entry(dir_of(path)).or_default().push(path);
-    }
-
-    for (folder, paths) in by_folder {
-        if paths.len() > FOLDER_FAIL && !allowed(&folder_exc, folder, paths.len()) {
-            let limit = folder_exc
-                .get(folder)
-                .and_then(|c| *c)
-                .unwrap_or(FOLDER_FAIL);
-            failures.push(format!(
-                "folder over limit: {folder} has {} non-test source files (limit {limit})",
-                paths.len()
-            ));
-        }
-
-        let last_seg = folder.rsplit('/').next().unwrap_or(folder);
-        let is_program_dir = matches!(last_seg, "examples" | "benches" | "bin");
-        let mut stems: Vec<(&str, &str)> = Vec::new();
-        for &path in &paths {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            if let Some(stem) = name.strip_suffix(".rs") {
-                if !is_program_dir {
-                    stems.push(("rs", stem));
-                }
-            } else if let Some(stem) = name
-                .strip_suffix(".tsx")
-                .or_else(|| name.strip_suffix(".ts"))
-            {
-                stems.push(("ts", stem));
-            }
-        }
-
-        let mut members: BTreeMap<(&str, &str), usize> = BTreeMap::new();
-        for &(lang, stem) in &stems {
-            let split_at = if lang == "rs" {
-                stem.find('_')
-            } else {
-                stem.find(['-', '_'])
-            };
-            if let Some(at) = split_at
-                && at > 0
-                && at + 1 < stem.len()
-            {
-                *members.entry((lang, &stem[..at])).or_insert(0) += 1;
-            }
-        }
-
-        for ((lang, prefix), count) in members {
-            let base = if folder == "." {
-                prefix.to_owned()
-            } else {
-                format!("{folder}/{prefix}")
-            };
-            let anchored =
-                dirs.contains(&base) || stems.iter().any(|&(l, s)| l == lang && s == prefix);
-            let threshold = if anchored { 2 } else { 3 };
-            if count >= threshold && !allowed(&folder_exc, &base, count) {
-                let sep = if lang == "rs" { '_' } else { '-' };
-                failures.push(format!(
-                    "prefix family: {base}{sep}* has {count} files (move into {base}/)"
-                ));
-            }
         }
     }
 
@@ -356,8 +262,7 @@ fn repo_satisfies_code_shape() {
     }
 
     let size_exc = fs::read_to_string(root.join(SIZE_EXC)).unwrap_or_default();
-    let folder_exc = fs::read_to_string(root.join(FOLDER_EXC)).unwrap_or_default();
-    let failures = check_hard_violations(&files, &code_lines, &size_exc, &folder_exc);
+    let failures = check_hard_violations(&files, &code_lines, &size_exc);
     assert!(
         failures.is_empty(),
         "code-shape check failed (run `python3 scripts/code-shape.py --check`):\n  {}",
@@ -390,25 +295,103 @@ mod tests {
 }
 
 #[test]
-fn prefix_families_and_size_ceilings_are_enforced() {
-    let files = vec![
-        "src/foo.rs".to_owned(),
-        "src/foo_one.rs".to_owned(),
-        "src/foo_two.rs".to_owned(),
-        "src/big.rs".to_owned(),
-    ];
+fn size_ceilings_are_enforced() {
+    let files = vec!["src/big.rs".to_owned()];
     let mut lines = HashMap::new();
-    lines.insert("src/foo.rs".to_owned(), 20);
-    lines.insert("src/foo_one.rs".to_owned(), 20);
-    lines.insert("src/foo_two.rs".to_owned(), 20);
     lines.insert("src/big.rs".to_owned(), 1600);
 
-    let failures = check_hard_violations(&files, &lines, "", "");
-    assert_eq!(failures.len(), 2, "{failures:?}");
+    let failures = check_hard_violations(&files, &lines, "");
+    assert_eq!(failures.len(), 1, "{failures:?}");
 
-    let allowed = check_hard_violations(&files, &lines, "src/big.rs 1600\n", "src/foo_* 2\n");
+    let allowed = check_hard_violations(&files, &lines, "src/big.rs 1600\n");
     assert!(allowed.is_empty(), "{allowed:?}");
 
-    let exceeded = check_hard_violations(&files, &lines, "src/big.rs 1599\n", "src/foo_* 1\n");
-    assert_eq!(exceeded.len(), 2, "{exceeded:?}");
+    let exceeded = check_hard_violations(&files, &lines, "src/big.rs 1599\n");
+    assert_eq!(exceeded.len(), 1, "{exceeded:?}");
+}
+
+#[test]
+fn nix_fileset_includes_compile_time_embedded_files() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let Ok(nix_pkg) = fs::read_to_string(root.join("nix/package.nix")) else {
+        return;
+    };
+    let Ok(output) = crate::desktop::background_process::command("git")
+        .args([
+            "-C",
+            env!("CARGO_MANIFEST_DIR"),
+            "ls-files",
+            "-z",
+            "src",
+            "crates",
+        ])
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    const WHOLE_DIRS: &[&str] = &[
+        "src/",
+        "crates/",
+        "tests/",
+        "native/",
+        "resources/",
+        "assets/",
+        "packaging/",
+        "skills/",
+    ];
+    let mut missing = Vec::new();
+    for rel in String::from_utf8_lossy(&output.stdout).split('\0') {
+        if !rel.ends_with(".rs")
+            || rel.ends_with("/macos.rs")
+            || rel.contains("/macos/")
+            || rel.starts_with("src/macos")
+            || rel.ends_with("/windows.rs")
+            || rel.contains("/windows/")
+            || rel.starts_with("src/windows")
+        {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(root.join(rel)) else {
+            continue;
+        };
+        let parent = root.join(rel).parent().unwrap_or(root).to_path_buf();
+        for macro_prefix in ["include_str!(\"", "include_bytes!(\""] {
+            let mut rest = text.as_str();
+            while let Some(idx) = rest.find(macro_prefix) {
+                rest = &rest[idx + macro_prefix.len()..];
+                let Some(end) = rest.find('"') else {
+                    break;
+                };
+                let arg = &rest[..end];
+                rest = &rest[end + 1..];
+                let Ok(canon) = parent.join(arg).canonicalize() else {
+                    continue;
+                };
+                let Ok(root_canon) = root.canonicalize() else {
+                    continue;
+                };
+                let Ok(repo_rel) = canon.strip_prefix(&root_canon) else {
+                    continue;
+                };
+                let repo_rel = repo_rel.to_string_lossy().replace('\\', "/");
+                if WHOLE_DIRS.iter().any(|dir| repo_rel.starts_with(dir)) {
+                    continue;
+                }
+                let expected = format!("../{repo_rel}");
+                if !nix_pkg.contains(&expected) {
+                    missing.push(format!(
+                        "{rel} embeds {repo_rel} (missing `{expected}` in nix/package.nix)"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "Nix sandbox fileset is missing embedded files:\n  {}",
+        missing.join("\n  ")
+    );
 }

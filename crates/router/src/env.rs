@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use crate::config::{RouterConfig, RouterDirs};
 use crate::model::ScrawlBundle;
-use crate::routing::Registration;
 
 /// Writes one line to the host's log.
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
@@ -21,8 +20,26 @@ pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 /// A bundle's summary, as sent to a session.
 pub type Summary = fn(&ScrawlBundle, &Path) -> String;
 
-/// The `/sdk.js` registration for a tab's URL, when the host serves `/sdk.js`.
-pub type Pages = fn(&str) -> Option<Registration>;
+/// A contact sheet's bytes re-encoded as PNG. Some OpenAI-compatible servers (LM Studio)
+/// accept only PNG or JPEG `data:` URLs, so a WebP sheet is converted when inlined.
+pub type AsPng = fn(&[u8]) -> anyhow::Result<Vec<u8>>;
+
+/// One answer from the host's outbound HTTPS client.
+#[derive(Clone, Debug)]
+pub struct HttpsReply {
+    pub status: u16,
+    pub retry_after: Option<Duration>,
+    pub body: String,
+}
+
+/// One outbound HTTPS POST through the host's TLS/proxy stack (`src/net` in Hex).
+pub type HttpsPost = fn(
+    url: &str,
+    bearer_key: &str,
+    user_agent: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> anyhow::Result<HttpsReply>;
 
 /// One answer from a host's OpenCode transport.
 #[derive(Clone, Debug)]
@@ -59,8 +76,10 @@ pub struct Env {
     pub dirs: RouterDirs,
     pub log: Option<Log>,
     pub summary: Option<Summary>,
-    pub pages: Option<Pages>,
-    /// Configured by a host that reaches OpenCode another way (Windows: a service in WSL).
+    pub https: Option<HttpsPost>,
+    /// Converts an inlined WebP contact sheet to PNG; without one it is sent as WebP.
+    pub as_png: Option<AsPng>,
+    /// Configured by a host that reaches OpenCode another way (`desktop::opencode_service`).
     pub opencode: Option<Arc<dyn OpenCode>>,
     /// Configured by a host: reads this Mac's OpenCode history and sessions' last lines. Off
     /// when nothing configured the router (tests).

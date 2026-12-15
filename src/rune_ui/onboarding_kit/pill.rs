@@ -5,7 +5,7 @@
 //! permissions, then back to centre stage for `"Hex is ready"`.
 
 use crate::desktop::i18n::{tr, tr_named};
-use rune::{Align, El, Spring, Transition, el, icon, row, text};
+use rune::{Align, El, MotionIntent, Spring, Transition, el, icon, row, text};
 #[cfg(not(test))]
 use std::sync::Mutex;
 
@@ -34,8 +34,8 @@ pub(crate) fn up(s: &Onboard) -> bool {
     s.flow == Flow::FirstRun
         && !s.had_model
         && s.download.is_some()
-        && s.step != Step::Ready
-        && !(matches!(s.step, Step::Pick | Step::Started | Step::Waiting)
+        && s.step() != Step::Ready
+        && !(matches!(s.step(), Step::Pick | Step::Started | Step::Waiting)
             && !super::sketches::playing(s))
 }
 
@@ -141,6 +141,7 @@ pub(crate) fn pill(p: Paint, download: Download, closed: f32) -> El {
     };
     let pill = row()
         .key("download-pill-shell")
+        .motion_intent(MotionIntent::COMPOSITE)
         .h(HEIGHT)
         .pl(9.0)
         .pr(11.0)

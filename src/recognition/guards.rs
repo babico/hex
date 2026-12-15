@@ -5,26 +5,6 @@ use crate::audio::CaptureInstant;
 use crate::control::ControlReply;
 use crate::dictation::audio::DictationAudio;
 
-/// Whether Hex takes Escape from the app in front: for a capture (drawing,
-/// its press, the capsule's picker) and a held dictation it cancels, never a
-/// hands-free one, and never while a programmatic dictation records: the
-/// listener ignores every key then, so Escape stays with its owner app
-/// rather than being swallowed.
-pub(super) fn claims_escape(
-    programmatic: bool,
-    capture_escape: bool,
-    held_dictation: bool,
-) -> bool {
-    !programmatic && (capture_escape || held_dictation)
-}
-
-/// Whether a Caps Lock press may act. An Annotate capture records the
-/// narration itself, so a Caps Lock press must not start a dictation over it;
-/// a press that finishes an already-running Caps Lock capture still works.
-pub(super) fn caps_lock_can_press(caps_recording: bool, annotate_recording: bool) -> bool {
-    caps_recording || !annotate_recording
-}
-
 /// Why a control can't start a capture now, if it can't.
 pub(super) fn capture_refusal(other_recording: bool, suspended: bool) -> Option<ControlReply> {
     if other_recording {
@@ -54,6 +34,20 @@ pub(super) fn paste_last_refusal(capture_active: bool) -> Option<ControlReply> {
     })
 }
 
+/// Whether Paste Last's picker stands down (closing one that is open):
+/// shortcuts are suspended, a programmatic dictation holds the keys, or a
+/// shortcut dictation records. An Annotate capture or a meeting recording
+/// never does: neither owns the paste target, so a tap or a hold works
+/// over either and neither stops.
+#[cfg(hex_capture)]
+pub(super) fn paste_picker_paused(
+    shortcuts_suspended: bool,
+    programmatic: bool,
+    dictation_recording: bool,
+) -> bool {
+    shortcuts_suspended || programmatic || dictation_recording
+}
+
 /// The instant a shortcut edge applies to. A capture pressed while the
 /// microphone was released has no authoritative timeline yet, so its edge
 /// uses wall-clock time instead.
@@ -66,8 +60,8 @@ pub(super) fn capture_boundary(input: &DictationAudio, pressed_cold: bool) -> Ca
 }
 
 /// Whether a press sees a released microphone now. While the microphone is
-/// being opened again the previous state stands: the stream's timeline starts
-/// at its open, so a press must not anchor to the closed one's zero instant.
+/// being opened again (or when Bluetooth auto-released while idle) a closed
+/// input has no timeline yet, so a press anchors to wall-clock time instead.
 pub(super) fn release_for_press(
     release_microphone: bool,
     previous: bool,
@@ -104,9 +98,9 @@ impl Release {
     }
 
     /// This pass's press latch, keeping the recording capture's own record.
-    fn observed(self, released: bool, input_open: bool) -> Self {
+    fn observed(self, released: bool, bluetooth: bool, input_open: bool) -> Self {
         Self {
-            press: release_for_press(released, self.press, input_open),
+            press: release_for_press(released, self.press || bluetooth, input_open),
             capture: self.capture,
         }
     }
@@ -121,6 +115,8 @@ pub(super) struct WarmRelease {
     /// What the owner was last told about being away. It starts with neither,
     /// so the first pass tells it.
     forward_away: bool,
+    /// What the owner last observed for Labs › Keep Bluetooth microphone warm.
+    forward_keep_bluetooth_warm: bool,
 }
 
 impl WarmRelease {
@@ -132,6 +128,7 @@ impl WarmRelease {
             Self {
                 forwarded: released,
                 forward_away: false,
+                forward_keep_bluetooth_warm: crate::labs::keep_bluetooth_mic_warm(),
             },
             Release::new(released),
         )
@@ -149,7 +146,12 @@ impl WarmRelease {
             input.set_away(away);
             self.forward_away = away;
         }
-        release.observed(released, input.is_open())
+        let keep_bluetooth_warm = crate::labs::keep_bluetooth_mic_warm();
+        if keep_bluetooth_warm != self.forward_keep_bluetooth_warm {
+            input.reconcile_policy();
+            self.forward_keep_bluetooth_warm = keep_bluetooth_warm;
+        }
+        release.observed(released, input.is_bluetooth(), input.is_open())
     }
 }
 
@@ -167,7 +169,7 @@ mod tests {
         assert!(release.press && release.capture);
 
         // The stream is back: the next press is warm...
-        release = release.observed(false, true);
+        release = release.observed(false, false, true);
         assert!(!release.press);
         // ...but the capture started cold still owes its tone.
         assert!(release.capture);
@@ -175,5 +177,23 @@ mod tests {
         // A press started warm never owed one.
         release.begin();
         assert!(!release.press && !release.capture);
+    }
+
+    #[test]
+    fn non_bluetooth_observed_is_unchanged_and_bluetooth_follows_open_state() {
+        for released in [false, true] {
+            for previous in [false, true] {
+                for open in [false, true] {
+                    assert_eq!(
+                        Release::new(previous).observed(released, false, open).press,
+                        release_for_press(released, previous, open)
+                    );
+                }
+            }
+        }
+        // Bluetooth while closed treats a press as cold even with release_while_idle off.
+        assert!(Release::new(false).observed(false, true, false).press);
+        // Bluetooth inside its 20 s burst window (open) treats the next press as warm.
+        assert!(!Release::new(true).observed(false, true, true).press);
     }
 }

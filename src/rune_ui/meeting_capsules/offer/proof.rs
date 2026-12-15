@@ -28,6 +28,7 @@ fn provider_cases() -> Vec<(&'static str, MeetingCandidate)> {
         ("whatsapp", "net.whatsapp.WhatsApp", "WhatsApp", None, ""),
         ("gather", "com.gather.GatherV2", "Gather", None, ""),
         ("discord", "com.hnc.Discord", "Discord", None, ""),
+        ("tuple", "app.tuple.app", "Tuple", None, ""),
         (
             "signal",
             "org.whispersystems.signal-desktop",
@@ -140,7 +141,8 @@ fn the_offer_keeps_its_corner_controls_and_clear_input_margin() {
                         });
                         let [bx, by, bw, bh] = end.rect;
                         near(by - y, 8.);
-                        near(x + w - bx - bw, 8.);
+                        // The action sits on the capsule's 6 pt end inset.
+                        near(x + w - bx - bw, 6.);
                         near(bh, 28.);
                         near(get("pill").radius - end.radius, 8.);
                         let [_, _, mw, mh] = get("provider-mark").rect;
@@ -212,7 +214,7 @@ fn the_offer_has_no_default_key_and_names_each_focus_target() {
         assert!(commands.try_recv().is_err());
         key(&mut rt, rune::Key::Text(" ".into()));
         match tabs {
-            1 => assert!(rt.state.more_open),
+            1 => assert!(rt.state.more_open()),
             2 => assert!(matches!(
                 commands.try_recv(),
                 Ok(ControllerCommand::Dismiss)
@@ -245,7 +247,7 @@ fn detected_offer_sheet() {
                 let (mut rt, commands, chosen) =
                     runtime(offer(candidate.clone()), false, dark, PANEL);
                 let size = rt.state.presentation.window();
-                rt.transparent = true;
+                rt.set_transparent(true);
                 rt.set_viewport(size, 2.0);
                 let native =
                     offer_surface::local_bundle(&candidate).and_then(offer_surface::native_icon);
@@ -335,7 +337,13 @@ fn a_record_click_keeps_its_corner_until_the_worker_is_live() {
                         let mut model = PillModel::default();
                         model.apply(&event, Instant::now());
                         let r = model.pill(true).unwrap().clone();
-                        rt.update(move |c, tx| c.start_recording(r, tx));
+                        rt.update(move |c, tx| {
+                            let anchor = Anchor {
+                                corner: c.corner,
+                                display: c.display.clone(),
+                            };
+                            c.start_recording(r, anchor, tx);
+                        });
                     }
                     if [1, started_frame + 50].contains(&frame) {
                         rt.pointer_down(x, y);
@@ -375,7 +383,7 @@ fn a_record_click_keeps_its_corner_until_the_worker_is_live() {
                             assert!(texts(&rt).contains(&tr("Starting…").to_owned()));
                         }
                     }
-                    assert!(rt.find("stop").is_none() && !rt.state.hovered);
+                    assert!(rt.find("stop").is_none() && !rt.state.hovered());
                     assert!(commands.try_recv().is_err());
                     last = (w, h);
                 }
@@ -393,8 +401,8 @@ fn a_record_click_keeps_its_corner_until_the_worker_is_live() {
 #[test]
 fn pending_offers_never_mask_a_failure_or_adopt_another_start() {
     use offer::{Host, Route};
-    let id = OfferId::at(Instant::now());
-    let other = OfferId::at(Instant::now() + Duration::from_secs(1));
+    let id = OfferId::next();
+    let other = OfferId::next();
     let failed = ControllerEvent::Failed {
         title: "Fixture".into(),
         error: "Permission denied".into(),
@@ -425,5 +433,53 @@ fn pending_offers_never_mask_a_failure_or_adopt_another_start() {
     tap(&mut rt, "record");
     assert!(!rt.state.presentation.inherits_offer_window());
     assert!(rt.find("record").is_some() && rt.find("elapsed").is_none());
+}
+
+#[test]
+fn an_offer_started_recording_stopped_without_hovering_still_pauses_the_ready_panel_on_hover() {
+    let (mut rt, _commands, _) = runtime(offer(slack_huddle()), false, false, PANEL);
+    tap(&mut rt, "record");
+    assert!(
+        rt.state.presentation.hold_hover,
+        "pressing Record holds hover while contracting to the recording pill"
+    );
+    rt.update(|c, tx| {
+        c.start_recording(
+            Recording {
+                id: "offer-ready".into(),
+                title: "Slack Huddle".into(),
+                started: Instant::now(),
+                automatic: false,
+                warning: None,
+            },
+            Anchor::default(),
+            tx,
+        );
+    });
+    // Stop from menu bar / pane / CLI without ever hovering the pill.
+    let Kind::Ready(manifest) = ready_transcript() else {
+        unreachable!()
+    };
+    rt.update(move |c, tx| {
+        c.capture_stopped();
+        assert!(!c.presentation.hold_hover);
+        c.published(manifest);
+        assert!(!c.presentation.hold_hover);
+        c.stir(tx);
+    });
+    // Hovering the finished panel must register and pause the stay ring.
+    rt.update(|c, tx| {
+        c.set_hovered(true);
+        c.wake_for_stay(tx);
+    });
+    assert!(rt.state.hovered());
+    assert!(matches!(
+        &rt.state.state,
+        State::Ready {
+            hover: ReadyHover::Hovered,
+            stay,
+            ..
+        } if !stay.running()
+    ));
 }
 

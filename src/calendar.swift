@@ -35,6 +35,8 @@ private struct BridgeEvent: Codable {
     let free: Bool
     let cancelled: Bool
     let declined: Bool
+    /// The user was invited and hasn't answered yet.
+    let pending: Bool
     let attendees: [String]
     let location: String?
     let notes: String?
@@ -159,7 +161,25 @@ public func hexCalendarCalendars() -> UnsafeMutablePointer<CChar>? {
     }
 }
 
-/// Events overlapping the window, soonest first, at most `limit`.
+/// An attendee's lowercased email address, without `mailto:`.
+private func address(_ participant: EKParticipant) -> String {
+    let raw = participant.url.absoluteString
+        .replacingOccurrences(of: "mailto:", with: "", options: .caseInsensitive)
+    return (raw.removingPercentEncoding ?? raw).lowercased()
+}
+
+/// The user's own address for a calendar's account, as a best-effort extra
+/// check beside `isCurrentUser`: Google and many CalDAV accounts appear to
+/// title the account with the address invitations go to. Only the account
+/// is used, never a calendar's own title, since a colleague's added calendar
+/// can be titled with their address. Not yet checked against a real account.
+private func ownAddress(_ calendar: EKCalendar?) -> String? {
+    guard let title = calendar?.source?.title.trimmingCharacters(in: .whitespaces).lowercased(),
+          title.contains("@"), !title.contains(" ") else { return nil }
+    return title
+}
+
+/// Events overlapping the window; Rust applies calendar filters before its limit.
 @_cdecl("hex_calendar_events")
 public func hexCalendarEvents(_ fromMs: Double, _ toMs: Double, _ limit: Int32) -> UnsafeMutablePointer<CChar>? {
     autoreleasepool {
@@ -173,13 +193,20 @@ public func hexCalendarEvents(_ fromMs: Double, _ toMs: Double, _ limit: Int32) 
         )
         let events = store.events(matching: predicate)
             .sorted { $0.startDate < $1.startDate }
-            .prefix(Int(max(limit, 0)))
             .map { event -> BridgeEvent in
-                let attendees = event.attendees ?? []
-                let declined = attendees.contains { $0.isCurrentUser && $0.participantStatus == .declined }
+                let attendees = (event.attendees ?? []) + (event.organizer.map { [$0] } ?? [])
+                let own = ownAddress(event.calendar)
+                let isSelf = { (participant: EKParticipant) in
+                    participant.isCurrentUser || (own != nil && address(participant) == own)
+                }
+                let declined = attendees.contains { isSelf($0) && $0.participantStatus == .declined }
+                let organizedBySelf = event.organizer.map(isSelf) ?? false
+                let pending = !organizedBySelf && (event.attendees ?? []).contains {
+                    isSelf($0) && $0.participantStatus == .pending
+                }
                 let others = attendees
-                    .filter { !$0.isCurrentUser && $0.participantType != .room && $0.participantType != .resource }
-                    .map { $0.name ?? $0.url.absoluteString.replacingOccurrences(of: "mailto:", with: "") }
+                    .filter { !isSelf($0) && $0.participantType != .room && $0.participantType != .resource }
+                    .map { $0.name ?? $0.url.absoluteString.replacingOccurrences(of: "mailto:", with: "", options: .caseInsensitive) }
                 return BridgeEvent(
                     id: event.eventIdentifier ?? event.calendarItemIdentifier,
                     calendar: event.calendar?.calendarIdentifier ?? "",
@@ -190,6 +217,7 @@ public func hexCalendarEvents(_ fromMs: Double, _ toMs: Double, _ limit: Int32) 
                     free: event.availability == .free,
                     cancelled: event.status == .canceled,
                     declined: declined,
+                    pending: pending,
                     attendees: others,
                     location: event.location,
                     notes: event.notes.map { String($0.prefix(notesLimit)) },

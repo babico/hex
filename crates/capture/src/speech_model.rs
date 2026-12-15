@@ -286,34 +286,35 @@ pub fn missing(why: &str, locale: &str, error: Option<&str>) -> MissingTranscrip
     match why {
         "downloading" => MissingTranscript {
             reason: format!(
-                "{model} was still downloading. The audio is saved, and Scrawl adds the \
+                "{model} was still downloading. The audio is saved, and Hex adds the \
                  transcript to this bundle when the download finishes."
             ),
             retry: true,
         },
         "permission" => MissingTranscript {
-            reason: "Speech Recognition is off for Scrawl. The audio is saved, and Scrawl adds \
-                     the transcript to this bundle once it's on (Scrawl Settings › Permissions)."
+            reason: "Speech Recognition is off for Hex. The audio is saved, and Hex adds \
+                     the transcript to this bundle once it's on (System Settings › Privacy & \
+                     Security › Speech Recognition)."
                 .to_owned(),
             retry: true,
         },
         "dictation" => MissingTranscript {
             reason: "Dictation's on-device model isn't on this Mac. Turn on Dictation in System \
-                     Settings › Keyboard, and Scrawl adds the transcript to this bundle once it's \
+                     Settings › Keyboard, and Hex adds the transcript to this bundle once it's \
                      there."
                 .to_owned(),
             retry: true,
         },
         "unsupported" => MissingTranscript {
             reason: format!(
-                "this Mac has no Apple speech model for {locale}. Hex can transcribe instead \
-                 (Scrawl Settings › Recording)."
+                "this Mac has no Apple speech model for {locale}. Hex's dictation model can \
+                 transcribe instead (Hex Settings › Annotate)."
             ),
             retry: false,
         },
         _ => MissingTranscript {
             reason: format!(
-                "{model} couldn't be installed{}. The audio is saved, and Scrawl adds the \
+                "{model} couldn't be installed{}. The audio is saved, and Hex adds the \
                  transcript to this bundle if a later try works.",
                 error.map(|e| format!(" ({e})")).unwrap_or_default()
             ),
@@ -332,7 +333,8 @@ pub fn mark_pending(bundle_dir: &Path) {
     }
 }
 
-/// Every marked bundle in `captures`.
+/// Every marked Hex annotation package in `captures`. Legacy `.scrawl`
+/// packages stay read-only even in a shared folder.
 pub fn transcribe_pending(captures: &Path) {
     let Ok(entries) = std::fs::read_dir(captures) else {
         return;
@@ -340,7 +342,10 @@ pub fn transcribe_pending(captures: &Path) {
     let pending: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|dir| dir.join(PENDING).is_file())
+        .filter(|dir| {
+            scrawl_router::bundle::manifest_name(dir) == Some(scrawl_router::bundle::MANIFEST)
+                && dir.join(PENDING).is_file()
+        })
         .collect();
     for dir in pending {
         transcribe_one(&dir);
@@ -385,13 +390,11 @@ pub fn transcribe_again(dir: &Path) -> Result<bool> {
         frame.said = said;
     }
     bundle.transcript = transcript;
-    std::fs::write(
-        dir.join("scrawl.json"),
-        serde_json::to_vec_pretty(&bundle).context("Could not encode scrawl.json")?,
-    )?;
-    std::fs::write(
-        dir.join("summary.md"),
-        crate::sketch::summary_markdown(&bundle, &dir),
+    scrawl_router::bundle::publish(&dir, &bundle)
+        .context("Could not publish annotation manifest")?;
+    scrawl_router::bundle::replace_private(
+        &dir.join("summary.md"),
+        crate::sketch::summary_markdown(&bundle, &dir).as_bytes(),
     )?;
     let _ = std::fs::remove_file(dir.join(PENDING));
     Ok(true)
@@ -525,11 +528,30 @@ mod tests {
         assert!(dictation.retry && dictation.reason.contains("Turn on Dictation"));
         // macOS 15 without Speech Recognition: transcribed again once it's allowed.
         let off = missing("permission", "en_US", Some("Speech Recognition is off"));
-        assert!(
-            off.retry
-                && off
-                    .reason
-                    .starts_with("Speech Recognition is off for Scrawl.")
-        );
+        assert!(off.retry && off.reason.starts_with("Speech Recognition is off for Hex."));
+        for reason in [
+            &downloading.reason,
+            &unsupported.reason,
+            &failed.reason,
+            &dictation.reason,
+            &off.reason,
+        ] {
+            assert!(!reason.contains("Scrawl"), "{reason}");
+            assert!(reason.contains("Hex"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn hex_annotation_transcribe_pending_leaves_legacy_scrawl_bundles_untouched() {
+        let root = std::env::temp_dir().join(crate::pipeline::make_bundle_id());
+        let legacy = root.join("legacy.scrawl");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let bytes = include_bytes!("../../../tests/fixtures/annotations/marked-v1.json");
+        std::fs::write(legacy.join("scrawl.json"), bytes).unwrap();
+        std::fs::write(legacy.join(PENDING), b"").unwrap();
+        transcribe_pending(&root);
+        assert!(legacy.join(PENDING).is_file());
+        assert_eq!(std::fs::read(legacy.join("scrawl.json")).unwrap(), bytes);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

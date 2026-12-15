@@ -175,7 +175,8 @@ const COVERAGE_MS: f32 = 35_000.0;
 
 /// Marks in drawing order, grouped while they were drawn on the same screen with no click or drag
 /// (`actions`, sorted times) between them; then neighbouring groups merge until they fit `budget`,
-/// same-screen pairs with the least ink first, else the most alike. Flags stay on their own.
+/// same-screen pairs with the least ink first. Distinct screens and flags never merge.
+/// The budget is soft: preserving ink on its own screen takes precedence.
 fn group_marks(
     frames: &[&RgbaFrame],
     marks: &[Mark],
@@ -214,30 +215,20 @@ fn group_marks(
     // How far the screen around the marks' ink was, as each was drawn, from the screen at
     // `last`, where the keyframe will be.
     let spread = |group: &[usize], last: usize| {
-        let [x0, y0, x1, y1] =
-            group
-                .iter()
-                .chain([&last])
-                .fold([1.0_f32, 1.0, 0.0, 0.0], |r, &j| {
-                    let b = marks[j].box_norm;
-                    [
-                        r[0].min(b[0]),
-                        r[1].min(b[1]),
-                        r[2].max(b[2]),
-                        r[3].max(b[3]),
-                    ]
-                });
-        let around = [
-            (x0 - INK_CONTEXT).max(0.0),
-            (y0 - INK_CONTEXT).max(0.0),
-            (x1 + INK_CONTEXT).min(1.0),
-            (y1 + INK_CONTEXT).min(1.0),
-        ];
         group
             .iter()
-            .map(|&j| match (grid(j), grid(last)) {
-                (Some(a), Some(b)) => region_diff(a, b, around),
-                _ => 1.0,
+            .map(|&j| {
+                let [x0, y0, x1, y1] = marks[j].box_norm;
+                let around = [
+                    (x0 - INK_CONTEXT).max(0.0),
+                    (y0 - INK_CONTEXT).max(0.0),
+                    (x1 + INK_CONTEXT).min(1.0),
+                    (y1 + INK_CONTEXT).min(1.0),
+                ];
+                match (grid(j), grid(last)) {
+                    (Some(a), Some(b)) => region_diff(a, b, around),
+                    _ => 1.0,
+                }
             })
             .fold(0.0, f32::max)
     };
@@ -263,26 +254,20 @@ fn group_marks(
             _ => groups.push(vec![i]),
         }
     }
-    // `costs[k]` ranks merging group `k` into `k - 1`: on one screen by the ink they'd carry
-    // together, so same-screen merges stay balanced, else by how far the screens differ. Flags
-    // never merge.
+    // Rank only safe, same-screen merges by their combined ink.
     let cost = |groups: &[Vec<usize>], k: usize| {
         if k == 0 || !drawn(&groups[k - 1]) || !drawn(&groups[k]) {
             return None;
         }
         let merged = [&groups[k - 1][..], &groups[k]].concat();
         let spread = spread(&merged, *groups[k].last().unwrap());
-        Some(if spread < SAME_SCREEN {
-            (false, ink(&merged) as f32)
-        } else {
-            (true, spread)
-        })
+        (spread < SAME_SCREEN).then(|| ink(&merged))
     };
-    let mut costs: Vec<Option<(bool, f32)>> = (0..groups.len()).map(|k| cost(&groups, k)).collect();
+    let mut costs: Vec<Option<usize>> = (0..groups.len()).map(|k| cost(&groups, k)).collect();
     while groups.len() > budget {
         let Some(k) = (1..groups.len())
             .filter_map(|k| costs[k].map(|cost| (k, cost)))
-            .min_by(|(_, a), (_, b)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
+            .min_by_key(|(_, cost)| *cost)
             .map(|(k, _)| k)
         else {
             break;
@@ -306,7 +291,9 @@ fn group_marks(
 fn spoken_cue(word: &str) -> Option<(&'static str, f32, bool)> {
     let word = word
         .trim_matches(|c: char| !c.is_alphanumeric())
-        .to_lowercase();
+        .to_lowercase()
+        // Turkish İ lowercases to i + a combining dot; drop the dot so "İşte" matches "işte".
+        .replace('\u{307}', "");
     SPOKEN_CUES.iter().copied().find(|(cue, _, _)| *cue == word)
 }
 
@@ -395,11 +382,30 @@ const SPOKEN_CUES: &[(&str, f32, bool)] = &[
     ("quello", 42.0, false),
     ("quella", 42.0, false),
     ("vedi", 44.0, false),
+    // Turkish: exact words, so the common inflected forms are listed.
+    ("şimdi", 58.0, true),
+    ("bak", 58.0, true),
+    ("bakın", 58.0, true),
+    ("bakalım", 58.0, true),
+    ("işte", 58.0, true),
+    ("dikkat", 58.0, true),
+    ("burada", 56.0, true),
+    ("burası", 56.0, true),
+    ("buraya", 56.0, true),
+    ("bu", 44.0, false),
+    ("bunu", 44.0, false),
+    ("burayı", 44.0, false),
+    ("orada", 44.0, false),
+    ("şurada", 44.0, false),
+    ("şurası", 44.0, false),
+    ("şu", 42.0, false),
+    ("şunu", 42.0, false),
 ];
 
 fn ends_clause(text: &str, clause_words: usize) -> bool {
     let trimmed = text.trim_end_matches(['"', '\'', '”', '’', ')', ']']);
-    trimmed.ends_with(['.', '!', '?', ';', ':']) || (clause_words >= 3 && trimmed.ends_with(','))
+    trimmed.ends_with(crate::transcribe::SENTENCE_END)
+        || (clause_words >= 3 && trimmed.ends_with(','))
 }
 
 fn word_count(text: &str) -> usize {
@@ -502,8 +508,9 @@ pub fn said_per_keyframe(
             .rposition(|&start| start <= t0.saturating_add(50))
             .unwrap_or(0);
         // ASR words normally include their punctuation; separate punctuation tokens
-        // and contractions should still produce natural text.
-        let attached = unit.starts_with([',', '.', '!', '?', ';', ':', '’', '\'', ')', ']', '”']);
+        // and contractions should still produce natural text. A word that merely
+        // starts with a mark ('Save', .env, :hover) is a word of its own.
+        let attached = closes_previous_word(unit);
         // A separate punctuation token at a keyframe's start ends the one before.
         if attached && text[index].is_empty() && index > 0 {
             index -= 1;
@@ -523,8 +530,27 @@ pub fn said_per_keyframe(
         .collect()
 }
 
+/// Whether a transcript unit joins the text before it without a space: a
+/// standalone punctuation token or a split contraction suffix such as `'s`.
+fn closes_previous_word(unit: &str) -> bool {
+    if !unit.contains(char::is_alphanumeric) {
+        return unit.starts_with(crate::transcribe::SENTENCE_END)
+            || unit.starts_with([',', '、', '’', '\'', ')', ']', '”']);
+    }
+    let suffix = unit
+        .trim_end_matches(crate::transcribe::SENTENCE_END)
+        .trim_end_matches(',')
+        .strip_prefix(['’', '\''])
+        .map(str::to_ascii_lowercase);
+    matches!(
+        suffix.as_deref(),
+        Some("s" | "d" | "m" | "t" | "ve" | "re" | "ll")
+    )
+}
+
 /// Select representative captured frames. Callers use `keyframe_budget` for the
-/// default limit; an explicit zero requests no keyframes.
+/// default soft limit; distinct marked screens are preserved even when it is exceeded.
+/// An explicit zero requests no keyframes.
 pub fn select_keyframes(
     frames: &[RgbaFrame],
     strokes: &[Stroke],
@@ -569,29 +595,36 @@ pub fn select_keyframes(
             _ => None,
         })
         .collect();
-    let mut candidates: Vec<Candidate> = group_marks(&frames, marks, &actions, max_keyframes)
-        .into_iter()
-        .map(|group| {
-            let (first, last) = (&marks[group[0]], &marks[*group.last().unwrap()]);
-            Candidate {
-                frame: nearest_frame(&frames, last.t1),
-                span: (first.t0, last.t1),
-                score: 100.0,
-                reason: KeyframeReason::Mark,
-                event: group
-                    .iter()
-                    .map(|&i| describe_mark(&marks[i]))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-                marks: group,
-                cursor: None,
-            }
-        })
-        .collect();
     let deltas: Vec<_> = thumbnails
         .windows(2)
         .map(|pair| scene_transition_diff(&pair[0], &pair[1]))
         .collect();
+    // Leave a third of the ordinary budget for navigation, compressing redundant ink first.
+    let navigation_slots = if !actions.is_empty() || deltas.iter().any(|&d| d > 0.08) {
+        max_keyframes.div_ceil(3)
+    } else {
+        0
+    };
+    let mut candidates: Vec<Candidate> =
+        group_marks(&frames, marks, &actions, max_keyframes - navigation_slots)
+            .into_iter()
+            .map(|group| {
+                let (first, last) = (&marks[group[0]], &marks[*group.last().unwrap()]);
+                Candidate {
+                    frame: nearest_frame(&frames, last.t1),
+                    span: (first.t0, last.t1),
+                    score: 100.0,
+                    reason: KeyframeReason::Mark,
+                    event: group
+                        .iter()
+                        .map(|&i| describe_mark(&marks[i]))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                    marks: group,
+                    cursor: None,
+                }
+            })
+            .collect();
     for event in settled {
         match &event {
             InteractionEvent::Click { t, x, y, .. }
@@ -693,10 +726,17 @@ pub fn select_keyframes(
             let Some((cue, score, strong)) = spoken_cue(&word.text) else {
                 continue;
             };
+            // The cue lands where the transition settles, so a long, multi-frame scroll that
+            // starts on time but settles far later would caption a view that no longer shows
+            // what was meant. A one-step change always counts: when sampling is coarse, its
+            // end is a whole sampling interval after its start however quick it really was.
             let snapped = transitions
                 .iter()
-                .filter(|(_, (start, _), _)| {
-                    start.saturating_add(300) >= word.t0 && *start <= word.t0 + 1_200
+                .filter(|&&(frame, (start, end), _)| {
+                    let one_step = frames[frame - 1].t_ms == start;
+                    start.saturating_add(300) >= word.t0
+                        && start <= word.t0 + 1_200
+                        && (one_step || end <= word.t0.saturating_add(2_000))
                 })
                 .min_by_key(|(_, (start, _), _)| start.abs_diff(word.t0));
             let (frame, score, event) = match snapped {
@@ -754,8 +794,10 @@ pub fn select_keyframes(
         // Too close to a chosen frame, or among the marks drawn into one, whose screen it repeats.
         let t = frames[candidate.frame].t_ms;
         if selected.iter().any(|other| {
-            frames[other.frame].t_ms.abs_diff(t) < FRAME_GAP_MS
-                || (other.marks.len() > 1 && other.span.0 <= t && t <= other.span.1)
+            (frames[other.frame].t_ms.abs_diff(t) < FRAME_GAP_MS
+                || (other.marks.len() > 1 && other.span.0 <= t && t <= other.span.1))
+                && scene_transition_diff(&thumbnails[other.frame], &thumbnails[candidate.frame])
+                    < CUE_NOVELTY
         }) {
             return false;
         }
@@ -770,10 +812,30 @@ pub fn select_keyframes(
     let mut pending: Vec<Option<Candidate>> = candidates.into_iter().map(Some).collect();
     let mut selected: Vec<Candidate> = Vec::new();
     for slot in pending.iter_mut() {
-        if selected.len() == max_keyframes || slot.as_ref().is_none_or(|c| c.marks.is_empty()) {
+        if slot.as_ref().is_none_or(|c| c.marks.is_empty()) {
             break;
         }
         selected.extend(slot.take());
+    }
+    // Distinct marked screens may overflow the soft budget. Never discard their ink; the
+    // contact sheet has an overflow layout. Navigation still gets its reserved slots.
+    let mark_count = selected.len();
+    let max_keyframes = max_keyframes.max(mark_count + navigation_slots);
+    let navigation_end = (mark_count + navigation_slots).min(max_keyframes);
+    for slot in &mut pending {
+        if selected.len() >= navigation_end {
+            break;
+        }
+        if let Some(candidate) = slot.take_if(|c| {
+            (matches!(
+                c.reason,
+                KeyframeReason::Click | KeyframeReason::SceneChange
+            ) || (c.reason == KeyframeReason::Speech
+                && c.event.ends_with("as the screen changed")))
+                && admissible(c, &selected)
+        }) {
+            selected.push(candidate);
+        }
     }
     cover_long_stretches(
         &mut selected,
@@ -785,7 +847,7 @@ pub fn select_keyframes(
     );
     // Past the base, keyframes are only for marks and coverage.
     for slot in pending.iter_mut() {
-        if selected.len() >= max_keyframes.min(BASE_KEYFRAMES) {
+        if selected.len() >= max_keyframes.min(BASE_KEYFRAMES.max(navigation_end)) {
             break;
         }
         if let Some(candidate) = slot.take_if(|c| admissible(c, &selected)) {
@@ -811,6 +873,20 @@ pub fn select_keyframes(
         }
     }
     selected.sort_by_key(|candidate| frames[candidate.frame].t_ms);
+    // Output that grows a line at a time never registers as a transition, yet it can end far from
+    // every chosen frame. With a slot to spare, keep the view where the screen last settled.
+    if selected.len() < max_keyframes.min(BASE_KEYFRAMES.max(navigation_end))
+        && let Some(settled) = deltas.iter().rposition(|&d| d > 0.0).map(|i| i + 1)
+        && selected
+            .last()
+            .is_some_and(|last| frames[last.frame].t_ms < frames[settled].t_ms)
+    {
+        let t = frames[settled].t_ms;
+        let result = scene_candidate(settled, (t, t), 0.0);
+        if admissible(&result, &selected) {
+            selected.push(result);
+        }
+    }
     let anchors: Vec<u64> = selected
         .iter()
         .map(|c| c.span.0.min(frames[c.frame].t_ms))
@@ -1020,6 +1096,126 @@ mod tests {
             role: None,
             button: None,
         }
+    }
+
+    #[test]
+    fn output_that_grows_a_line_at_a_time_keeps_its_final_view() {
+        // A terminal prints a line every 440 ms after Run, each too small to count as a change.
+        let frames: Vec<_> = (0_u64..=36)
+            .map(|i| frame(i * 220, 40 + (i.saturating_sub(5) / 2).min(12) as u8 * 4))
+            .collect();
+        let transcript = TranscriptData {
+            words: words(&[
+                (900, "Running"),
+                (1_100, "it."),
+                (6_500, "The"),
+                (6_700, "build"),
+                (6_900, "failed."),
+            ]),
+            ..Default::default()
+        };
+        let select =
+            |budget| select_keyframes(&frames, &[], &mut [], &[click(880)], &transcript, budget);
+        let captions: Vec<_> = select(BASE_KEYFRAMES)
+            .iter()
+            .map(|(k, f)| (f.rgba[0], k.said.clone()))
+            .collect();
+        assert_eq!(
+            captions,
+            [
+                (40, Some("Running it.".to_string())),
+                (88, Some("The build failed.".to_string())),
+            ]
+        );
+        assert_eq!(select(1).len(), 1);
+        let still: Vec<_> = (0_u64..=36).map(|i| frame(i * 220, 40)).collect();
+        let selected = select_keyframes(
+            &still,
+            &[],
+            &mut [],
+            &[click(880)],
+            &transcript,
+            BASE_KEYFRAMES,
+        );
+        assert_eq!(selected.len(), 1);
+    }
+
+    #[test]
+    fn distinct_marked_screens_overflow_instead_of_smearing() {
+        let frames = vec![frame(1_000, 0), frame(2_000, 255)];
+        let mut marks = vec![mark("m1", 1_000), mark("m2", 2_000)];
+        let selected =
+            select_keyframes(&frames, &[], &mut marks, &[], &TranscriptData::default(), 1);
+        assert_eq!(
+            selected.len(),
+            2,
+            "the budget must not erase or relocate ink"
+        );
+        assert_ne!(marks[0].frame, marks[1].frame);
+        for (mark, (key, image)) in marks.iter().zip(&selected) {
+            assert_eq!(mark.frame.as_deref(), Some(key.file.as_str()));
+            assert_eq!(mark.t1, image.t_ms);
+        }
+    }
+
+    #[test]
+    fn dense_ink_keeps_distinct_click_and_navigation_screens() {
+        let mut frames: Vec<_> = (0..30).map(|i| frame(i * 1_000, 40)).collect();
+        frames.extend([
+            frame(31_000, 160),
+            frame(32_000, 160),
+            frame(34_000, 255),
+            frame(35_000, 255),
+        ]);
+        let mut marks: Vec<_> = (1..29).map(|i| mark(&format!("m{i}"), i * 1_000)).collect();
+        let selected = select_keyframes(
+            &frames,
+            &[],
+            &mut marks,
+            &[click(30_750)],
+            &TranscriptData::default(),
+            3,
+        );
+        assert!(marks.iter().all(|m| m.frame.is_some()));
+        assert!(
+            selected
+                .iter()
+                .any(|(k, _)| k.reason == KeyframeReason::Click && k.t == 31_000)
+        );
+        // Two reserved slots keep both the click and the subsequent navigation transition.
+        let selected = select_keyframes(
+            &frames,
+            &[],
+            &mut marks,
+            &[click(30_750)],
+            &TranscriptData::default(),
+            6,
+        );
+        assert!(
+            selected
+                .iter()
+                .any(|(k, _)| k.reason == KeyframeReason::SceneChange && k.t == 34_000)
+        );
+    }
+
+    #[test]
+    fn more_than_twelve_distinct_marked_screens_keep_every_mark() {
+        let frames: Vec<_> = (0..15)
+            .map(|i| frame(i * 1_000, if i % 2 == 0 { 0 } else { 255 }))
+            .collect();
+        let mut marks: Vec<_> = (0..15).map(|i| mark(&format!("m{i}"), i * 1_000)).collect();
+        let selected = select_keyframes(
+            &frames,
+            &[],
+            &mut marks,
+            &[],
+            &TranscriptData::default(),
+            MAX_KEYFRAMES,
+        );
+        assert_eq!(selected.len(), 15);
+        assert!(marks.iter().all(|m| m.frame.is_some()));
+        let sheet = crate::render::render_contact_sheet_for_duration(15_000, &selected);
+        assert!(sheet.width <= 1600 && sheet.height <= 1600);
     }
 
     #[test]
@@ -1381,6 +1577,86 @@ mod tests {
     }
 
     #[test]
+    fn a_spoken_cue_still_finds_a_change_when_sampling_is_coarse() {
+        // A long capture thins to one frame every 3.52 s, so a quick change right after "now"
+        // only settles 3.5 s after it starts. It is still one step, so the cue snaps to it.
+        let frames: Vec<_> = (0..=6)
+            .map(|i| frame(i * 3_520, if i < 2 { 40 } else { 220 }))
+            .collect();
+        let transcript = TranscriptData {
+            words: words(&[
+                (200, "Here's"),
+                (400, "the"),
+                (600, "list."),
+                (2_800, "Watch"),
+                (3_000, "it"),
+                (3_200, "now."),
+            ]),
+            ..Default::default()
+        };
+        let selected = select_keyframes(
+            &frames,
+            &[],
+            &mut [],
+            &[click(500)],
+            &transcript,
+            MAX_KEYFRAMES,
+        );
+        assert_eq!(
+            selected.len(),
+            2,
+            "{:?}",
+            selected.iter().map(|k| &k.0).collect::<Vec<_>>()
+        );
+        assert_eq!(selected[1].0.t, 7_040);
+        assert_eq!(selected[1].0.reason, KeyframeReason::Speech);
+        assert!(selected[1].0.event.ends_with("as the screen changed"));
+        assert_eq!(selected[1].0.said.as_deref(), Some("Watch it now."));
+    }
+
+    #[test]
+    fn a_spoken_cue_does_not_follow_a_long_scroll_away_from_what_it_meant() {
+        // "Look" is said over the first view; a 3.5 s scroll starts just after and settles
+        // on a different view, which belongs to the next sentence instead.
+        let frames: Vec<_> = (0..=33)
+            .map(|i| {
+                let gray = match i {
+                    0..=9 => 40,
+                    10..=24 if i % 2 == 0 => 200,
+                    10..=24 => 90,
+                    _ => 150,
+                };
+                frame(i * 220, gray)
+            })
+            .collect();
+        let transcript = TranscriptData {
+            words: words(&[
+                (1_100, "Look"),
+                (1_300, "at"),
+                (1_500, "the"),
+                (1_700, "failed"),
+                (1_900, "build."),
+                (5_900, "The"),
+                (6_100, "rest"),
+                (6_300, "passed."),
+            ]),
+            ..Default::default()
+        };
+        let selected = select_keyframes(&frames, &[], &mut [], &[], &transcript, BASE_KEYFRAMES);
+        let captions: Vec<_> = selected
+            .iter()
+            .map(|(k, f)| (f.rgba[0], k.said.as_deref()))
+            .collect();
+        assert_eq!(
+            captions,
+            [
+                (40, Some("Look at the failed build.")),
+                (150, Some("The rest passed.")),
+            ]
+        );
+    }
+
+    #[test]
     fn spoken_cues_count_in_other_languages() {
         assert_eq!(spoken_cue("¡Mira!"), Some(("mira", 58.0, true)));
         assert_eq!(spoken_cue("esto"), Some(("esto", 44.0, false)));
@@ -1388,6 +1664,15 @@ mod tests {
         assert_eq!(spoken_cue("¿Ves?"), Some(("ves", 44.0, false)));
         assert_eq!(spoken_cue("Regarde"), Some(("regarde", 58.0, true)));
         assert_eq!(spoken_cue("lista"), None);
+    }
+
+    #[test]
+    fn turkish_spoken_cues_match_with_a_dotted_capital_i() {
+        assert_eq!(spoken_cue("İşte"), Some(("işte", 58.0, true)));
+        assert_eq!(spoken_cue("Şimdi,"), Some(("şimdi", 58.0, true)));
+        assert_eq!(spoken_cue("burası…"), Some(("burası", 56.0, true)));
+        assert_eq!(spoken_cue("şunu"), Some(("şunu", 42.0, false)));
+        assert_eq!(spoken_cue("bakış"), None);
     }
 
     #[test]
@@ -1584,7 +1869,7 @@ mod tests {
 
     #[test]
     fn same_screen_merges_stay_balanced() {
-        // Six marks on one screen, kept apart by clicks, merged to fit three slots.
+        // Six marks on one screen, kept apart by clicks, merged to fit three ink slots plus two navigation slots.
         let frames: Vec<_> = (0..=60).map(|i| frame(i * 250, 128)).collect();
         let mut marks: Vec<_> = (0..6)
             .map(|i| mark(&format!("m{}", i + 1), 1_000 + i * 2_000))
@@ -1596,7 +1881,7 @@ mod tests {
             &mut marks,
             &clicks,
             &TranscriptData::default(),
-            3,
+            5,
         );
         let frames_of: Vec<_> = marks.iter().map(|m| m.frame.clone().unwrap()).collect();
         assert_eq!(frames_of[0], frames_of[1]);
@@ -1688,6 +1973,58 @@ mod tests {
         assert_eq!(
             said_per_keyframe(&[1_000, 5_000], &[], &transcript),
             [Some("Lots of glitches.".into()), Some("Yeah".into())]
+        );
+    }
+
+    #[test]
+    fn full_width_sentence_marks_end_the_caption_they_follow() {
+        // A full stop timed on its own at a keyframe joins the caption it ends.
+        let transcript = TranscriptData {
+            words: words(&[(0, "完了"), (800, "。"), (1_000, "次へ")]),
+            ..Default::default()
+        };
+        assert_eq!(
+            said_per_keyframe(&[0, 800], &[], &transcript),
+            [Some("完了。".into()), Some("次へ".into())]
+        );
+        // A full stop inside a word ends its clause, so the next sentence stays whole.
+        let transcript = TranscriptData {
+            words: words(&[(0, "完了。"), (400, "Next"), (900, "screen")]),
+            ..Default::default()
+        };
+        assert_eq!(
+            said_per_keyframe(&[0, 900], &[], &transcript),
+            [Some("完了。".into()), Some("Next screen".into())]
+        );
+        let segments = crate::transcribe::segments_from_words(&transcript.words);
+        let texts: Vec<_> = segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, ["完了。", "Next screen"]);
+    }
+
+    #[test]
+    fn a_word_starting_with_a_mark_stays_with_its_own_caption() {
+        for name in ["'Save'", ".env", ":hover"] {
+            let text = format!("Cancel works. {name} fails.");
+            let (segments, words) = crate::transcribe::spread_words(&text, 0, 4_000);
+            let transcript = TranscriptData {
+                segments,
+                words,
+                text,
+                ..Default::default()
+            };
+            assert_eq!(
+                said_per_keyframe(&[500, 3_250], &[250, 3_000], &transcript),
+                [Some("Cancel works.".into()), Some(format!("{name} fails."))]
+            );
+        }
+        // A split contraction still joins the word before it.
+        let transcript = TranscriptData {
+            words: words(&[(0, "It"), (200, "'s"), (400, "done.")]),
+            ..Default::default()
+        };
+        assert_eq!(
+            said_per_keyframe(&[0, 200], &[], &transcript),
+            [Some("It's".into()), Some("done.".into())]
         );
     }
 }

@@ -21,20 +21,23 @@ use windows::Win32::Media::Audio::{
     ActivateAudioInterfaceAsync, DEVINTERFACE_AUDIO_CAPTURE, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
     IAudioCaptureClient, IAudioClient, IAudioClient3, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole,
+    MMDeviceEnumerator, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::{
     APTTYPE, APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_NA, APTTYPE_STA, APTTYPEQUALIFIER, CLSCTX_ALL,
     COINIT_MULTITHREADED, CoCreateInstance, CoGetApartmentType, CoInitializeEx, CoTaskMemFree,
     StringFromIID,
 };
+
+use super::stream::StreamError;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{HRESULT, HSTRING, IUnknown, Interface, PCWSTR, Ref, implement};
 
+use super::CaptureInstant;
 use super::hex_microphone::{CaptureFeed, CaptureFeedSwitch, capture_feed};
 use super::input_format::{InputStream, StartedStream};
+use super::instant::CaptureClock;
 use super::mix_format::{MixFormat, float_format_bytes};
-use super::{CaptureInstant, duration_for_frames};
 
 /// How long opening, across every path, may take before Hex gives up.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -202,7 +205,7 @@ pub(super) fn start(device: &Device, device_name: &str) -> Result<StartedStream>
 
 struct Streams {
     chunks: Sender<(Vec<f32>, CaptureInstant)>,
-    errors: SyncSender<String>,
+    errors: SyncSender<StreamError>,
 }
 
 /// An initialized, started client and how to wait for its packets.
@@ -236,7 +239,7 @@ fn run(id: &str, name: &str, stop: &AtomicBool, ready: &SyncSender<Ready>, strea
         return;
     }
     if let Err(error) = capture(&opened, stop, &mut feed, &streams.chunks) {
-        let _ = streams.errors.try_send(error);
+        let _ = streams.errors.try_send(StreamError::Failed(error));
     }
     let _ = unsafe { opened.client.Stop() };
 }
@@ -246,7 +249,8 @@ fn run(id: &str, name: &str, stop: &AtomicBool, ready: &SyncSender<Ready>, strea
 fn open(id: &str, name: &str) -> std::result::Result<Opened, String> {
     let device = endpoint(id)
         .map_err(|error| format!("could not find the microphone: {}", hresult(&error)))?;
-    let is_default = default_capture_id().is_some_and(|default| default == id);
+    let is_default =
+        super::default_endpoint::default_capture_id().is_some_and(|default| default == id);
     let mut failures = Vec::new();
     let mut format_text = None;
     for path in PATHS {
@@ -504,17 +508,6 @@ fn endpoint(id: &str) -> windows::core::Result<IMMDevice> {
     unsafe { enumerator.GetDevice(PCWSTR(id.as_ptr())) }
 }
 
-/// The current default capture endpoint's id.
-fn default_capture_id() -> Option<String> {
-    let enumerator: IMMDeviceEnumerator =
-        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
-    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }.ok()?;
-    let id = unsafe { device.GetId() }.ok()?;
-    let text = unsafe { id.to_string() }.ok();
-    unsafe { CoTaskMemFree(Some(id.as_ptr().cast_const().cast())) };
-    text
-}
-
 /// The device interface path of the capture endpoint `id`, as
 /// `MediaDevice` lists it.
 fn endpoint_interface_path(id: &str) -> String {
@@ -629,6 +622,7 @@ fn capture(
 ) -> std::result::Result<(), String> {
     let block = usize::from(opened.format.block_align);
     let rate = opened.format.sample_rate;
+    let mut clock = CaptureClock::default();
     while !stop.load(Ordering::Acquire) {
         match &opened.event {
             Some(event) => {
@@ -670,10 +664,10 @@ fn capture(
                 continue;
             }
             // QPC positions are in 100 ns units, as cpal's WASAPI timestamps.
+            // A driver that reports one frozen position advances the capture
+            // timeline by the audio it delivers instead (#3228).
             let captured_at = CaptureInstant::from_nanos(qpc_position.saturating_mul(100));
-            let captured_through = captured_at
-                .checked_add(duration_for_frames(samples.len(), rate))
-                .unwrap_or(captured_at);
+            let captured_through = clock.captured_through(captured_at, samples.len(), rate);
             feed.push(&samples);
             if chunks.send((samples, captured_through)).is_err() {
                 return Ok(());

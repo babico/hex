@@ -7,17 +7,42 @@ import UIKit
 @MainActor
 @Observable
 final class KeyboardSetupMonitor {
+    #if HEX_RESEARCH
+    static let keyboardBundleID = "anomaly.hex.mobile.research.keyboard"
+    #else
     static let keyboardBundleID = "anomaly.hex.mobile.keyboard"
+    #endif
 
     private let bridge: KeyboardBridge
+    private let observers = NotificationObservers()
 
     /// nil when iOS doesn't say which keyboards are enabled.
     private(set) var keyboardAdded: Bool?
-    private(set) var fullAccessOn = false
+    private(set) var fullAccess = KeyboardFullAccess.unconfirmed
     private(set) var microphone = AVAudioApplication.shared.recordPermission
+    /// True once the keyboard has seen iOS ask Allow Paste (or refuse a read), and false
+    /// again once a cross-app paste succeeds silently or the user dismisses the card.
+    private(set) var needsAllowPasteSetting = false
+    /// When Hex last came to the foreground (KeyboardFullAccess.resolve).
+    private(set) var activeSince: TimeInterval
 
-    init(bridge: KeyboardBridge = KeyboardBridge()) {
+    var fullAccessOn: Bool { fullAccess == .on }
+
+    init(bridge: KeyboardBridge = KeyboardBridge(), activeSince: TimeInterval = Date().timeIntervalSince1970) {
         self.bridge = bridge
+        self.activeSince = activeSince
+        refresh()
+        // The keyboard says when it reports, so the sheet changes as soon as it opens.
+        KeyboardBridge.forwardFullAccessReports()
+        observers.observe(KeyboardBridge.fullAccessReported) { [weak self] in self?.refresh() }
+        observers.observe(UIApplication.willEnterForegroundNotification) { [weak self] in
+            self?.cameToForeground()
+        }
+    }
+
+    /// Back from Settings, or anywhere else Full Access might have changed.
+    func cameToForeground(at now: TimeInterval = Date().timeIntervalSince1970) {
+        activeSince = now
         refresh()
     }
 
@@ -29,28 +54,44 @@ final class KeyboardSetupMonitor {
         let args = ProcessInfo.processInfo.arguments
         if let idx = args.firstIndex(of: "--snap-state"), idx + 1 < args.count {
             switch args[idx + 1] {
-            case "setup", "setup-sheet", "onboarding-try", "onboarding-try-off":
+            case "setup", "setup-sheet", "onboarding-try", "onboarding-try-off", "onboarding-try-empty",
+                 "onboarding-permissions-done", "onboarding-waiting", "onboarding-failed":
                 keyboardAdded = true
-                fullAccessOn = false
+                fullAccess = .unconfirmed
                 microphone = .granted
-            case "onboarding-welcome", "onboarding-allow", "setup-sheet-microphone":
-                keyboardAdded = true
-                fullAccessOn = false
+            case "onboarding-setup", "onboarding-demo", "onboarding-permissions":
+                keyboardAdded = false
+                fullAccess = .unconfirmed
                 microphone = .undetermined
+            case "setup-sheet-microphone":
+                keyboardAdded = true
+                fullAccess = .unconfirmed
+                microphone = .undetermined
+            case _ where args[idx + 1].contains("-noaccess"):
+                keyboardAdded = true
+                fullAccess = .off
+                microphone = .granted
             case "onboarding-tour":
                 let elapsed = OnboardingFixture.Tour.elapsed
                 keyboardAdded = elapsed >= OnboardingFixture.Tour.keyboardAdded
-                fullAccessOn = elapsed >= OnboardingFixture.Tour.fullAccess
+                fullAccess = elapsed >= OnboardingFixture.Tour.fullAccess ? .on : .unconfirmed
                 microphone = elapsed >= OnboardingFixture.Tour.microphoneAllowed ? .granted : .undetermined
+            case "paste-setting":
+                keyboardAdded = true
+                fullAccess = .on
+                microphone = .granted
+                needsAllowPasteSetting = true
             default:
                 keyboardAdded = true
-                fullAccessOn = true
+                fullAccess = .on
                 microphone = .granted
+                needsAllowPasteSetting = false
             }
             return
         }
 
-        fullAccessOn = bridge.fullAccessSeenAt != nil
+        let latest = bridge.fullAccess(activeSince: activeSince)
+        if fullAccess != latest { fullAccess = latest }
         if let keyboards = UserDefaults.standard.stringArray(forKey: "AppleKeyboards") {
             keyboardAdded = keyboards.contains(Self.keyboardBundleID) || fullAccessOn
         } else {
@@ -58,6 +99,13 @@ final class KeyboardSetupMonitor {
         }
         microphone = AVAudioApplication.shared.recordPermission
         bridge.appMicrophoneAllowed = microphone == .granted
+        let needsPaste = KeyboardClipboardTracker().needsAllowPasteSetting
+        if needsAllowPasteSetting != needsPaste { needsAllowPasteSetting = needsPaste }
+    }
+
+    func dismissAllowPasteSetting() {
+        KeyboardClipboardTracker().dismissAllowPasteSetting()
+        needsAllowPasteSetting = false
     }
 
     func requestMicrophone(then done: (@MainActor () -> Void)? = nil) {
@@ -67,6 +115,21 @@ final class KeyboardSetupMonitor {
                 done?()
             }
         }
+    }
+}
+
+/// Block observers on NotificationCenter, removed with their owner.
+private final class NotificationObservers {
+    private var tokens: [NSObjectProtocol] = []
+
+    func observe(_ name: Notification.Name, _ handler: @escaping @MainActor () -> Void) {
+        tokens.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { handler() }
+        })
+    }
+
+    deinit {
+        tokens.forEach(NotificationCenter.default.removeObserver)
     }
 }
 
@@ -80,49 +143,39 @@ extension KeyboardSetupMonitor {
     }
 }
 
-/// Home's one status line under the Hex header: "Ready", or "Finish setup · 1 step" opening
-/// the sheet.
+/// Home's top-bar status indicator: "Ready", or "Finish setup" opening the sheet.
 struct SetupStatusRow: View {
     let stepsLeft: Int
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 9) {
-                Group {
-                    if stepsLeft == 0 {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(HexTheme.success)
-                    } else {
-                        Image(systemName: "circle.dotted")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(HexTheme.textMuted)
-                    }
-                }
-                .frame(width: 20)
-
-                HStack(spacing: 5) {
-                    if stepsLeft == 0 {
-                        Text("Ready")
-                            .foregroundStyle(HexTheme.textMuted)
-                    } else {
-                        Text("Finish setup")
-                            .foregroundStyle(HexTheme.textBase)
-                        Text("· \(stepsLeft) \(stepsLeft == 1 ? "step" : "steps")")
-                            .foregroundStyle(HexTheme.textMuted)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(HexTheme.textMuted)
-                    }
+            HStack(spacing: 6) {
+                if stepsLeft == 0 {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(HexTheme.success)
+                    Text("Ready")
+                        .foregroundStyle(HexTheme.textMuted)
+                } else {
+                    Image(systemName: "circle.dotted")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(HexTheme.textMuted)
+                    Text("Finish setup")
+                        .foregroundStyle(HexTheme.textBase)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(HexTheme.textMuted)
                 }
             }
-            .font(.system(size: 13, weight: .medium))
-            .frame(minHeight: 30, alignment: .leading)
+            .font(.subheadline.weight(.medium))
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .frame(minHeight: 32, alignment: .trailing)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(stepsLeft == 0 ? "Hex is ready" : "Finish setup, \(stepsLeft) left")
+        .accessibilityLabel(stepsLeft == 0 ? Text("Hex is ready") : Text("Finish setup, \(stepsLeft) left"))
     }
 }
 
@@ -130,9 +183,16 @@ struct SetupStatusRow: View {
 struct SetupSheet: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Bindable var dictation: DictationController
     let monitor: KeyboardSetupMonitor
+    let keyboardSpeech: KeyboardSpeechPreparation
     @State private var checkText = ""
+
+    /// Hex's model and the Hex key's own (KeyboardSpeechPreparation).
+    private var modelReady: Bool {
+        dictation.isModelReady && keyboardSpeech.isReady
+    }
     @State private var contentHeight: CGFloat = 360
     @FocusState private var checkFocused: Bool
 
@@ -154,13 +214,42 @@ struct SetupSheet: View {
             .onChange(of: monitor.fullAccessOn) { _, on in
                 if on { checkFocused = false }
             }
+            .onAppear { focusCheckSoon() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { focusCheckSoon() }
+            }
+    }
+
+    /// While Full Access is unconfirmed, the field takes focus so the keyboard comes up: Hex,
+    /// if it was the last one, confirms at once; any other keyboard shows the switch hint.
+    private func focusCheckSoon() {
+        guard needsKeyboardCheck, monitor.fullAccess == .unconfirmed, !checkFocused else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            if needsKeyboardCheck, monitor.fullAccess == .unconfirmed { checkFocused = true }
+        }
+    }
+
+    private var fullAccessStatus: String {
+        switch monitor.fullAccess {
+        case .on: String(localized: "On")
+        case .off: String(localized: "Off")
+        case .unconfirmed: needsKeyboardCheck ? String(localized: "Not confirmed yet") : String(localized: "Off")
+        }
+    }
+
+    /// What to do next, under the row, once the keyboard is added.
+    private var fullAccessNote: String? {
+        guard needsKeyboardCheck else { return nil }
+        return monitor.fullAccess == .off
+            ? String(localized: "Turn on Allow Full Access in Settings for dictation, haptics and copy and paste in the keyboard.")
+            : String(localized: "Switch to Hex below to confirm.")
     }
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
-                Text(monitor.stepsLeft(modelReady: dictation.isModelReady) == 0 ? "Hex is ready" : "Finish setup")
-                    .font(.system(size: 17, weight: .semibold))
+                (monitor.stepsLeft(modelReady: modelReady) == 0 ? Text("Hex is ready") : Text("Finish setup"))
+                    .font(.headline)
                     .tracking(-0.2)
                     .foregroundStyle(HexTheme.textBase)
                 Spacer()
@@ -168,7 +257,7 @@ struct SetupSheet: View {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(HexTheme.textMuted)
                         .frame(width: 30, height: 30)
                         .background(Color.white.opacity(0.07), in: Circle())
@@ -189,14 +278,18 @@ struct SetupSheet: View {
                 SettingsDivider(leading: 42)
                 row(
                     title: "Full Access",
-                    status: monitor.fullAccessOn ? "On" : needsKeyboardCheck ? "Not confirmed yet" : "Off",
-                    icon: monitor.fullAccessOn ? .done : needsKeyboardCheck ? .unconfirmed : .todo
+                    status: fullAccessStatus,
+                    icon: monitor.fullAccessOn ? .done : needsKeyboardCheck && monitor.fullAccess == .unconfirmed ? .unconfirmed : .todo,
+                    note: fullAccessNote
                 )
                 SettingsDivider(leading: 42)
                 row(
                     title: "Microphone",
                     status: microphoneStatus,
-                    icon: monitor.microphone == .granted ? .done : .todo
+                    icon: monitor.microphone == .granted ? .done : .todo,
+                    // Under the row, as Full Access's note: beside Continue it cut the button
+                    // to "Contin…" on the smallest iPhone.
+                    note: microphoneStatus.isEmpty ? String(localized: "For dictation") : nil
                 ) {
                     // iOS asks right after this tap, so Hex's own button says Continue, never
                     // Allow (App Review 5.1.1(iv)), as onboarding's Set up Hex page does.
@@ -208,8 +301,25 @@ struct SetupSheet: View {
                 row(
                     title: "Speech model",
                     status: modelStatus,
-                    icon: dictation.isModelReady ? .done : .todo
-                )
+                    icon: modelReady ? .done : .todo
+                ) {
+                    // A check or download that ended is never the last word: try it again here.
+                    if modelFailed {
+                        smallButton("Try again") {
+                            keyboardSpeech.start(retry: true) { dictation.engine }
+                            if case .failed = dictation.phase { dictation.prepareModel() }
+                        }
+                    }
+                }
+                if monitor.needsAllowPasteSetting {
+                    SettingsDivider(leading: 42)
+                    row(
+                        title: "Paste from Other Apps",
+                        status: String(localized: "Ask"),
+                        icon: .todo,
+                        note: String(localized: "Choose Allow in Settings so Paste doesn't ask every time.")
+                    )
+                }
             }
             .background(
                 HexTheme.bgBase,
@@ -220,10 +330,12 @@ struct SetupSheet: View {
                 TextField(
                     "",
                     text: $checkText,
-                    prompt: Text("Tap here, then switch to Hex with \(Image(systemName: "globe"))")
-                        .foregroundStyle(HexTheme.textFaint)
+                    prompt: (checkFocused
+                        ? Text("Switch to Hex with \(Image(systemName: "globe"))")
+                        : Text("Tap here, then switch to Hex with \(Image(systemName: "globe"))"))
+                        .foregroundStyle(HexTheme.textMuted)
                 )
-                .font(.system(size: 15))
+                .font(.body)
                 .foregroundStyle(HexTheme.textBase)
                 .focused($checkFocused)
                 .padding(.horizontal, 16)
@@ -232,16 +344,20 @@ struct SetupSheet: View {
                     HexTheme.bgBase,
                     in: RoundedRectangle(cornerRadius: HexTheme.cardRadius, style: .continuous)
                 )
+                .overlay {
+                    RoundedRectangle(cornerRadius: HexTheme.cardRadius, style: .continuous)
+                        .strokeBorder(checkFocused ? HexTheme.borderStrong : .clear)
+                }
             }
 
-            if !monitor.keyboardReady || monitor.microphone == .denied {
+            if !monitor.keyboardReady || monitor.microphone == .denied || monitor.needsAllowPasteSetting {
                 Button {
                     if let url = URL(string: UIApplication.openSettingsURLString) {
                         openURL(url)
                     }
                 } label: {
                     Text("Open Settings")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.body.weight(.medium))
                         .foregroundStyle(HexTheme.textBase)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .background(Color.white.opacity(0.09), in: Capsule())
@@ -249,7 +365,7 @@ struct SetupSheet: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, HexTheme.pageMargin)
         .padding(.top, 24)
         .padding(.bottom, 20)
     }
@@ -262,47 +378,79 @@ struct SetupSheet: View {
 
     private var keyboardStatus: String {
         switch monitor.keyboardAdded {
-        case true?: "Added"
-        case false?: "Not added"
-        case nil: "Not verified"
+        case true?: String(localized: "Added")
+        case false?: String(localized: "Not added")
+        case nil: String(localized: "Not verified")
         }
     }
 
     private var microphoneStatus: String {
         switch monitor.microphone {
-        case .granted: "Allowed"
-        case .denied: "Off"
-        default: "For dictation"
+        case .granted: String(localized: "Allowed")
+        case .denied: String(localized: "Off")
+        default: ""
         }
     }
 
+    private var modelFailed: Bool {
+        if case .failed = keyboardSpeech.state { return true }
+        if case .failed = dictation.phase { return !dictation.isModelReady }
+        return false
+    }
+
     private var modelStatus: String {
+        if dictation.isModelReady && !keyboardSpeech.isReady {
+            switch keyboardSpeech.state {
+            case .downloading(let fraction): return "\(Int(fraction * 100))%"
+            case .failed: return String(localized: "Failed")
+            default: return String(localized: "Preparing")
+            }
+        }
         if dictation.isModelReady {
-            // "Norwegian Bokmål · Apple": the language it really transcribes, short enough
-            // for the row.
+            // "Norwegian Bokmål": the language it really transcribes, never the engine.
             let code = Locale(identifier: dictation.transcriptionLanguageID).language.languageCode?.identifier ?? "en"
-            let language = Locale.current.localizedString(forLanguageCode: code).map {
+            return Locale.current.localizedString(forLanguageCode: code).map {
                 $0.prefix(1).uppercased() + $0.dropFirst()
             } ?? dictation.transcriptionLanguage
-            let engine = dictation.engineName == "Apple Speech" ? "Apple" : dictation.engineName
-            return "\(language) · \(engine)"
         }
         switch dictation.phase {
         case .preparingModel:
             return "\(Int(dictation.modelPreparation.fractionCompleted * 100))%"
         case .failed:
-            return "Failed"
+            return String(localized: "Failed")
         default:
-            return "Preparing"
+            return String(localized: "Preparing")
         }
     }
 
-    private func row(title: String, status: String, icon: RowIcon) -> some View {
-        row(title: title, status: status, icon: icon) { EmptyView() }
+    private func row(title: LocalizedStringKey, status: String, icon: RowIcon, note: String? = nil) -> some View {
+        row(title: title, status: status, icon: icon, note: note) { EmptyView() }
     }
 
     private func row<Trailing: View>(
-        title: String,
+        title: LocalizedStringKey,
+        status: String,
+        icon: RowIcon,
+        note: String? = nil,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            rowLine(title: title, status: status, icon: icon, trailing: trailing)
+            if let note {
+                Text(note)
+                    .font(.subheadline)
+                    .foregroundStyle(HexTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 26)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, note == nil ? 0 : 12)
+        .frame(minHeight: 46)
+    }
+
+    private func rowLine<Trailing: View>(
+        title: LocalizedStringKey,
         status: String,
         icon: RowIcon,
         @ViewBuilder trailing: () -> Trailing
@@ -321,33 +469,93 @@ struct SetupSheet: View {
                         .foregroundStyle(HexTheme.textFaint)
                 }
             }
-            .font(.system(size: 16, weight: .medium))
+            .font(.body.weight(.medium))
             .frame(width: 16)
 
             Text(title)
-                .font(.system(size: 15, weight: .regular))
+                .font(.body)
                 .foregroundStyle(HexTheme.textBase)
 
             Spacer(minLength: 8)
 
             Text(status)
-                .font(.system(size: 13))
+                .font(.subheadline)
                 .foregroundStyle(HexTheme.textMuted)
                 .lineLimit(1)
 
             trailing()
         }
-        .padding(.horizontal, 16)
-        .frame(minHeight: 46)
     }
 
-    private func smallButton(_ title: String, action: @escaping () -> Void) -> some View {
+    private func smallButton(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
-            .font(.system(size: 13, weight: .medium))
+            .font(.subheadline.weight(.medium))
             .foregroundStyle(HexTheme.textBase)
             .padding(.horizontal, 12)
             .frame(height: 28)
             .background(Color.white.opacity(0.09), in: Capsule())
             .buttonStyle(.plain)
+    }
+}
+
+/// Shown on Home and Settings › Keyboard only after the keyboard has seen iOS ask Allow
+/// Paste (or refuse a read), which guarantees the Paste from Other Apps row exists in
+/// Settings › Apps › Hex. Clears automatically on the next silent cross-app paste, or when
+/// dismissed.
+struct AllowPasteBanner: View {
+    let openSettings: () -> Void
+    let dismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "doc.on.clipboard")
+                    .font(.body)
+                    .foregroundStyle(HexTheme.textMuted)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Paste without asking")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(HexTheme.textBase)
+                    Text("In Settings, choose Paste from Other Apps › Allow.")
+                        .font(.footnote)
+                        .foregroundStyle(HexTheme.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Button(action: dismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(HexTheme.textMuted)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss")
+            }
+
+            Button(action: openSettings) {
+                HStack(spacing: 5) {
+                    Text("Open Settings")
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption.weight(.semibold))
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(HexTheme.textBase)
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+                .background(Color.white.opacity(0.09), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .padding(.leading, 25)
+            .accessibilityIdentifier("allow-paste-open-settings")
+        }
+        .padding(14)
+        .background(
+            Color.white.opacity(0.055),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("allow-paste-banner")
     }
 }
