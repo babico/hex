@@ -1,6 +1,6 @@
 # Experimental Turkish STT fork
 
-> **Integration status (2026-12-15):** This branch ports the standalone tools and model manifest onto the refreshed upstream. The Rust runtime, model picker, CLI registration and desktop packaging described below refer to `feature/turkish-stt` until their new upstream integration is completed. Do not use those Hex CLI examples on this branch yet.
+> **Integration status (2026-12-15):** The standalone tools and Rust external runtime are ported to this branch. The new independent CLI supports `hex turkish-stt list`, `register`, `register-python`, `check`, `install-native`, `remove`, `unregister`, `accept-license`, and `transcribe-wav MODEL FILE` (16 kHz mono PCM16 WAV, up to ten minutes). Native installation requires a separately built matching worker; set `HEX_STT_NATIVE_DIR`. Application model selection, picker, streaming hooks and desktop packaging described below still refer to `feature/turkish-stt`; they are not yet connected to the new upstream. Do not use `hex model use` for external models on this branch. Build and inference validation of this stage is pending.
 
 Nine models are wired into Hex's Rust catalog, model picker and whole-clip transcriber. Existing GGUF models remain unchanged and the default is still upstream Whisper. These are experimental: no claim of inference or build success until CI and actual recorded-speech tests pass.
 

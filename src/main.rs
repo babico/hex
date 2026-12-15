@@ -132,6 +132,9 @@ fn main() -> Result<()> {
     // SAFETY: Before any other thread exists to read the environment.
     unsafe { std::env::set_var("GGML_METAL_TENSOR_DISABLE", "1") };
     color_eyre::install()?;
+    if let Some(result) = transcription::external::try_cli() {
+        return result;
+    }
     let cli = Cli::parse_from(mcp_alias_arguments(std::env::args_os().collect()));
     let executable_name = std::env::current_exe()
         .ok()
@@ -741,6 +744,9 @@ fn main() -> Result<()> {
     // portal or rtkit.
     // SAFETY: Before any other thread exists to read the environment.
     unsafe { std::env::set_var("DISABLE_RTKIT", "1") };
+    if let Some(result) = transcription::external::try_cli() {
+        return result;
+    }
     if let Some(result) = dictation::cleanup::cleanup_eval::try_run() {
         return result;
     }
@@ -756,6 +762,9 @@ fn main() -> Result<()> {
     windows::attach_parent_console();
     if let Err(error) = dll_search {
         eprintln!("hex: SetDefaultDllDirectories failed: {error}");
+    }
+    if let Some(result) = transcription::external::try_cli() {
+        return result;
     }
     if let Some(result) = dictation::cleanup::cleanup_eval::try_run() {
         return result;
