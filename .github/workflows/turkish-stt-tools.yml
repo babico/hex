@@ -1,0 +1,27 @@
+name: Turkish STT standalone tools
+on:
+  push:
+    branches: [integration/turkish-stt-2026-12-15]
+    paths:
+      - 'extras/turkish-stt/**'
+      - '.github/workflows/turkish-stt-tools.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  companion:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test standalone model registry and tools without weights
+        run: python -m unittest discover -s extras/turkish-stt -p "test_*.py"
+      - name: Verify conversion shell syntax
+        if: runner.os != 'Windows'
+        run: sh -n extras/turkish-stt/native/convert-whisper.sh

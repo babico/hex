@@ -1,5 +1,7 @@
 # Experimental Turkish STT fork
 
+> **Integration status (2026-12-15):** This branch ports the standalone tools and model manifest onto the refreshed upstream. The Rust runtime, model picker, CLI registration and desktop packaging described below refer to `feature/turkish-stt` until their new upstream integration is completed. Do not use those Hex CLI examples on this branch yet.
+
 Nine models are wired into Hex's Rust catalog, model picker and whole-clip transcriber. Existing GGUF models remain unchanged and the default is still upstream Whisper. These are experimental: no claim of inference or build success until CI and actual recorded-speech tests pass.
 
 ## Python-free Sherpa backend (four models)
