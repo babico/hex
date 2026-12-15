@@ -679,7 +679,7 @@ fn delete_set_aside_in(directory: &Path) {
 /// Takes the models folder's download lock. While another process holds it
 /// (`hex model install` in a terminal, or another Hex), `waiting` hears every
 /// attempt, so a caller can report that process's progress.
-fn lock_downloads(directory: &Path, canceled: &AtomicBool, waiting: impl Fn()) -> Result<File> {
+pub(crate) fn lock_downloads(directory: &Path, canceled: &AtomicBool, waiting: impl Fn()) -> Result<File> {
     let lock = File::create(directory.join(".download.lock"))?;
     loop {
         check_canceled(canceled)?;

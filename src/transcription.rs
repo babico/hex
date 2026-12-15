@@ -13,6 +13,9 @@ pub(crate) mod cpu_floor;
 pub(crate) mod custom_models;
 pub(crate) mod definitions;
 pub(crate) mod engine;
+// Temporary: streaming hooks are wired in the next integration stage.
+#[allow(dead_code)]
+pub(crate) mod external;
 pub(crate) mod file_transcript;
 pub(crate) mod found_models;
 pub(crate) mod gguf_header;
